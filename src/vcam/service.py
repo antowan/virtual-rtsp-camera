@@ -89,8 +89,11 @@ def vcam_command() -> list[str]:
 
     Prefer a ``vcam`` executable on ``$PATH``; fall back to
     ``sys.executable -m vcam`` so the service unit still works when vcam is
-    installed in a venv but not symlinked onto the system PATH.
+    installed in a venv but not symlinked onto the system PATH. A frozen
+    standalone build has no ``-m`` interpreter; it is its own entry point.
     """
+    if getattr(sys, "frozen", False):
+        return [sys.executable]
     on_path = shutil.which("vcam")
     if on_path:
         return [on_path]

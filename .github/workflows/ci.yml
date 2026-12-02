@@ -79,6 +79,32 @@ jobs:
           .venv/bin/vcam install-server
           .venv/bin/pytest tests/test_live_integration.py tests/test_control_contract.py -k 'control_cli_adds_camera or control_requires_confirmation or inline_control_process'
 
+  # The standalone macOS engine is what the desktop app (VCam Studio) ships.
+  # Freezing can break silently (a lazily imported module, missing package
+  # metadata, spawn-based publishers), so every change proves the frozen
+  # bundle still runs a controlled daemon and decodes its streams.
+  engine-macos:
+    name: macOS engine bundle (arm64)
+    runs-on: macos-15
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+
+      - name: Install ffmpeg (smoke test only; not bundled)
+        run: command -v ffmpeg || brew install ffmpeg
+
+      - name: Build engine bundle
+        run: packaging/macos/build-engine.sh
+
+      - name: Smoke-test the frozen engine
+        run: packaging/macos/smoke-engine.sh dist/engine/vcam-engine-*-macos-arm64
+
   # Push konekuto/vcam:main to Docker Hub on every merge to main.
   # Requires DOCKERHUB_USERNAME and DOCKERHUB_TOKEN secrets.
   docker-push-main:

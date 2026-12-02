@@ -70,6 +70,19 @@ def test_vcam_command_falls_back_to_module(monkeypatch: pytest.MonkeyPatch) -> N
     assert cmd[1:] == ["-m", "vcam"]
 
 
+def test_vcam_command_frozen_bundle_is_its_own_entrypoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The standalone macOS engine has no `-m` interpreter and its own binary
+    # must win over any unrelated `vcam` that happens to be on PATH.
+    import sys
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", "/Applications/VCam.app/engine/vcam/vcam")
+    monkeypatch.setattr("vcam.service.shutil.which", lambda _: "/usr/local/bin/vcam")
+    assert svc.vcam_command() == ["/Applications/VCam.app/engine/vcam/vcam"]
+
+
 # ---------------------------------------------------------------------------
 # render_systemd_unit
 # ---------------------------------------------------------------------------

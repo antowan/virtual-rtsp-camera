@@ -27,6 +27,19 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Releases attach a standalone macOS engine for Apple Silicon and Intel
+  (`vcam-engine-<version>-macos-<arch>.tar.gz`). Each archive holds a frozen
+  `vcam` CLI with the control API, synchronized playback and the pinned
+  MediaMTX, so no Python is needed. CI smoke-tests the bundle on every change.
+  See [docs/macos-engine.md](docs/macos-engine.md).
+
+### Fixed
+
+- `vcam service install` registers a frozen standalone build by its own
+  executable instead of `python -m vcam`.
+
 ## [0.7.0] - 2026-11-25
 
 ### Added
