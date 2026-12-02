@@ -41,6 +41,50 @@ flowchart LR
 A sensor source is a file on the engine host or a live `rtsp://` / `udp://` URL.
 A sensor with a live source is a **relay**.
 
+## Sensors and streams in practice
+
+A **sensor** is one piece of footage. A **stream** is one way of publishing it.
+Streams of one sensor always show the same picture; different footage is
+always a different sensor.
+
+**Real devices.** A typical dome or bullet camera has one image sensor and
+publishes the same picture twice: a *main* stream (for example 1920×1080 at a
+high bitrate, for recording) and a *sub* stream (640×360 at a low bitrate, for
+live grids and analytics). That is one sensor with two streams. A
+dual-spectrum camera has a colour lens and a thermal lens in one housing, with
+one IP address and one RTSP port, and each lens has its own main and sub
+streams: one camera, two sensors. Multi-lens panoramic cameras and video
+encoders with several analogue inputs follow the same pattern.
+
+**Sensor IDs are free names.** VCAM does not inspect what the footage shows.
+`visible` and `thermal` in the examples mean "first and second video input of
+this device"; `lens2` or `channel-2` work just as well.
+
+**What a stream can be.** Every kind shows its sensor's footage:
+
+| Stream | Produced by | Example |
+| --- | --- | --- |
+| Copy | The sensor's file or feed, republished unchanged | `main` = `gate-rgb.mp4` as is |
+| Transcoded | VCAM re-encodes the sensor's footage (resolution, fps, bitrate, codec) | `sub` = the same file at 640×360, 800 kbit/s |
+| Pre-encoded rendition | A second file holding the same footage already encoded differently, published unchanged and kept in step with the sensor | `sub` from `gate-rgb-640.mp4` |
+| Upstream rendition | A relayed real camera's own rendition | `sub` from `rtsp://192.0.2.10/stream2` |
+
+Image effects such as noise or freeze belong to the sensor, so every stream of
+that sensor shows them.
+
+In the [configuration example](#configuration), camera `gate` publishes three
+URLs on one device: `rtsp://host:8554/gate/main` and `gate/sub` show the
+colour picture, and `gate/main-ir` shows the thermal picture.
+
+**Sensor or separate camera?**
+
+- Inputs of one physical device: several sensors in one camera. VCAM keeps them
+  in step automatically.
+- Separate devices, such as the front and rear cameras of a toll lane: separate
+  cameras, joined by a [scene](#scenes) when they must stay in step.
+- Unrelated footage that should not be kept in step: separate cameras, or one
+  camera with `sync_sensors: false`.
+
 ## Rules
 
 1. **A stream renders exactly one sensor.** It never carries different footage.
