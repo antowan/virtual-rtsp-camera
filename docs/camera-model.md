@@ -111,7 +111,8 @@ timeline instead of starting from the beginning.
 | File camera (`loop: true`, real time) | Yes | VCAM owns its timeline |
 | Capture replay (`loop: true`, `speed: 1`) | Target, capability `replay-scenes` | VCAM owns its timeline, but today each reader starts from packet 0 |
 | Live camera (`rtsp://`, `udp://`) | Never | The upstream owns the timeline; VCAM relays it as it arrives. Cameras filming live are already aligned by real time |
-| Camera with `sync_sensors: false`, non-looping file or replay | Never | No loop to align |
+| Camera with `sync_sensors: false` | Never | It has no clock to share |
+| Non-looping file camera or replay | Never | No loop to align |
 
 Members must have the **same loop length**. File cameras need the same frame
 rate and frame count. Replays need loop periods within one frame interval of
@@ -135,7 +136,8 @@ with `rewrite_on_loop: true`, which a scene replay requires. Until
 `replay-scenes` ships, a scene that lists a replay is rejected with
 `501 capability_unavailable`.
 
-Every source on a clock must pass today's admission rules:
+Every file source on a clock must pass today's admission rules (replays are
+checked for loop length only, as described above):
 
 - exactly one video track: H.264 with MP4-style four-byte AVCC NAL lengths;
 - constant, integral one-frame timing between 1 and 120 fps, every access unit
