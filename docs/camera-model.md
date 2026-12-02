@@ -35,7 +35,7 @@ flowchart LR
 | **Camera** | A virtual device: identity, RTSP port, enablement, its sensors and streams | An IP camera or a video encoder |
 | **Sensor** | One video input with its timeline (loop, offset, pacing) and image effects | An image sensor, lens or encoder input (ONVIF video source) |
 | **Stream** | One published rendition of one sensor at one RTSP path | A stream profile such as main or sub (ONVIF media profile) |
-| **Scene** | A shared clock across cameras | Cameras filming the same space, recorded together |
+| **Scene** | A shared looping timeline across file cameras and capture replays | Cameras filming the same space, recorded together and replayed in step |
 | **Replay** | A byte-for-byte RTSP replay of a capture on its own listener | A recorded camera, wire-exact |
 
 A sensor source is a file on the engine host or a live `rtsp://` / `udp://` URL.
@@ -53,12 +53,14 @@ A sensor with a live source is a **relay**.
    one camera are aligned by the camera (see [Synchronization](#synchronization))
    unless it sets `sync_sensors: false`, and cameras are aligned only through a
    scene.
-4. **A camera belongs to at most one scene.** A scene with fewer than two
-   enabled cameras is dormant: it is kept but runs no clock. Unlike v1, which
+4. **A camera or replay belongs to at most one scene**, because it has only one
+   timeline (see [Scenes](#scenes)). A scene with fewer than two enabled
+   members is dormant: it is kept but runs no clock. Unlike v1, which
    rejects a group with exactly one enabled camera, disabling a member never
    requires editing the scene first.
 5. **Live sources have no timeline.** A camera's sensors are either all files or
-   all live. Live cameras cannot join a scene, loop, or start at an offset.
+   all live. Live cameras cannot join a scene, loop, or start at an offset:
+   only looping recorded footage (files and capture replays) is synchronized.
 6. **A camera has one RTSP port.** All its streams use it; paths are unique per port.
 7. **Identifiers are stable.** Camera, scene and replay IDs share one
    engine-wide namespace: no two of them are equal, whatever their kind.
@@ -83,16 +85,55 @@ frame-locked loop wrap, and rejoin at a future IDR after a failure.
 
 A camera has a clock when it has more than one file source (sensors or
 pre-encoded renditions) or belongs to an active scene. A scene merges its
-cameras' clocks into one.
+members' clocks into one. Until `shared-pipeline` ships, a transcoded stream
+runs as its own publisher and is **not** frame-locked to the other streams of
+its sensor; clients must not claim otherwise.
 
 A camera with `sync_sensors: false` has no clock: each sensor and each stream
 runs as an independent v1 publisher, so sources may differ in length, frame
 rate and codec, and effects, transcoding, audio and start offsets are allowed.
 Such a camera cannot join a scene and cannot use pre-encoded renditions, since
 nothing would keep them aligned. Use it for devices whose inputs do not need
-frame alignment, such as a visible and thermal pair cut from unrelated clips. Until `shared-pipeline` ships, a transcoded stream
-runs as its own publisher and is **not** frame-locked to the other streams of
-its sensor; clients must not claim otherwise.
+frame alignment, such as a visible and thermal pair cut from unrelated clips.
+
+### Scenes
+
+A scene replays footage that was recorded together, such as the front and rear
+cameras of one toll lane, so that every reader sees the same instant on every
+member. It runs one looping timeline: every member starts at the same epoch and
+wraps at the same moment, and a reader that connects late joins the running
+timeline instead of starting from the beginning.
+
+**Only looping recorded footage can join a scene.**
+
+| Member | In a scene | Why |
+| --- | --- | --- |
+| File camera (`loop: true`, real time) | Yes | VCAM owns its timeline |
+| Capture replay (`loop: true`, `speed: 1`) | Target, capability `replay-scenes` | VCAM owns its timeline, but today each reader starts from packet 0 |
+| Live camera (`rtsp://`, `udp://`) | Never | The upstream owns the timeline; VCAM relays it as it arrives. Cameras filming live are already aligned by real time |
+| Camera with `sync_sensors: false`, non-looping file or replay | Never | No loop to align |
+
+Members must have the **same loop length**. File cameras need the same frame
+rate and frame count. Replays need loop periods within one frame interval of
+each other and of any file members; trim captures recorded together to the
+same time window, for example with `editcap -A/-B`. VCAM aligns the start of
+each loop; it cannot correct footage that was cut at different moments.
+
+**A member belongs to at most one scene.** A member has one timeline, with one
+epoch and one loop length, so two scenes would give it two conflicting clocks.
+Membership is also transitive: if A must align with B and A with C, then B is
+aligned with C, which is one scene of three. Configure that as one scene. To
+show the same footage in two unrelated groupings, declare a second camera or
+replay with the same source and its own ID and path; each copy joins one scene.
+
+**Replays in a scene (target).** A scene replay plays one shared timeline
+anchored to the scene epoch instead of one timeline per reader. A reader that
+connects mid-loop starts at the next keyframe on that timeline, and the `PLAY`
+response's `RTP-Info` gives its first sequence number and timestamp. Packets
+stay byte-identical, as in a standalone replay; looping rewrites headers as
+with `rewrite_on_loop: true`, which a scene replay requires. Until
+`replay-scenes` ships, a scene that lists a replay is rejected with
+`501 capability_unavailable`.
 
 Every source on a clock must pass today's admission rules:
 
@@ -196,9 +237,13 @@ cameras:
 scenes:
   - id: entrance
     cameras: [gate, door]
+  - id: toll-lane-1                    # captures of one lane, recorded together
+    replays: [lane1-front, lane1-rear]  # needs capability replay-scenes
 
 replays:
   - {id: cam1-capture, source: captures/cam1.pcapng, port: 8600}
+  - {id: lane1-front, source: captures/lane1-front.pcapng, port: 8601}
+  - {id: lane1-rear, source: captures/lane1-rear.pcapng, port: 8602}
 ```
 
 `server`, `ingest` and `control` keep their v1 meaning.
@@ -245,13 +290,18 @@ replays:
 | Field | Notes |
 | --- | --- |
 | `id` | Engine-wide unique |
-| `cameras` | File camera IDs; each camera in at most one scene. Active with two or more enabled members, dormant otherwise |
+| `cameras` | File camera IDs |
+| `replays` | Capture replay IDs (capability `replay-scenes`) |
+
+Each camera or replay is in at most one scene. A scene is active with two or
+more enabled members in total, and dormant otherwise.
 
 ### Replay
 
 v1 `ReplaySpec` fields, with `id` in place of `name` and an optional `path`
 (default `id`). A replay serves `rtsp://<host>:<port>/<path>` on its own
-listener and has no sensors, streams or effects.
+listener and has no sensors, streams or effects. A replay in a scene must keep
+`loop: true`, `speed: 1` and `rewrite_on_loop: true`.
 
 ## Addressing
 
@@ -419,6 +469,8 @@ Camera `status` is derived from its streams, first match wins:
 }
 ```
 
+A replay member is reported as `{"replay": id, "status": …}`.
+
 Scene `status`, first match wins: `dormant` (fewer than two enabled members),
 `failed` (any member failed), `stopped` (every member stopped or suspended),
 `forming` (no epoch yet), `running` (every member running), otherwise
@@ -444,7 +496,8 @@ Admission reason codes: `unreadable_source`, `video_track_count`, `not_h264`,
 `not_avcc`, `missing_timestamps`, `variable_frame_rate`, `fps_out_of_range`,
 `not_starting_at_zero`, `irregular_dts`, `unsupported_reordering`,
 `not_idr_start`, `open_gop`, `idr_interval_too_long`, `source_too_large`,
-`clock_too_large`, `fps_mismatch`, `frame_count_mismatch`, `source_changed`.
+`clock_too_large`, `fps_mismatch`, `frame_count_mismatch`, `source_changed`,
+`loop_period_mismatch`, `replay_not_looping`.
 Messages never contain credentials.
 
 ### Events
@@ -474,6 +527,7 @@ feature whose capability is missing; they do not probe for `404`.
 | `sync-transcode` | Transcoded renditions and effects on synchronized sensors |
 | `assets` | Media roots, file listing and asset probe |
 | `config-plan`, `diagnostics`, `sse` | As v1 |
+| `replay-scenes` | Capture replays as scene members, on one shared timeline |
 | `network-faults`, `recordings`, `metrics` | Reserved for later phases |
 
 ## Migration from v1
@@ -519,7 +573,8 @@ remove them.
 2. **Shared sensor pipeline and scoped apply.** One decode per sensor and one
    session per distinct upstream URL, with several outputs; changes restart only
    what they affect.
-3. **Assets.** Media roots, listing and probe.
+3. **Assets and scene replays.** Media roots, listing and probe; replays on a
+   shared scene timeline (capability `replay-scenes`).
 4. **Synchronized transcoding.** Transcoded renditions and effects on
    synchronized sensors; per-camera rejoin in scenes.
 5. **Device features.** Per-camera credentials, ONVIF identity, network faults,
