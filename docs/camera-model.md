@@ -2,8 +2,9 @@
 
 > **Status: phase 1 in progress, the rest proposed.** The engine serves
 > `version: 2` files, including cameras with several sensors and streams, camera
-> clocks and pre-encoded renditions. `vcam config migrate` converts v1 files,
-> and `/api/v2` is read-only, with events (see [Phases](#phases)). Everything
+> clocks and pre-encoded renditions. `vcam config migrate` converts v1 files.
+> `/api/v2` reads and changes cameras and scenes, with plans, admission reason
+> codes and events; per-clock restart is next (see [Phases](#phases)). Everything
 > else here is the target contract for the engine refactor and for clients such
 > as the web UI. v1 configurations keep loading; see
 > [Migration from v1](#migration-from-v1).
@@ -376,7 +377,7 @@ engine without the field serves v1 only.
 | `GET /health`, `GET /ready`, `GET /schema/config` | As v1; the schema describes v2 documents |
 | `POST /engine/actions` | As v1 |
 | `GET /cameras`, `GET /cameras/{id}` | Definitions with observed state |
-| `POST /cameras`, `PUT /cameras/{id}`, `PATCH /cameras/{id}`, `DELETE /cameras/{id}` | Create, replace, merge-patch (RFC 7396; arrays replace whole, except [stored sources](#relay)) or remove a camera |
+| `POST /cameras`, `PUT /cameras/{id}`, `PATCH /cameras/{id}`, `DELETE /cameras/{id}` | Create, replace, merge-patch (RFC 7396; arrays replace whole, except [stored sources](#relay)) or remove a camera. Removing a camera also removes it from its scene |
 | `POST /cameras/{id}/actions` | `{"action":"start"\|"stop"\|"restart"}`, transient |
 | `GET /scenes`, `GET /scenes/{id}` | Membership and clock state |
 | `PUT /scenes/{id}`, `DELETE /scenes/{id}` | Create or replace membership; dissolve a scene |
@@ -446,7 +447,21 @@ from `GET /scenes/{id}` when asking for confirmation.
 
 Camera effects: `add`, `remove`, `restart`, `update` (no restart), `none`.
 Scene effects: `form`, `reform`, `dissolve`, `none`. Server and replay effects:
-`restart`, `none`.
+`restart`, `none`. `reasons` lists why the plan is disruptive. A camera that
+restarts only because of something else carries a `reason`.
+
+A dry run and a refused disruptive change both keep their plan: apply it with
+`POST /config/apply` (`plan_id`, `allow_disruption`) instead of repeating the
+request. Camera and scene changes need a `version: 2` file; on a v1 file they
+return `409 config_version_mismatch`. Migrate the file, or plan a v2 document
+through `POST /config/plan`.
+
+**Writing back what you read.** A request body may include the read-only
+fields of a response (`scene`, `clock`, `state`, sensor `kind` and
+`credentials`); they are ignored. A reported `port` equal to the server default
+and a stream `path` equal to `<camera>/<stream>` stay implicit, so the camera
+keeps following those defaults. Edits keep the YAML comments on every node they
+keep.
 
 ### Resources
 
@@ -625,9 +640,13 @@ remove them.
      group. Pre-encoded renditions, upstream renditions and
      `sync_sensors: false` work. Scene `fps` and `frame_count`, stream
      `last_error`, and `/api/v2/events` are filled in.
-   - **1c. Writes.** v2 changes and plans, admission reason codes, and `PUT` in
-     the control API's CORS methods (capability `v2-writes`). Plans report the
-     engine-wide footprint of clock changes until `scoped-apply`.
+   - **1c. Writes.** Camera and scene changes with `dry_run` and
+     `allow_disruption`, v2 plans (`/config/plan`, `/config/reload`), admission
+     reason codes, camera actions on cameras without a clock, the v1 endpoints
+     listed as "As v1", and `PUT` in the control API's CORS methods (capability
+     `v2-writes`). Plans report the engine-wide footprint of clock changes until
+     `scoped-apply`. `GET /config` returns the declared v2 document; CLI
+     overrides appear in `provenance.overridden`.
    - **1d. Per-clock restart** (capability `scene-actions`).
 2. **Shared sensor pipeline, scoped apply and rejoin.** One decode per sensor
    and one session per distinct upstream URL, with several outputs; changes

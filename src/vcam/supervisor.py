@@ -475,6 +475,15 @@ class CameraCommand:
 
 
 @dataclass
+class StreamsCommand:
+    """One action on every publisher of a v2 camera, in order."""
+
+    keys: tuple[CameraKey, ...]
+    action: str  # "start" | "stop" | "restart"
+    future: Future = field(default_factory=Future)
+
+
+@dataclass
 class ApplyCommand:
     """Make ``stack`` the running stack.
 
@@ -490,7 +499,7 @@ class ApplyCommand:
     future: Future = field(default_factory=Future)
 
 
-ControlCommand = EngineCommand | CameraCommand | ApplyCommand
+ControlCommand = EngineCommand | CameraCommand | StreamsCommand | ApplyCommand
 
 
 class ApplyError(SupervisorError):
@@ -962,6 +971,8 @@ class Supervisor:
             return self._engine_action(command.action)
         if isinstance(command, CameraCommand):
             return self._camera_action(command.key, command.action)
+        if isinstance(command, StreamsCommand):
+            return {"streams": [self._camera_action(k, command.action) for k in command.keys]}
         if command.before_apply is not None:
             command.before_apply()
         if command.renamed and command.renamed[0] in self.held_keys:

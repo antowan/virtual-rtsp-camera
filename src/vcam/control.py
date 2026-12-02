@@ -32,7 +32,7 @@ from urllib.parse import urlsplit
 
 import yaml
 from pydantic import ValidationError
-from ruamel.yaml.comments import CommentedMap
+from ruamel.yaml.comments import CommentedMap, CommentedSeq
 
 from . import __version__
 from .config import (
@@ -51,12 +51,24 @@ from .config_store import (
     camera_fields,
     camera_nodes,
 )
-from .control_v2 import V2Views, declared_v2
+from .control_v2 import (
+    READ_ONLY,
+    V2Views,
+    admission_reasons,
+    camera_document,
+    declared_v2,
+    impact,
+    merge_patch,
+    plain,
+    replace_node,
+    validation_errors,
+)
 from .errors import ConfigError, SupervisorError, VcamError
 from .mediamtx import MediaMTXAPIError, MediaMTXClient
-from .model_v2 import StackV2, migrate_v1
+from .model_v2 import CameraV2, NotServableError, SceneSpec, StackV2, migrate_v1, to_v1
 from .models import CameraSpec, CameraStack, ControlSpec
 from .reconcile import (
+    AdmissionFailed,
     CameraKey,
     ChangePlan,
     MediaAdmission,
@@ -76,6 +88,7 @@ from .supervisor import (
     EngineCommand,
     LivePublisher,
     ManagedProcess,
+    StreamsCommand,
     Supervisor,
 )
 from .synchronized import SyncMember
@@ -427,6 +440,8 @@ class _Plan:
     """Proposed full document, committed on apply; None plans the file on disk."""
     target: CameraStack
     plan: ChangePlan
+    document: str = ""
+    """The full document ``target`` comes from (the file on disk when ``text`` is None)."""
     created_at: float = field(default_factory=time.time)
 
 
@@ -506,7 +521,7 @@ class Controller:
         # Separate history and cursors: v2 events name cameras by ID.
         self.events_v2 = EventLog(f"{self.instance_id}-v2")
         self._v2_states: dict[str, dict[Any, Any]] = {}
-        self._v2_declared: tuple[tuple[str, int], StackV2] | None = None
+        self._v2_declared: tuple[tuple[str | None, int], StackV2] | None = None
         self.logs = LogBuffer(redact=(self.token,))
         self._lock = threading.RLock()
         self._mutation = threading.Lock()
@@ -518,6 +533,13 @@ class Controller:
         """Revision of the YAML the runtime was last told to converge to."""
         self.applied_revision: str | None = revision
         self.target_stack = supervisor.stack
+        self._desired_text: str | None = self._declared_text or None
+        """The document the runtime converges to; v2 views describe it."""
+        if self.store is not None:
+            with contextlib.suppress(ConfigError):
+                document = self.store.read()
+                if document.revision == revision:
+                    self._desired_text = document.text
         self._launch_declared = declared or self.target_stack
         self._snapshot: dict[str, Any] = {}
         self._readiness = _PathReadiness()
@@ -898,20 +920,16 @@ class Controller:
         ]
 
     def _declared_v2(self) -> StackV2:
-        """The v2 document for the desired stack, parsed once per file revision."""
-        stack = self.target_stack
-        try:
-            document = self._read()
-        except ControlError:
-            return migrate_v1(stack)
-        key = (document.revision, id(stack))
+        """The v2 document the runtime converges to, parsed once per document."""
+        stack, text = self.target_stack, self._desired_text
+        key = (hashlib.sha256(text.encode()).hexdigest() if text else None, id(stack))
         cached = self._v2_declared
         if cached is not None and cached[0] == key:
             return cached[1]
         try:
-            declared = declared_v2(document.text, stack)
+            declared = declared_v2(text, stack) if text else migrate_v1(stack)
         except (ValidationError, yaml.YAMLError):
-            # An unreadable or mid-edit file must not hide the running cameras.
+            # An unreadable document must not hide the running cameras.
             declared = migrate_v1(stack)
         self._v2_declared = (key, declared)
         return declared
@@ -1135,13 +1153,16 @@ class Controller:
                 {"revision": document.revision},
             )
 
-    def _store_plan(self, plan: _Plan) -> dict[str, Any]:
-        if not plan.plan.restart_required:
-            self._admit(plan.target, plan.plan)
+    def _keep_plan(self, plan: _Plan) -> None:
         with self._lock:
             self._plans[plan.id] = plan
             while len(self._plans) > MAX_PLANS:
                 self._plans.popitem(last=False)
+
+    def _store_plan(self, plan: _Plan) -> dict[str, Any]:
+        if not plan.plan.restart_required:
+            self._admit(plan.target, plan.plan)
+        self._keep_plan(plan)
         stacks = (self.target_stack, plan.target)
         affected = set(plan.plan.added + plan.plan.updated + plan.plan.removed)
         if plan.plan.disruptive:
@@ -1173,7 +1194,10 @@ class Controller:
             **plan.plan.to_dict(),
         }
 
-    def _admit(self, target: CameraStack, plan: ChangePlan) -> MediaAdmission:
+    def _admit(
+        self, target: CameraStack, plan: ChangePlan, v2: StackV2 | None = None
+    ) -> MediaAdmission:
+        """Check listeners and media; ``v2`` reports per-source reasons by v2 ID."""
         if not self.media_slots.acquire(blocking=False):
             raise ControlError(429, "admission_busy", "all media inspection workers are busy")
         try:
@@ -1187,14 +1211,25 @@ class Controller:
             except SupervisorError as exc:
                 raise ControlError(409, "listener_unavailable", str(exc)) from exc
             return preflight(target, plan, self.supervisor.ffprobe)
-        except (OSError, VcamError, ValueError) as exc:
-            # Diagnostics from codecs, capture parsers or paths can contain credentials.
+        except AdmissionFailed as exc:
+            if v2 is None:
+                raise ControlError(422, "media_preflight_failed", MEDIA_PREFLIGHT_FAILED) from exc
             raise ControlError(
                 422,
-                "media_preflight_failed",
-                "media admission failed; check that enabled sources exist on the engine host "
-                "and contain a supported video track or replay",
+                "admission_failed",
+                "media admission failed",
+                {"reasons": admission_reasons(exc.rejections, v2, target.server.rtsp_port)},
             ) from exc
+        except (OSError, VcamError, ValueError) as exc:
+            if v2 is not None:
+                raise ControlError(
+                    422,
+                    "admission_failed",
+                    "media admission failed",
+                    {"reasons": [{"code": "unreadable_source", "message": "cannot read media"}]},
+                ) from exc
+            # Diagnostics from codecs, capture parsers or paths can contain credentials.
+            raise ControlError(422, "media_preflight_failed", MEDIA_PREFLIGHT_FAILED) from exc
         finally:
             self.media_slots.release()
 
@@ -1241,6 +1276,7 @@ class Controller:
                 idempotency_key,
                 payload,
                 owner_revision=document.revision,
+                document=text,
             )
 
     def _commit_and_apply(
@@ -1255,6 +1291,8 @@ class Controller:
         payload: Any,
         *,
         owner_revision: str,
+        document: str,
+        admission: MediaAdmission | None = None,
     ) -> dict[str, Any]:
         if plan.restart_required:
             raise ControlError(
@@ -1263,9 +1301,11 @@ class Controller:
                 "change startup-only settings locally and restart the daemon",
                 {"reasons": list(plan.restart_required)},
             )
-        admission = self._admit(target, plan)
-        if self.store is None and text is not None:
+        if admission is None:
+            admission = self._admit(target, plan)
+        if self.store is None and text is not None and text_version(text) != 2:
             text = _canonical_stack(parse_stack_text(text, None, allow_empty=True))
+        desired = text if text is not None else document
         revision = hashlib.sha256(text.encode()).hexdigest() if text is not None else base_revision
         operation = self._new_operation(kind)
         operation.result = {"revision": revision, "plan": plan.to_dict()}
@@ -1274,6 +1314,7 @@ class Controller:
             with self._lock:
                 self.expected_revision = revision
                 self.target_stack = target
+                self._desired_text = desired
                 operation.config_persisted = self.store is not None and text is not None
             self.events.publish("config", {"revision": revision})
             self.events_v2.publish("config", {"revision": revision})
@@ -1385,6 +1426,9 @@ class Controller:
 
     def plan(self, text: str | None, *, if_match: str | None) -> dict[str, Any]:
         """Preview converging to the file on disk, or to a proposed ``text``."""
+        return self._store_plan(self._new_plan(text, if_match))
+
+    def _new_plan(self, text: str | None, if_match: str | None) -> _Plan:
         document = self._read()
         if text is not None:
             _match(if_match, document.revision)
@@ -1396,9 +1440,10 @@ class Controller:
                     "the configuration file is version 2; plan a version 2 document",
                 )
         owner_revision = self.expected_revision
-        target, plan = self._document_plan(text if text is not None else document.text)
-        return self._store_plan(
-            _Plan(uuid.uuid4().hex, document.revision, owner_revision, text, target, plan)
+        source = text if text is not None else document.text
+        target, plan = self._document_plan(source)
+        return _Plan(
+            uuid.uuid4().hex, document.revision, owner_revision, text, target, plan, source
         )
 
     def _document_plan(self, text: str) -> tuple[CameraStack, ChangePlan]:
@@ -1457,6 +1502,7 @@ class Controller:
                 idempotency_key,
                 payload,
                 owner_revision=plan.owner_revision,
+                document=plan.document,
             )
             with self._lock:
                 self._plans.pop(plan_id, None)
@@ -1468,20 +1514,397 @@ class Controller:
         Reloading never changes the runtime by itself: callers apply the
         returned plan with ``apply(plan_id, if_match=base_revision)``.
         """
+        with self._mutation:
+            return self._store_plan(self._reload_plan())
+
+    def _reload_plan(self) -> _Plan:
         if self.store is None:
             raise ControlError(
                 409, "ephemeral_config", "inline stacks have no configuration file to reload"
             )
-        with self._mutation:
-            document = self._read()
-            owner_revision = self.expected_revision
-            target, plan = self._document_plan(document.text)
-            return self._store_plan(
-                _Plan(uuid.uuid4().hex, document.revision, owner_revision, None, target, plan)
+        document = self._read()
+        target, plan = self._document_plan(document.text)
+        return _Plan(
+            uuid.uuid4().hex,
+            document.revision,
+            self.expected_revision,
+            None,
+            target,
+            plan,
+            document.text,
+        )
+
+    # -- camera model v2 ------------------------------------------------------------
+
+    def config_v2(self) -> dict[str, Any]:
+        """As :meth:`config`, with the declared document in the v2 shape."""
+        payload = self.config()
+        document = self._read()
+        version = text_version(document.text)
+        try:
+            declared = (
+                StackV2.model_validate(yaml.safe_load(document.text))
+                if version == 2
+                else migrate_v1(parse_stack_text(document.text, self.config_path, allow_empty=True))
             )
+        except (ConfigError, ValidationError, ValueError) as exc:
+            raise ControlError(422, "invalid_config", str(exc)) from exc
+        payload.pop("effective", None)
+        return {**payload, "version": version, "declared": redact(declared.model_dump(mode="json"))}
+
+    def _render_v2(self, plan: _Plan, after: StackV2) -> dict[str, Any]:
+        return impact(
+            self._declared_v2(),
+            after,
+            plan.plan,
+            ports=(self.target_stack.server.rtsp_port, plan.target.server.rtsp_port),
+            plan_id=plan.id,
+            base_revision=plan.base_revision,
+        )
+
+    def _check_v2(self, text: str) -> tuple[StackV2, CameraStack]:
+        """Validate a v2 document; return it and the stack the engine would serve."""
+        try:
+            stack = StackV2.model_validate(yaml.safe_load(text))
+        except ValidationError as exc:
+            raise _invalid(validation_errors(exc)) from exc
+        except yaml.YAMLError as exc:
+            raise _invalid([{"path": "", "code": "yaml", "message": "invalid YAML"}]) from exc
+        try:
+            to_v1(stack)
+        except NotServableError as exc:
+            raise ControlError(501, "capability_unavailable", str(exc)) from exc
+        try:
+            return stack, self._validate(text)
+        except ControlError as exc:
+            raise _invalid(
+                [{"path": "", "code": exc.code, "message": redact_text(exc.message)}]
+            ) from exc
+
+    def _v2_plan(self, plan: _Plan) -> dict[str, Any]:
+        """Admit and keep a configuration plan; render it in the v2 shape."""
+        if text_version(plan.document) == 2:
+            after, _ = self._check_v2(plan.document)
+        else:
+            after = migrate_v1(plan.target)
+        if not plan.plan.restart_required:
+            self._admit(plan.target, plan.plan, after)
+        self._keep_plan(plan)
+        return self._render_v2(plan, after)
+
+    def plan_v2(self, text: str | None, *, if_match: str | None) -> dict[str, Any]:
+        if text is not None:
+            if text_version(text) != 2:
+                raise ControlError(
+                    409, "config_version_mismatch", "plan a version 2 document through /api/v2"
+                )
+            _match(if_match, self._read().revision)
+            self._check_v2(text)
+        return self._v2_plan(self._new_plan(text, if_match))
+
+    def reload_v2(self) -> dict[str, Any]:
+        with self._mutation:
+            return self._v2_plan(self._reload_plan())
+
+    def _edit_v2(
+        self,
+        kind: str,
+        payload: Any,
+        edit: Callable[[CommentedMap, StackV2], None],
+        *,
+        if_match: str | None,
+        idempotency_key: str | None,
+        dry_run: bool,
+        allow_disruption: bool,
+    ) -> dict[str, Any]:
+        """One v2 configuration change: edit, validate, admit, then plan or apply.
+
+        Returns the plan for a dry run, otherwise the accepted operation.
+        """
+        _require_bool(dry_run, "dry_run")
+        _require_bool(allow_disruption, "allow_disruption")
+        payload = {"request": payload, "allow_disruption": allow_disruption}
+        with self._mutation:
+            if not dry_run and (reused := self._reuse(idempotency_key, kind, payload)) is not None:
+                return reused
+            document = self._read()
+            self._check_precondition(document, if_match)
+            if config_version(document.data) != 2:
+                raise ControlError(409, "config_version_mismatch", V1_FILE)
+            try:
+                edit(document.data, self._declared_v2())
+                text = ConfigStore.preview(document)
+            except ConfigMigrationRequired as exc:
+                raise ControlError(409, "config_migration_required", str(exc)) from exc
+            after, target = self._check_v2(text)
+            plan = plan_changes(self.target_stack, target)
+            admission = None if plan.restart_required else self._admit(target, plan, after)
+            proposal = _Plan(
+                uuid.uuid4().hex,
+                document.revision,
+                self.expected_revision,
+                text,
+                target,
+                plan,
+                text,
+            )
+            rendered = self._render_v2(proposal, after)
+            if dry_run or (plan.disruptive and not allow_disruption):
+                self._keep_plan(proposal)
+            if dry_run:
+                return rendered
+            if plan.disruptive and not allow_disruption:
+                raise ControlError(
+                    409,
+                    "disruption_required",
+                    "this change restarts more than what it edits; review the plan and "
+                    "repeat the request with allow_disruption=true",
+                    {"plan": rendered},
+                )
+            return self._commit_and_apply(
+                kind,
+                document.revision,
+                text,
+                target,
+                plan,
+                plan.disruptive,
+                idempotency_key,
+                payload,
+                owner_revision=document.revision,
+                document=text,
+                admission=admission,
+            )
+
+    def _check_camera(
+        self, values: dict[str, Any], current: StackV2, replacing: str | None
+    ) -> None:
+        try:
+            camera = CameraV2.model_validate(values)
+        except ValidationError as exc:
+            raise _invalid(validation_errors(exc)) from exc
+        taken = {c.id for c in current.cameras} | {s.id for s in current.scenes}
+        taken |= {r.id for r in current.replays}
+        if camera.id in taken and camera.id != replacing:
+            raise ControlError(409, "id_in_use", f"id {camera.id!r} is already in use")
+        used = {
+            (current.effective_port(other), other.stream_path(stream)): other.id
+            for other in current.cameras
+            if other.id != replacing
+            for stream in other.streams
+        }
+        for stream in camera.streams:
+            key = (current.effective_port(camera), camera.stream_path(stream))
+            if key in used:
+                raise ControlError(
+                    409,
+                    "path_in_use",
+                    f"port {key[0]} path {key[1]!r} is used by camera {used[key]!r}",
+                    {"port": key[0], "path": key[1], "camera": used[key]},
+                )
+
+    def create_camera_v2(self, body: dict[str, Any], **options: Any) -> dict[str, Any]:
+        camera_id = body.get("id")
+        if not isinstance(camera_id, str):
+            raise _invalid([{"path": "id", "code": "missing", "message": "a camera needs an id"}])
+
+        def edit(data: CommentedMap, current: StackV2) -> None:
+            values = camera_document(body, camera_id, None, current.server.rtsp_port)
+            self._check_camera(values, current, None)
+            _section(data, "cameras").append(CommentedMap(values))
+
+        return self._edit_v2("v2.camera.create", body, edit, **options)
+
+    def _edit_camera(
+        self,
+        kind: str,
+        camera_id: str,
+        body: dict[str, Any],
+        build: Callable[[dict[str, Any], int], dict[str, Any]],
+        **options: Any,
+    ) -> dict[str, Any]:
+        if body.get("id", camera_id) != camera_id:
+            raise _invalid(
+                [{"path": "id", "code": "immutable", "message": "create a camera to change its id"}]
+            )
+
+        def edit(data: CommentedMap, current: StackV2) -> None:
+            nodes = _section(data, "cameras")
+            node = nodes[_index(nodes, camera_id, "camera")]
+            values = build(plain(node), current.server.rtsp_port)
+            self._check_camera(values, current, camera_id)
+            replace_node(node, values)
+
+        return self._edit_v2(kind, {"id": camera_id, "body": body}, edit, **options)
+
+    def replace_camera_v2(
+        self, camera_id: str, body: dict[str, Any], **options: Any
+    ) -> dict[str, Any]:
+        return self._edit_camera(
+            "v2.camera.replace",
+            camera_id,
+            body,
+            lambda stored, port: camera_document(body, camera_id, stored, port),
+            **options,
+        )
+
+    def patch_camera_v2(
+        self, camera_id: str, patch: dict[str, Any], **options: Any
+    ) -> dict[str, Any]:
+        if not patch:
+            raise ControlError(422, "invalid_request", "send a JSON merge patch object")
+        changes = {k: v for k, v in patch.items() if k not in READ_ONLY["camera"]}
+        return self._edit_camera(
+            "v2.camera.patch",
+            camera_id,
+            patch,
+            lambda stored, port: camera_document(
+                merge_patch(stored, changes), camera_id, stored, port
+            ),
+            **options,
+        )
+
+    def delete_camera_v2(self, camera_id: str, **options: Any) -> dict[str, Any]:
+        def edit(data: CommentedMap, _current: StackV2) -> None:
+            nodes = _section(data, "cameras")
+            del nodes[_index(nodes, camera_id, "camera")]
+            for scene in _section(data, "scenes") if "scenes" in data else ():
+                members = scene.get("cameras")
+                if isinstance(members, list) and camera_id in members:
+                    members.remove(camera_id)
+
+        return self._edit_v2("v2.camera.delete", {"id": camera_id}, edit, **options)
+
+    def put_scene_v2(self, scene_id: str, body: dict[str, Any], **options: Any) -> dict[str, Any]:
+        if body.get("replays"):
+            raise ControlError(
+                501, "capability_unavailable", "replays in scenes need capability replay-scenes"
+            )
+        if body.get("id", scene_id) != scene_id:
+            raise _invalid(
+                [{"path": "id", "code": "immutable", "message": "create a scene to change its id"}]
+            )
+        unknown = sorted(set(body) - {"id", "cameras", "replays", "state"})
+        if unknown:
+            raise _invalid(
+                [
+                    {"path": key, "code": "extra_forbidden", "message": "unknown field"}
+                    for key in unknown
+                ]
+            )
+        values = {"id": scene_id, "cameras": body.get("cameras", [])}
+        try:
+            SceneSpec.model_validate(values)
+        except ValidationError as exc:
+            raise _invalid(validation_errors(exc)) from exc
+
+        def edit(data: CommentedMap, current: StackV2) -> None:
+            others = {c.id for c in current.cameras} | {r.id for r in current.replays}
+            if scene_id in others:
+                raise ControlError(409, "id_in_use", f"id {scene_id!r} is already in use")
+            nodes = _section(data, "scenes")
+            index = _find(nodes, scene_id)
+            if index is None:
+                nodes.append(CommentedMap(values))
+            else:
+                replace_node(nodes[index], values)
+
+        return self._edit_v2("v2.scene.put", {"id": scene_id, "body": body}, edit, **options)
+
+    def delete_scene_v2(self, scene_id: str, **options: Any) -> dict[str, Any]:
+        def edit(data: CommentedMap, _current: StackV2) -> None:
+            nodes = _section(data, "scenes")
+            del nodes[_index(nodes, scene_id, "scene")]
+
+        return self._edit_v2("v2.scene.delete", {"id": scene_id}, edit, **options)
+
+    def camera_action_v2(
+        self, camera_id: str, action: str, *, idempotency_key: str | None
+    ) -> dict[str, Any]:
+        if action not in {"start", "stop", "restart"}:
+            raise ControlError(422, "invalid_action", f"unknown camera action {action!r}")
+        kind = f"v2.camera.{action}"
+        payload = {"id": camera_id}
+        with self._mutation:
+            if (reused := self._reuse(idempotency_key, kind, payload)) is not None:
+                return reused
+            stack = self._declared_v2()
+            camera = next((c for c in stack.cameras if c.id == camera_id), None)
+            if camera is None:
+                raise ControlError(404, "camera_not_found", f"no camera {camera_id!r}")
+            if not camera.enabled:
+                raise ControlError(409, "camera_disabled", "enable the camera before acting on it")
+            clock = stack.clock_of(camera)
+            if clock == "scene":
+                raise ControlError(
+                    409, "scene_action_required", "scene members start and stop with their scene"
+                )
+            if clock == "camera":
+                raise ControlError(
+                    501,
+                    "capability_unavailable",
+                    "acting on a camera with its own clock needs capability scene-actions",
+                )
+            if self.snapshot().get("engine") == "stopped":
+                raise ControlError(
+                    409, "engine_stopped", "start orchestration before acting on a camera"
+                )
+            port = camera.port or self.target_stack.server.rtsp_port
+            keys = tuple((port, camera.stream_path(stream)) for stream in camera.streams)
+            return self._submit(
+                self._new_operation(kind),
+                StreamsCommand(keys, action),
+                idempotency_key,
+                payload,
+            )
+
+    def scene_action_v2(self, scene_id: str, action: str) -> dict[str, Any]:
+        if action not in {"start", "stop", "restart"}:
+            raise ControlError(422, "invalid_action", f"unknown scene action {action!r}")
+        if not any(scene.id == scene_id for scene in self._declared_v2().scenes):
+            raise ControlError(404, "scene_not_found", f"no scene {scene_id!r}")
+        raise ControlError(
+            501, "capability_unavailable", "scene actions need capability scene-actions"
+        )
 
 
 # -- helpers ----------------------------------------------------------------------
+
+
+V1_FILE = (
+    "the configuration file is version 1; migrate it with `vcam config migrate`, "
+    "or plan a version 2 document"
+)
+
+
+def _invalid(errors: list[dict[str, str]]) -> ControlError:
+    return ControlError(422, "validation_failed", "the change is invalid", {"errors": errors})
+
+
+def _section(data: CommentedMap, key: str) -> Any:
+    """A top-level list of mappings in a v2 document, created when missing."""
+    if data.get(key) is None:
+        data[key] = CommentedSeq()
+    nodes = data[key]
+    if not isinstance(nodes, CommentedSeq) or any(not isinstance(n, CommentedMap) for n in nodes):
+        raise ConfigMigrationRequired(f"write {key} as a list of mappings before editing")
+    return nodes
+
+
+def _find(nodes: Any, item_id: str) -> int | None:
+    return next((i for i, node in enumerate(nodes) if node.get("id") == item_id), None)
+
+
+def _index(nodes: Any, item_id: str, kind: str) -> int:
+    index = _find(nodes, item_id)
+    if index is None:
+        raise ControlError(404, f"{kind}_not_found", f"no {kind} {item_id!r}")
+    return index
+
+
+MEDIA_PREFLIGHT_FAILED = (
+    "media admission failed; check that enabled sources exist on the engine host "
+    "and contain a supported video track or replay"
+)
 
 
 def _canonical_stack(stack: CameraStack) -> str:

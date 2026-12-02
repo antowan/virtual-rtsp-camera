@@ -150,23 +150,27 @@ def test_admission_preserves_real_packet_bytes_and_b_frame_timing(clip: Path) ->
 def test_admission_rejects_invalid_and_oversized_sources(clip: Path, monkeypatch) -> None:
     invalid = clip.with_name("invalid.mp4")
     invalid.write_bytes(b"not video")
-    with pytest.raises(SupervisorError, match="Cannot synchronize"):
+    with pytest.raises(SupervisorError, match="Cannot synchronize") as unreadable:
         admit_source(invalid)
+    assert unreadable.value.code == "unreadable_source"
+    assert "invalid.mp4" not in unreadable.value.reason
     monkeypatch.setattr("vcam.synchronized.MAX_SOURCE_BYTES", 10)
-    with pytest.raises(SupervisorError, match="64 MiB"):
+    with pytest.raises(SupervisorError, match="64 MiB") as large:
         admit_source(clip)
+    assert large.value.code == "source_too_large"
 
 
 def test_group_rejects_different_rates_or_scene_lengths(clip: Path) -> None:
     from dataclasses import replace
 
     source = admit_source(clip)
-    for incompatible in (
-        replace(source, rate=Fraction(25)),
-        replace(source, packets=source.packets[:-1]),
+    for incompatible, code in (
+        (replace(source, rate=Fraction(25)), "fps_mismatch"),
+        (replace(source, packets=source.packets[:-1]), "frame_count_mismatch"),
     ):
-        with pytest.raises(SupervisorError, match="identical rate/frame count"):
+        with pytest.raises(SupervisorError, match="identical rate/frame count") as rejected:
             compatible_sources([source, incompatible])
+        assert rejected.value.code == code
 
 
 def test_admission_supports_nonprototype_scene_and_fractional_rate(tmp_path: Path) -> None:

@@ -24,6 +24,27 @@ MAX_GROUP_BYTES = 256 * 1024 * 1024
 MAX_SOURCE_FRAMES = 108_000
 
 
+class AdmissionError(ValueError):
+    """A source fails admission; ``code`` is a stable reason code for clients."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+class SourceRejected(SupervisorError):
+    """Admission refused one source or one clock.
+
+    ``reason`` is safe to show API clients: it names no path and quotes no
+    decoder output. ``str()`` keeps the detailed message for logs and the CLI.
+    """
+
+    def __init__(self, code: str, reason: str, message: str | None = None) -> None:
+        super().__init__(message or reason)
+        self.code = code
+        self.reason = reason
+
+
 def media_backend() -> Any:
     try:
         import av
@@ -66,11 +87,11 @@ def has_idr(data: bytes) -> bool:
     types = []
     while position < len(data):
         if position + 4 > len(data):
-            raise ValueError("truncated AVCC NAL length")
+            raise AdmissionError("not_avcc", "truncated AVCC NAL length")
         size = int.from_bytes(data[position : position + 4], "big")
         position += 4
         if size == 0 or position + size > len(data):
-            raise ValueError("invalid AVCC NAL size")
+            raise AdmissionError("not_avcc", "invalid AVCC NAL size")
         types.append(data[position] & 31)
         position += size
     return 5 in types
@@ -82,50 +103,73 @@ def admit_source(path: Path) -> CopySource:
     try:
         with av.open(str(path)) as source:
             if len(source.streams.video) != 1:
-                raise ValueError("exactly one video stream is required")
+                raise AdmissionError("video_track_count", "exactly one video stream is required")
             stream = source.streams.video[0]
             rate = Fraction(stream.average_rate or 0)
-            if stream.codec_context.name != "h264" or not 1 <= rate <= 120:
-                raise ValueError(
-                    "H.264 with a constant native frame rate from 1 to 120 is required"
+            if stream.codec_context.name != "h264":
+                raise AdmissionError("not_h264", "H.264 video is required")
+            if not 1 <= rate <= 120:
+                raise AdmissionError(
+                    "fps_out_of_range", "a constant native frame rate from 1 to 120 is required"
                 )
             extra = stream.codec_context.extradata
             if not extra or len(extra) < 5 or extra[0] != 1 or extra[4] & 3 != 3:
-                raise ValueError("MP4-style four-byte AVCC NAL lengths are required")
+                raise AdmissionError(
+                    "not_avcc", "MP4-style four-byte AVCC NAL lengths are required"
+                )
             packets: list[CopyPacket] = []
             byte_size = 0
             for packet in source.demux(stream):
                 if not packet.size:
                     continue
                 if packet.pts is None or packet.dts is None or packet.time_base is None:
-                    raise ValueError("every access unit must have PTS, DTS and time base")
+                    raise AdmissionError(
+                        "missing_timestamps", "every access unit must have PTS, DTS and time base"
+                    )
                 pts = Fraction(packet.pts) * packet.time_base * rate
                 dts = Fraction(packet.dts) * packet.time_base * rate
                 duration = Fraction(packet.duration) * packet.time_base * rate
                 if pts.denominator != 1 or dts.denominator != 1 or duration != 1:
-                    raise ValueError("access units must have integral, constant one-frame timing")
+                    raise AdmissionError(
+                        "variable_frame_rate",
+                        "access units must have integral, constant one-frame timing",
+                    )
                 data = bytes(packet)
                 byte_size += len(data)
                 if byte_size > MAX_SOURCE_BYTES or len(packets) >= MAX_SOURCE_FRAMES:
-                    raise ValueError("source exceeds the 64 MiB / 108000-frame admission limit")
+                    raise AdmissionError(
+                        "source_too_large", "source exceeds the 64 MiB / 108000-frame limit"
+                    )
                 packets.append(CopyPacket(int(pts), int(dts), data, has_idr(data)))
             count = len(packets)
             if not count or sorted(packet.pts for packet in packets) != list(range(count)):
-                raise ValueError("presentation frames must cover one scene starting at PTS zero")
+                raise AdmissionError(
+                    "not_starting_at_zero",
+                    "presentation frames must cover one scene starting at PTS zero",
+                )
             if any(after.dts != before.dts + 1 for before, after in pairwise(packets)):
-                raise ValueError("DTS must advance exactly one native frame per access unit")
+                raise AdmissionError(
+                    "irregular_dts", "DTS must advance exactly one native frame per access unit"
+                )
             points = tuple(packet.pts for packet in packets if packet.idr)
             if not points or points[0] != 0 or tuple(sorted(points)) != points:
-                raise ValueError("scene must start with an IDR and have ordered IDR access points")
+                raise AdmissionError(
+                    "not_idr_start",
+                    "scene must start with an IDR and have ordered IDR access points",
+                )
             lead = max(1, 1 - packets[0].dts, *(packet.pts - packet.dts + 1 for packet in packets))
             if packets[0].dts > 0 or lead > 32:
-                raise ValueError("unsupported decode preroll / reordering depth")
+                raise AdmissionError(
+                    "unsupported_reordering", "unsupported decode preroll / reordering depth"
+                )
             offsets = [index for index, packet in enumerate(packets) if packet.idr]
             for start, end in pairwise([*offsets, count]):
                 first = packets[start].pts
                 last = packets[end].pts if end < count else count
                 if Fraction(last - first, rate) > 10:
-                    raise ValueError("IDR spacing must not exceed ten seconds")
+                    raise AdmissionError(
+                        "idr_interval_too_long", "IDR spacing must not exceed ten seconds"
+                    )
                 decoder = av.CodecContext.create("h264", "r")
                 decoder.extradata = extra
                 decoded_pts: list[int | None] = []
@@ -136,7 +180,9 @@ def admit_source(path: Path) -> CopySource:
                     decoded_pts.extend(frame.pts for frame in decoder.decode(tagged))
                 decoded_pts.extend(frame.pts for frame in decoder.decode(None))
                 if decoded_pts != list(range(first, last)):
-                    raise ValueError("each IDR segment must decode its complete closed GOP")
+                    raise AdmissionError(
+                        "open_gop", "each IDR segment must decode its complete closed GOP"
+                    )
         return CopySource(
             path.resolve(),
             rate,
@@ -145,8 +191,12 @@ def admit_source(path: Path) -> CopySource:
             lead,
             _file_hash(path),
         )
+    except AdmissionError as exc:
+        raise SourceRejected(exc.code, str(exc), f"Cannot synchronize {path}: {exc}") from exc
     except (OSError, ValueError, av.error.FFmpegError) as exc:
-        raise SupervisorError(f"Cannot synchronize {path}: {exc}") from exc
+        raise SourceRejected(
+            "unreadable_source", "cannot read the video", f"Cannot synchronize {path}: {exc}"
+        ) from exc
 
 
 def _file_hash(path: Path) -> str:
@@ -160,10 +210,19 @@ def _file_hash(path: Path) -> str:
 def compatible_sources(sources: list[CopySource]) -> None:
     if not sources:
         raise SupervisorError("synchronization group has no sources")
-    if len({(source.rate, source.frames) for source in sources}) != 1:
-        raise SupervisorError("synchronization group sources must have identical rate/frame count")
+    if len({source.rate for source in sources}) != 1:
+        raise SourceRejected(
+            "fps_mismatch", "synchronization group sources must have identical rate/frame count"
+        )
+    if len({source.frames for source in sources}) != 1:
+        raise SourceRejected(
+            "frame_count_mismatch",
+            "synchronization group sources must have identical rate/frame count",
+        )
     if sum(source.byte_size for source in sources) > MAX_GROUP_BYTES:
-        raise SupervisorError("synchronization group exceeds its 256 MiB compressed-source limit")
+        raise SourceRejected(
+            "clock_too_large", "synchronization group exceeds its 256 MiB compressed-source limit"
+        )
 
 
 def _publisher(

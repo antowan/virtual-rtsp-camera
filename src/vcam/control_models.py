@@ -100,6 +100,13 @@ class ProbeCamera(RequestBody):
     camera: CameraRef
 
 
+class ProbeSensor(RequestBody):
+    """``/api/v2/diagnostics/probe``: one sensor of one camera, by ID."""
+
+    camera: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+    sensor: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+
+
 class ErrorDetails(BaseModel):
     code: str
     message: str

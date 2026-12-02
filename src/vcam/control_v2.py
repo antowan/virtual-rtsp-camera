@@ -1,27 +1,34 @@
-"""Read-only views and events for ``/api/v2`` (camera model v2).
+"""Views, events and write helpers for ``/api/v2`` (camera model v2).
 
 The engine serves the publisher stack produced by :func:`vcam.model_v2.to_v1`.
 These helpers present it through the v2 model: the declared v2 document when the
 file is ``version: 2``, otherwise the v1 stack migrated in memory. Each v2
 stream maps to the publisher at the same port and path.
+
+Writes edit the YAML document in place (:func:`replace_node` keeps comments on
+the nodes it keeps) and report their footprint with :func:`impact`.
 """
 
 from __future__ import annotations
 
+import copy
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 import yaml
+from pydantic import BaseModel, ValidationError
+from ruamel.yaml.comments import CommentedMap, CommentedSeq
 
 from .config import text_version
 from .model_v2 import CameraV2, ReplayV2, SceneSpec, SensorSpec, StackV2, StreamSpec, migrate_v1
-from .models import CameraSpec, CameraStack
-from .sources import display_source, is_live_source
+from .models import CameraSpec, CameraStack, SimulationSpec, VideoSettings
+from .reconcile import CameraKey, ChangePlan, Rejection
+from .sources import display_source, is_live_source, redact_text
 
 API_VERSIONS = [1, 2]
-#: v2 resources and events are readable; writes ship with capability ``v2-writes``.
-CAPABILITIES = ["cameras", "scenes", "sse"]
+#: Per-clock restart (``scene-actions``) and scoped apply ship in later phases.
+CAPABILITIES = ["cameras", "config-plan", "diagnostics", "scenes", "sse", "v2-writes"]
 
 STREAM_STATUSES = frozenset(
     {
@@ -285,3 +292,318 @@ def _stream(camera: CameraV2, stream: StreamSpec) -> dict[str, Any]:
         "audio": stream.audio,
         "transport": stream.transport.value,
     }
+
+
+# ---------------------------------------------------------------------------
+# Writes
+# ---------------------------------------------------------------------------
+
+#: Response fields a client may send back unchanged; they are never stored.
+READ_ONLY = {"camera": {"scene", "clock", "state"}, "sensor": {"kind", "credentials"}}
+
+
+def validation_errors(exc: ValidationError) -> list[dict[str, str]]:
+    """``details.errors`` entries; messages are redacted like logs."""
+    return [
+        {
+            "path": ".".join(str(part) for part in error["loc"]),
+            "code": error["type"],
+            "message": redact_text(error["msg"]),
+        }
+        for error in exc.errors()
+    ]
+
+
+def merge_patch(target: Any, patch: Any) -> Any:
+    """RFC 7396 on plain JSON values: objects merge, ``null`` deletes, arrays replace."""
+    if not isinstance(patch, dict):
+        return copy.deepcopy(patch)
+    result = dict(target) if isinstance(target, dict) else {}
+    for key, value in patch.items():
+        if value is None:
+            result.pop(key, None)
+        else:
+            result[key] = merge_patch(result.get(key), value)
+    return result
+
+
+def plain(node: Any) -> Any:
+    """A YAML node as plain JSON-like values."""
+    if isinstance(node, dict):
+        return {str(key): plain(value) for key, value in node.items()}
+    if isinstance(node, list):
+        return [plain(value) for value in node]
+    return node
+
+
+def _defaults(model: type[BaseModel]) -> dict[str, Any]:
+    values: dict[str, Any] = {}
+    for name, field in model.model_fields.items():
+        if not field.is_required():
+            default = field.get_default(call_default_factory=True)
+            values[name] = (
+                default.model_dump(mode="json")
+                if isinstance(default, BaseModel)
+                else (default.value if hasattr(default, "value") else default)
+            )
+    return values
+
+
+def _prune(values: dict[str, Any], model: type[BaseModel], stored: dict[str, Any] | None) -> None:
+    """Drop ``None`` and default-valued fields the stored node did not spell out."""
+    defaults = _defaults(model)
+    for key in list(values):
+        value = values[key]
+        if value is None or (
+            key in defaults and value == defaults[key] and key not in (stored or {})
+        ):
+            del values[key]
+
+
+def _compact(values: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in values.items() if value is not None}
+
+
+def _match(items: Any, key: str) -> dict[Any, dict[str, Any]]:
+    if not isinstance(items, list):
+        return {}
+    return {item.get(key): item for item in items if isinstance(item, dict)}
+
+
+def camera_document(
+    values: dict[str, Any],
+    camera_id: str,
+    stored: dict[str, Any] | None,
+    default_port: int | None = None,
+) -> dict[str, Any]:
+    """The camera mapping to store for a submitted (or merged) representation.
+
+    Read-only response fields are dropped, so a client can send back what it
+    read. A sensor or stream that omits ``source`` keeps its stored source
+    (credentials and query options are never returned to clients). The
+    reported ``port`` and stream ``path`` stay implicit when they are defaults.
+    """
+    camera = {key: value for key, value in values.items() if key not in READ_ONLY["camera"]}
+    camera.pop("id", None)
+    camera = {"id": camera_id, **camera}
+    if camera.get("name") == camera_id:
+        camera.pop("name")
+    if camera.get("port") == default_port and not (stored or {}).get("port"):
+        camera.pop("port")
+    _prune(camera, CameraV2, stored)
+    stored_sensors = _match((stored or {}).get("sensors"), "id")
+    stored_streams = _match((stored or {}).get("streams"), "name")
+    if isinstance(camera.get("sensors"), list):
+        sensors = []
+        for item in camera["sensors"]:
+            if not isinstance(item, dict):
+                sensors.append(item)
+                continue
+            sensor = {k: v for k, v in item.items() if k not in READ_ONLY["sensor"]}
+            kept = stored_sensors.get(sensor.get("id"))
+            if "source" not in sensor and kept is not None and "source" in kept:
+                sensor["source"] = kept["source"]
+            if isinstance(sensor.get("simulation"), dict):
+                sensor["simulation"] = _compact(sensor["simulation"])
+            if sensor.get("simulation") == _compact(SimulationSpec().model_dump(mode="json")):
+                sensor.pop("simulation")
+            _prune(sensor, SensorSpec, kept)
+            sensors.append(sensor)
+        camera["sensors"] = sensors
+    if isinstance(camera.get("streams"), list):
+        streams = []
+        for item in camera["streams"]:
+            if not isinstance(item, dict):
+                streams.append(item)
+                continue
+            stream = dict(item)
+            if isinstance(stream.get("video"), dict):
+                stream["video"] = _compact(stream["video"])
+                if stream["video"] == _compact(VideoSettings().model_dump(mode="json")):
+                    stream["video"] = None
+            kept = stored_streams.get(stream.get("name"))
+            if "source" not in stream and kept is not None and kept.get("source") is not None:
+                stream["source"] = kept["source"]
+            if stream.get("path") == f"{camera_id}/{stream.get('name')}" and not (
+                kept and kept.get("path")
+            ):
+                stream.pop("path")
+            _prune(stream, StreamSpec, kept)
+            streams.append(stream)
+        camera["streams"] = streams
+    return camera
+
+
+def _identity(items: list[Any]) -> str | None:
+    for key in ("id", "name"):
+        if items and all(isinstance(item, dict) and key in item for item in items):
+            return key
+    return None
+
+
+def replace_node(target: CommentedMap, values: dict[str, Any]) -> None:
+    """Make ``target`` equal ``values``, reusing nodes (and their comments) it keeps.
+
+    Lists of mappings are matched by ``id`` or ``name``, so editing one sensor
+    keeps the comments on the others.
+    """
+    for key in [key for key in target if key not in values]:
+        del target[key]
+    for key, value in values.items():
+        current = target.get(key)
+        if isinstance(value, dict) and isinstance(current, CommentedMap):
+            replace_node(current, value)
+        elif (
+            isinstance(value, list)
+            and isinstance(current, CommentedSeq)
+            and (identity := _identity(value)) is not None
+        ):
+            nodes = {node.get(identity): node for node in current if isinstance(node, CommentedMap)}
+            items: list[Any] = []
+            for item in value:
+                node = nodes.pop(item[identity], None)
+                if node is None:
+                    items.append(item)
+                else:
+                    replace_node(node, item)
+                    items.append(node)
+            if items != list(current):
+                current[:] = items
+        elif key not in target:
+            # Place a new key after the keys that precede it, e.g. `name` after `id`.
+            before = set(list(values)[: list(values).index(key)])
+            target.insert(sum(1 for existing in target if existing in before), key, value)
+        elif plain(current) != value:
+            target[key] = value
+
+
+def impact(
+    before: StackV2,
+    after: StackV2,
+    plan: ChangePlan,
+    *,
+    ports: tuple[int, int],
+    plan_id: str | None = None,
+    base_revision: str | None = None,
+) -> dict[str, Any]:
+    """The v2 footprint of ``plan``: what each camera, scene, server and replay does.
+
+    Without capability ``scoped-apply`` a disruptive plan restarts the whole
+    engine, so it lists every enabled camera, server and replay.
+    """
+    touched = {*plan.added, *plan.removed, *plan.updated}
+
+    def keys(camera: CameraV2, default_port: int) -> set[CameraKey]:
+        port = camera.port or default_port
+        return {(port, camera.stream_path(stream)) for stream in camera.streams}
+
+    old = {camera.id: camera for camera in before.cameras}
+    new = {camera.id: camera for camera in after.cameras}
+    effects: dict[str, str] = {}
+    for camera_id in [*old, *(i for i in new if i not in old)]:
+        was, now = old.get(camera_id), new.get(camera_id)
+        if was is None:
+            effects[camera_id] = "add"
+        elif now is None:
+            effects[camera_id] = "remove"
+        elif (keys(was, ports[0]) | keys(now, ports[1])) & touched or (
+            plan.disruptive and (was.enabled or now.enabled)
+        ):
+            effects[camera_id] = "restart"
+        elif was.model_dump() != now.model_dump():
+            effects[camera_id] = "update"
+        else:
+            effects[camera_id] = "none"
+    changed = {i for i, effect in effects.items() if effect in {"add", "remove", "restart"}}
+    changed &= {
+        i for i in effects if (i in old and old[i].enabled) or (i in new and new[i].enabled)
+    }
+
+    old_scenes = {scene.id: scene for scene in before.scenes}
+    new_scenes = {scene.id: scene for scene in after.scenes}
+    scenes: list[dict[str, Any]] = []
+    regrouped: dict[str, str] = {}
+    for scene_id in [*old_scenes, *(i for i in new_scenes if i not in old_scenes)]:
+        was_scene, now_scene = old_scenes.get(scene_id), new_scenes.get(scene_id)
+        active_before = was_scene is not None and before.is_active(was_scene)
+        active_after = now_scene is not None and after.is_active(now_scene)
+        members = set(was_scene.cameras if was_scene else ()) | set(
+            now_scene.cameras if now_scene else ()
+        )
+        if active_after and not active_before:
+            effect = "form"
+        elif active_before and not active_after:
+            effect = "dissolve"
+        elif active_before and (
+            plan.disruptive or members & changed or set(was_scene.cameras) != set(now_scene.cameras)  # type: ignore[union-attr]
+        ):
+            effect = "reform"
+        else:
+            effect = "none"
+        scenes.append({"id": scene_id, "effect": effect})
+        if effect != "none":
+            for member in members:
+                regrouped.setdefault(member, scene_id)
+
+    reason = "the engine restarts: " + "; ".join(plan.disruptive_reasons)
+    cameras: list[dict[str, Any]] = []
+    for camera_id, effect in effects.items():
+        entry: dict[str, Any] = {"id": camera_id, "effect": effect}
+        was, now = old.get(camera_id), new.get(camera_id)
+        if effect == "restart" and was is not None and now is not None and was == now:
+            entry["reason"] = (
+                f"scene {regrouped[camera_id]} re-forms" if camera_id in regrouped else reason
+            )
+        cameras.append(entry)
+
+    server_ports = sorted(
+        {camera.port or ports[0] for camera in before.cameras if camera.enabled}
+        | {camera.port or ports[1] for camera in after.cameras if camera.enabled}
+    )
+    replay_ids = [r.id for r in before.replays] + [
+        r.id for r in after.replays if r.id not in {x.id for x in before.replays}
+    ]
+    return {
+        "plan_id": plan_id,
+        "base_revision": base_revision,
+        "disruptive": plan.disruptive,
+        "reasons": list(plan.disruptive_reasons),
+        "cameras": cameras,
+        "scenes": scenes,
+        "servers": [
+            {"port": port, "effect": "restart" if plan.disruptive else "none"}
+            for port in server_ports
+        ],
+        "replays": [
+            {"id": replay_id, "effect": "restart" if plan.disruptive else "none"}
+            for replay_id in replay_ids
+        ],
+        "restart_required": list(plan.restart_required),
+    }
+
+
+def admission_reasons(
+    rejections: tuple[Rejection, ...], stack: StackV2, default_port: int
+) -> list[dict[str, Any]]:
+    """``details.reasons`` for ``422 admission_failed``, naming v2 IDs."""
+    streams: dict[CameraKey, tuple[CameraV2, StreamSpec]] = {
+        (camera.port or default_port, camera.stream_path(stream)): (camera, stream)
+        for camera in stack.cameras
+        for stream in camera.streams
+    }
+    replays = {(replay.port, replay.effective_path): replay.id for replay in stack.replays}
+    reasons: list[dict[str, Any]] = []
+    for rejection in rejections:
+        entry: dict[str, Any] = {"code": rejection.code, "message": rejection.reason}
+        if rejection.camera is not None and rejection.camera in streams:
+            camera, stream = streams[rejection.camera]
+            entry = {
+                "camera": camera.id,
+                "sensor": stream.sensor,
+                "stream": stream.name,
+                **entry,
+            }
+        elif rejection.replay is not None and rejection.replay in replays:
+            entry = {"replay": replays[rejection.replay], **entry}
+        reasons.append(entry)
+    return reasons
