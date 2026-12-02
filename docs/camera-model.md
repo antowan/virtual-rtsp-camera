@@ -1,10 +1,10 @@
 # Camera model (v2)
 
-> **Status: proposed target, not implemented.** The running engine implements
-> the v1 model in [Configuration](configuration.md) and the
-> [Control API](control-api.md). This document is the shared contract for the
-> engine refactor and for clients such as the web UI. v1 configurations keep
-> loading; see [Migration from v1](#migration-from-v1).
+> **Status: phase 1a in progress, the rest proposed.** The engine loads
+> `version: 2` files that v1 can serve, `vcam config migrate` converts v1 files,
+> and `/api/v2` is read-only (see [Phases](#phases)). Everything else here is
+> the target contract for the engine refactor and for clients such as the web
+> UI. v1 configurations keep loading; see [Migration from v1](#migration-from-v1).
 
 ## Why a new model
 
@@ -565,6 +565,7 @@ feature whose capability is missing; they do not probe for `404`.
 | Capability | Feature |
 | --- | --- |
 | `cameras` | v2 cameras, sensors and streams |
+| `v2-writes` | `POST`, `PUT`, `PATCH`, `DELETE` and actions on `/api/v2` resources (phase 1b); without it `/api/v2` is read-only |
 | `scenes` | Scene resources |
 | `scene-actions` | Scene actions, and actions on cameras with their own clock, without restarting anything else |
 | `camera-rejoin` | Per-camera actions on scene members |
@@ -609,20 +610,50 @@ remove them.
 
 ## Phases
 
-1. **Model and API.** v2 loader, migration, and `/api/v2` on the current runtime:
-   one publisher per stream; camera clocks and scenes mapped onto the existing
-   sync engine; `sync_sensors: false`; admission reason codes;
-   `api_versions` in `/api/v1/status`; `PUT` added to the control API's CORS
-   methods. Plans report the engine-wide footprint of clock changes. Scene
-   actions ship in this phase only if the supervisor can restart one clock
-   alone (capability `scene-actions`); otherwise they move to phase 2.
-2. **Shared sensor pipeline and scoped apply.** One decode per sensor and one
-   session per distinct upstream URL, with several outputs; changes restart only
-   what they affect.
+1. **Model and API**, in two pull requests:
+   - **1a. Model and read-only API.** v2 loader and validation, `vcam config
+     migrate`, `api_versions` in `/api/v1/status`, and read-only `/api/v2`
+     (`status`, `cameras`, `scenes`, `replays`, `urls`). The runtime still runs
+     the v1 stack produced by conversion, so a v2 file is limited to what v1
+     can serve: one sensor and one stream per camera, single-segment paths
+     (set `path:` explicitly), and scenes of file cameras only. While the file
+     is v2, v1 camera changes and `vcam add` refuse to edit it with
+     `409 config_version_mismatch`; edit the file and reload instead. Clients
+     can build against v2 from here.
+   - **1b. Writes and clocks.** v2 changes and plans, camera clocks with several
+     sensors and pre-encoded renditions, `sync_sensors: false`, admission
+     reason codes, `PUT` in the control API's CORS methods, and per-clock
+     restart (capability `scene-actions`). Plans report the engine-wide
+     footprint of other clock changes until `scoped-apply`.
+2. **Shared sensor pipeline, scoped apply and rejoin.** One decode per sensor
+   and one session per distinct upstream URL, with several outputs; changes
+   restart only what they affect; per-camera actions on scene members
+   (capability `camera-rejoin`).
 3. **Assets and scene replays.** Media roots, listing and probe; replays on a
    shared scene timeline (capability `replay-scenes`).
 4. **Synchronized transcoding.** Transcoded renditions and effects on
-   synchronized sensors; per-camera rejoin in scenes.
+   synchronized sensors.
+
+**Runtime findings (v0.7.0).** These back the phase split above:
+
+- *Camera clocks fit the existing engine.* A `SyncGroup` is a list of
+  `(member, source, publish URL)` entries with one epoch, one start barrier
+  and one rate/frame-count check (`compatible_sources`). A camera clock is a
+  group whose members are the camera's copy streams; a scene is one group with
+  the members of all its cameras. Members are keyed by camera name today, which
+  is why v1 requires synchronized camera names to be unique across ports; v2
+  keys them by stream.
+- *Per-clock restart is missing but contained.* Granular apply already adds
+  and removes MediaMTX paths one camera at a time, and a `SyncGroup` starts and
+  stops independently of the rest of the engine. What is missing: a
+  synchronized camera cannot be added granularly (`_add_camera` builds its
+  runtime without group members), and `plan_changes` marks every sync change
+  as disruptive. A group start blocks the command queue for its barrier
+  (up to 15 s, plus a 1 s epoch lead).
+- *Rejoin already exists for failures.* A failed member restarts at the group's
+  current epoch and skips to the next IDR. Exposing it as a per-camera action
+  needs a held state for members, which v0.7.0 has only for independent
+  publishers; this does not depend on synchronized transcoding.
 5. **Device features.** Per-camera credentials, ONVIF identity, network faults,
    recordings.
 
