@@ -198,6 +198,11 @@ For shell clients, `vcam events --json` writes one JSON object per event to
 stdout as it arrives, including when piped. Use `--since <id>` to resume.
 Browser playback of RTSP is **not** enabled by the control API.
 
+Clients must not infer devices or stream groupings from camera names. The
+proposed [camera model v2](camera-model.md) adds cameras with sensors and
+streams, scenes, and `/api/v2`; until `GET /api/v1/status` lists `2` in
+`api_versions`, treat each v1 camera as one device with one stream.
+
 A Tauri client can store credentials in the OS-protected credential store
 and call the same API. Window closure should only close subscriptions, not
 stop the backend. Use the local OS service manager or Docker for daemon

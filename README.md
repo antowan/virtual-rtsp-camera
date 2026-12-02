@@ -209,6 +209,7 @@ for authentication, timeout and synthetic-publisher verification.
 | [Synchronized playback](docs/synchronized-playback.md) | opt-in `vcam run` shared scene groups, compatible assets, isolated recovery and Docker usage |
 | [Shared-clock experiment](docs/sync-prototype.md) | original synthetic feasibility harness and diagnostic measurements |
 | [Control API](docs/control-api.md) | opt-in `vcam run --control`: add, edit, start/stop cameras on a running engine without touching other streams |
+| [Camera model v2](docs/camera-model.md) | proposed: cameras with sensors and streams, scenes, `/api/v2` and migration from v1 |
 | [Running as a service](docs/service.md) | systemd (Linux) and launchd (macOS) installation |
 | [Docker](docs/docker.md) | image details, compose, multi-arch builds, aarch64/Jetson |
 | [Cheat sheet](CHEATSHEET.md) | one-page command map |

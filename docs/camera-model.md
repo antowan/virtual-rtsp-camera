@@ -1,0 +1,532 @@
+# Camera model (v2)
+
+> **Status: proposed target, not implemented.** The running engine implements
+> the v1 model in [Configuration](configuration.md) and the
+> [Control API](control-api.md). This document is the shared contract for the
+> engine refactor and for clients such as the web UI. v1 configurations keep
+> loading; see [Migration from v1](#migration-from-v1).
+
+## Why a new model
+
+v1 has one entity: a camera entry is one RTSP path fed by one source. A client
+that wants to show a device with main and sub streams, or a device with several
+channels, has to guess the grouping from names. `sync_group` also mixes two
+ideas: keeping renditions of one camera aligned, and keeping different cameras
+that film one scene aligned.
+
+v2 models what VCAM emulates: IP cameras.
+
+```mermaid
+flowchart LR
+  F["File"] --> S1
+  L["Live RTSP/UDP"] --> S2
+  subgraph C["Camera (device)"]
+    S1["Sensor: visible"] --> M1["Stream: main"]
+    S1 --> U1["Stream: sub"]
+    S2["Sensor: thermal"] --> M2["Stream: main"]
+  end
+  SC["Scene"] -. shared clock .-> C
+```
+
+## Concepts
+
+| Concept | Represents | Real-world equivalent |
+| --- | --- | --- |
+| **Camera** | A virtual device: identity, RTSP port, enablement, its sensors and streams | An IP camera or a video encoder |
+| **Sensor** | One video input with its timeline (loop, offset, pacing) and image effects | An image sensor, lens or encoder input (ONVIF video source) |
+| **Stream** | One published rendition of one sensor at one RTSP path | A stream profile such as main or sub (ONVIF media profile) |
+| **Scene** | A shared clock across cameras | Cameras filming the same space, recorded together |
+| **Replay** | A byte-for-byte RTSP replay of a capture on its own listener | A recorded camera, wire-exact |
+
+A sensor source is a file on the engine host or a live `rtsp://` / `udp://` URL.
+A sensor with a live source is a **relay**.
+
+## Rules
+
+1. **A stream renders exactly one sensor.** It never carries different footage.
+   Different footage is a different sensor or a different camera.
+2. **Device identity decides sensors versus cameras.** One physical multi-sensor
+   device (visible + thermal, multi-lens, multi-channel encoder) is one camera
+   with several sensors. Viewpoints that a consumer registers as separate devices
+   are separate cameras, joined by a scene when they must stay aligned.
+3. **Synchronization is never configured per stream.** Streams and sensors of
+   one camera are aligned by the camera (see [Synchronization](#synchronization))
+   unless it sets `sync_sensors: false`, and cameras are aligned only through a
+   scene.
+4. **A camera belongs to at most one scene.** A scene with fewer than two
+   enabled cameras is dormant: it is kept but runs no clock. Unlike v1, which
+   rejects a group with exactly one enabled camera, disabling a member never
+   requires editing the scene first.
+5. **Live sources have no timeline.** A camera's sensors are either all files or
+   all live. Live cameras cannot join a scene, loop, or start at an offset.
+6. **A camera has one RTSP port.** All its streams use it; paths are unique per port.
+7. **Identifiers are stable.** Camera, scene and replay IDs share one
+   engine-wide namespace: no two of them are equal, whatever their kind.
+   Sensor IDs and stream names are unique within their camera. Display names are
+   free text and never change URLs.
+8. **Every configuration change goes through one plan:** validation, media
+   admission, impact, then apply. No endpoint bypasses it. Actions (start,
+   stop, restart) are transient: they never change the configuration and
+   affect only their target camera or the members of their target scene.
+
+## Synchronization
+
+All levels use one mechanism, the existing
+[synchronized playback](synchronized-playback.md) engine: one scene epoch,
+frame-locked loop wrap, and rejoin at a future IDR after a failure.
+
+| Level | Aligned by | Configured by the user |
+| --- | --- | --- |
+| Streams of one sensor | The camera clock for pre-encoded renditions; the shared sensor pipeline (capability `shared-pipeline`) for transcoded ones | Never |
+| Sensors of one camera | The camera clock | Automatic for file cameras with more than one source; opt out with `sync_sensors: false` |
+| Cameras | The scene clock | Yes, with `scenes:` |
+
+A camera has a clock when it has more than one file source (sensors or
+pre-encoded renditions) or belongs to an active scene. A scene merges its
+cameras' clocks into one.
+
+A camera with `sync_sensors: false` has no clock: each sensor and each stream
+runs as an independent v1 publisher, so sources may differ in length, frame
+rate and codec, and effects, transcoding, audio and start offsets are allowed.
+Such a camera cannot join a scene and cannot use pre-encoded renditions, since
+nothing would keep them aligned. Use it for devices whose inputs do not need
+frame alignment, such as a visible and thermal pair cut from unrelated clips. Until `shared-pipeline` ships, a transcoded stream
+runs as its own publisher and is **not** frame-locked to the other streams of
+its sensor; clients must not claim otherwise.
+
+Every source on a clock must pass today's admission rules:
+
+- exactly one video track: H.264 with MP4-style four-byte AVCC NAL lengths;
+- constant, integral one-frame timing between 1 and 120 fps, every access unit
+  timestamped, presentation starting at PTS 0, DTS advancing one frame per
+  access unit, and limited decode reordering;
+- closed GOPs starting with an IDR, with IDR spacing of at most 10 s;
+- the **same frame rate and frame count as every other source on the clock**;
+- at most 108,000 frames and 64 MiB of compressed video per source, and
+  256 MiB per clock;
+- sensor and stream settings: loop, real time, no start offset, no audio, TCP
+  transport, `auto` or `copy` mode, no video settings, and the default
+  simulation (mode `normal`; no image, `flaky` or `stutter` effects).
+
+**Pre-encoded renditions.** A stream can set its own `source`: the same footage
+already encoded at another resolution or bitrate. VCAM publishes it unchanged
+and locks it to the sensor's clock. VCAM checks timing, not content. This is
+the main way to get frame-locked main and sub streams from files without
+transcoding.
+
+**v2.0 limitation.** A synchronized sensor publishes copy streams only: its own
+source or pre-encoded renditions. Transcoded renditions and image effects on
+synchronized sensors need the synchronized transcoding worker (phase 4).
+
+**Actions and recovery (target).** Starting, stopping or restarting one camera
+in a scene keeps the scene epoch, and the camera rejoins at its next IDR.
+Changing a scene's membership or a member's media re-forms the scene: every
+member restarts with a new epoch. Until per-camera rejoin ships, a camera action
+on a scene member returns `409 scene_action_required` and clients act on the scene.
+
+Scene actions, and camera actions on a camera with its own clock, need a
+runtime that restarts one clock without touching the rest of the engine. An
+engine that cannot do this omits capability `scene-actions` and answers these
+actions with `501 capability_unavailable`; clients then change the scene
+through a configuration plan, which reports the engine-wide footprint.
+
+## Relay
+
+A relay sensor consumes an upstream camera, optionally transforms it, and
+re-serves it.
+
+- **Passthrough:** a `copy` stream republishes the upstream video unchanged.
+- **Transform:** image effects, or a stream with `transcode` video settings
+  (resolution, fps, bitrate, codec, GOP), decode and re-encode the feed.
+- **Upstream renditions:** a stream can relay the upstream device's own
+  rendition, such as its sub stream, by setting `source`. VCAM does not align it
+  beyond what the upstream device provides.
+- **Sessions:** with `shared-pipeline`, each distinct upstream URL is opened
+  once and shared by every stream that uses it. A stream with its own upstream
+  `source` owns a separate session. Without it, each stream opens its own.
+- **Credentials:** API responses and logs show the URL without user info and
+  with any query replaced by `[REDACTED]`; the read-only sensor field
+  `credentials` tells whether user info is stored. A submitted URL replaces
+  the stored one completely; submit a URL without user info to clear
+  credentials. A value containing `[REDACTED]` is rejected with
+  `422 redacted_input`, as in v1.
+- **Keeping a stored source:** in `PUT` and `PATCH`, `sensors` and `streams`
+  arrays replace the stored arrays whole, with one exception: a submitted
+  sensor that matches a stored sensor by `id`, or a stream that matches by
+  `name`, keeps the stored `source` when it omits `source`. This keeps user
+  info and query options such as UDP `fifo_size` when a client round-trips a
+  `GET` response with `source` removed.
+
+## Configuration
+
+A v2 document declares `version: 2`. Without it, the file is read as v1.
+
+```yaml
+version: 2
+server:
+  rtsp_port: 8554
+
+cameras:
+  - id: gate                           # multi-sensor device, aligned by its own clock
+    name: North gate
+    sensors:
+      - id: visible
+        source: media/gate-rgb.mp4
+      - id: thermal
+        source: media/gate-ir.mp4
+    streams:
+      - {name: main, sensor: visible}
+      - {name: sub, sensor: visible, source: media/gate-rgb-640.mp4}   # pre-encoded rendition
+      - {name: main-ir, sensor: thermal}
+
+  - id: door
+    sensors: [{id: cam, source: media/door.mp4}]
+    streams: [{name: main, sensor: cam}]
+
+  - id: lobby                          # relay with an effect and a transcoded sub stream
+    port: 8555
+    sensors:
+      - id: cam
+        source: rtsp://user:pass@192.0.2.10/stream1
+        simulation: {mode: noise, noise_level: 20}
+    streams:
+      - {name: main, sensor: cam}
+      - {name: sub, sensor: cam, mode: transcode, video: {resolution: 640x360, bitrate: 800k}}
+
+scenes:
+  - id: entrance
+    cameras: [gate, door]
+
+replays:
+  - {id: cam1-capture, source: captures/cam1.pcapng, port: 8600}
+```
+
+`server`, `ingest` and `control` keep their v1 meaning.
+
+### Camera
+
+| Field | Default | Notes |
+| --- | --- | --- |
+| `id` | required | Stable, engine-wide unique, `[A-Za-z0-9][A-Za-z0-9_.-]*` |
+| `name` | `id` | Display name |
+| `enabled` | `true` | Disabled cameras publish nothing |
+| `port` | `server.rtsp_port` | RTSP port for every stream of the camera |
+| `sync_sensors` | `true` | `false` runs sensors and streams independently; see [Synchronization](#synchronization) |
+| `sensors` | required | One or more |
+| `streams` | required | One or more |
+
+### Sensor
+
+| Field | Default | Notes |
+| --- | --- | --- |
+| `id` | required | Unique within the camera |
+| `source` | required on create | File path (relative to the config) or `rtsp://` / `udp://` URL; see [keeping a stored source](#relay) |
+| `loop` | `true` | Files only |
+| `realtime` | `true` | Pace files at their native rate; files only |
+| `start_offset` | `0` | Seconds; files only, not on a clock |
+| `source_timeout` | `5` | Live read timeout in seconds |
+| `simulation` | `normal` | v1 [simulation modes](simulation-modes.md), applied to every stream of the sensor |
+
+### Stream
+
+| Field | Default | Notes |
+| --- | --- | --- |
+| `name` | required | Unique within the camera; for example `main`, `sub` |
+| `sensor` | required | Sensor ID in the same camera |
+| `path` | `<camera-id>/<name>` | RTSP path; one or more ID segments joined by `/` |
+| `source` | none | Pre-encoded or upstream rendition of the sensor (see above) |
+| `mode` | `auto` | `auto`, `copy` or `transcode`; effects force `transcode` |
+| `video` | none | v1 video settings: codec, encoder, resolution, fps, bitrate, gop, preset |
+| `audio` | `false` | Publish the audio track; not on a clock |
+| `transport` | `tcp` | Transport from the publisher to the media server |
+
+### Scene
+
+| Field | Notes |
+| --- | --- |
+| `id` | Engine-wide unique |
+| `cameras` | File camera IDs; each camera in at most one scene. Active with two or more enabled members, dormant otherwise |
+
+### Replay
+
+v1 `ReplaySpec` fields, with `id` in place of `name` and an optional `path`
+(default `id`). A replay serves `rtsp://<host>:<port>/<path>` on its own
+listener and has no sensors, streams or effects.
+
+## Addressing
+
+A stream is served at `rtsp://<host>:<camera.port>/<path>`. The default path is
+`<camera-id>/<stream-name>`, for example `rtsp://host:8554/gate/main`. Server
+authentication applies to every stream; per-camera credentials are a later
+phase.
+
+## Control API v2
+
+Paths are relative to `/api/v2`. Authentication, `ETag` / `If-Match` revisions
+(`428` when missing, `412` when stale), `Idempotency-Key`, `202` operations,
+the error envelope and authenticated SSE work as in
+[v1](control-api.md#rest-contract). `/api/v1` keeps working during the
+transition; [Changes from v1](#changes-from-v1) lists what differs.
+
+**Discovery.** An engine that serves v2 also reports `api_versions: [1, 2]` in
+`GET /api/v1/status`. Clients read it there instead of probing `/api/v2`; an
+engine without the field serves v1 only.
+
+| Endpoint | Use |
+| --- | --- |
+| `GET /status` | As v1, with `api_version: 2`, `api_versions` and `capabilities` |
+| `GET /health`, `GET /ready`, `GET /schema/config` | As v1; the schema describes v2 documents |
+| `POST /engine/actions` | As v1 |
+| `GET /cameras`, `GET /cameras/{id}` | Definitions with observed state |
+| `POST /cameras`, `PUT /cameras/{id}`, `PATCH /cameras/{id}`, `DELETE /cameras/{id}` | Create, replace, merge-patch (RFC 7396; arrays replace whole, except [stored sources](#relay)) or remove a camera |
+| `POST /cameras/{id}/actions` | `{"action":"start"\|"stop"\|"restart"}`, transient |
+| `GET /scenes`, `GET /scenes/{id}` | Membership and clock state |
+| `PUT /scenes/{id}`, `DELETE /scenes/{id}` | Create or replace membership; dissolve a scene |
+| `POST /scenes/{id}/actions` | Start, stop or restart every member together (capability `scene-actions`) |
+| `GET /replays`, `GET /replays/{id}` | Read-only; change replays with a configuration plan |
+| `GET /urls` | `[{camera, stream, kind, url}]` without credentials |
+| `GET /config`, `POST /config/plan`, `/config/reload`, `/config/apply` | As v1, with v2 documents |
+| `GET /operations/{id}`, `/logs`, `/events` | As v1 |
+| `POST /diagnostics/doctor`, `/diagnostics/probe` | Probe accepts `{"source":…}` or `{"camera":id,"sensor":id}` |
+| `GET /assets`, `POST /assets/probe` | Files under configured media roots (capability `assets`) |
+
+### Changes from v1
+
+Everything not listed here behaves as in v1.
+
+| v1 | v2 |
+| --- | --- |
+| Cameras addressed as `/cameras/{port}/{name}` | `/cameras/{id}` |
+| `/sync-groups`, `/sync-groups/{name}` | `/scenes`, `/scenes/{id}`, writable |
+| Path-style actions `/cameras/{port}/{name}/{action}`, `/engine/{action}` | Only the `/actions` form |
+| Disruptive camera changes refused with `409 full_apply_required`; the client re-plans through `/config/plan` and `/config/apply` | `409 disruption_required` with the plan in `error.details.plan`; repeat the request with the `allow_disruption=true` query flag |
+| Camera changes have no dry run | `dry_run=true` query flag |
+| `allow_disruption` in the body of `/config/apply` and `/engine/actions`, `409 disruption_not_acknowledged` without it | Unchanged; the query flag applies only to camera and scene changes |
+| `409 group_action_required` | `409 scene_action_required` |
+| `422 invalid_config`, `422 invalid_camera` | `422 validation_failed`, with `details.errors` |
+| `404 sync_group_not_found` | `404 scene_not_found` |
+| `422 media_preflight_failed`, one generic message | `422 admission_failed`, with per-source reason codes |
+| Capabilities `camera-crud`, `camera-actions` | `cameras` |
+
+### Impact and confirmation
+
+Every configuration change (`POST`, `PUT`, `PATCH`, `DELETE` on cameras and
+scenes) accepts two query flags:
+
+- `dry_run=true` validates, runs media admission, and returns `200` with the
+  plan. Nothing changes.
+- `allow_disruption=true` is required when the plan is disruptive. Without it a
+  disruptive change returns `409 disruption_required` with the plan in
+  `error.details.plan`.
+
+A change is **disruptive** when it restarts anything other than the cameras it
+creates, edits or removes: another camera, a scene, a media server, or a replay.
+
+The plan reports the real footprint. Without capability `scoped-apply`, a
+change that touches a clock restarts the whole engine, as in v1, and the plan
+lists every camera, server and replay.
+
+Actions have no plan and no `dry_run`. A camera action affects only that
+camera; a scene action affects exactly the scene's members, which clients list
+from `GET /scenes/{id}` when asking for confirmation.
+
+```json
+{
+  "plan_id": "c1f…",
+  "base_revision": "rev-41",
+  "disruptive": true,
+  "cameras": [
+    {"id": "gate", "effect": "restart"},
+    {"id": "door", "effect": "restart", "reason": "scene entrance re-forms"}
+  ],
+  "scenes": [{"id": "entrance", "effect": "reform"}],
+  "servers": [],
+  "replays": [],
+  "restart_required": []
+}
+```
+
+Camera effects: `add`, `remove`, `restart`, `update` (no restart), `none`.
+Scene effects: `form`, `reform`, `dissolve`, `none`. Server and replay effects:
+`restart`, `none`.
+
+### Resources
+
+```json
+{
+  "id": "gate",
+  "name": "North gate",
+  "enabled": true,
+  "port": 8554,
+  "scene": "entrance",
+  "clock": "scene",
+  "sensors": [
+    {"id": "visible", "kind": "file", "source": "media/gate-rgb.mp4",
+     "credentials": false, "loop": true, "realtime": true, "start_offset": 0, "source_timeout": 5,
+     "simulation": {"mode": "normal"}}
+  ],
+  "streams": [
+    {"name": "main", "sensor": "visible", "path": "gate/main", "source": null,
+     "mode": "auto", "video": null, "audio": false, "transport": "tcp"}
+  ],
+  "state": {
+    "status": "running",
+    "streams": [
+      {"name": "main", "status": "running", "effective_mode": "copy",
+       "url": "rtsp://host:8554/gate/main", "generation": 3, "restarts": 0,
+       "last_error": null}
+    ]
+  }
+}
+```
+
+`scene`, `clock` (`none`, `camera` or `scene`; always `none` with
+`sync_sensors: false`), `kind` (`file`, `rtsp` or `udp`),
+`credentials` and `state` are read-only. Scene membership is edited through `/scenes`.
+
+Stream `status` is `starting`, `running`, `restarting`, `stopped`, `suspended`,
+`waiting-for-source`, `failed` or `unknown`. The engine normalizes runtime
+states: a synchronized publisher that is `waiting` is `starting`, `publishing`
+is `running`, and `recovering` is `restarting`. `unknown` is not evidence of a
+decoded frame.
+
+Camera `status` is derived from its streams, first match wins:
+
+| Camera status | Condition |
+| --- | --- |
+| `disabled` | The camera is disabled |
+| `running` | Every stream is `running` |
+| `degraded` | At least one stream is `running` |
+| `failed` | Any stream is `failed` |
+| `starting` | Any stream is `starting`, `restarting` or `waiting-for-source` |
+| `stopped` | Every stream is `stopped` or `suspended` |
+| `unknown` | Otherwise |
+
+```json
+{
+  "id": "entrance",
+  "cameras": ["gate", "door"],
+  "state": {
+    "status": "running",
+    "epoch_ns": 1764470000000000000,
+    "fps": 25,
+    "frame_count": 7500,
+    "lead_frames": 2,
+    "members": [
+      {"camera": "gate", "sensor": "visible", "stream": "main", "status": "running"}
+    ]
+  }
+}
+```
+
+Scene `status`, first match wins: `dormant` (fewer than two enabled members),
+`failed` (any member failed), `stopped` (every member stopped or suspended),
+`forming` (no epoch yet), `running` (every member running), otherwise
+`rejoining`.
+
+### Errors
+
+| HTTP | Code | When |
+| --- | --- | --- |
+| 404 | `camera_not_found`, `scene_not_found`, `replay_not_found` | Unknown ID |
+| 409 | `disruption_required` | Disruptive plan without `allow_disruption=true` |
+| 409 | `scene_action_required` | Per-camera action on a scene member before rejoin ships |
+| 409 | `path_in_use`, `listener_unavailable`, `id_in_use` | Address or ID conflict |
+| 409 | `config_version_mismatch` | v1 `/config/plan` given a v1 document while the file is v2 |
+| 412 / 428 | `revision_mismatch` / `precondition_required` | Stale or missing `If-Match` |
+| 422 | `validation_failed` | `details.errors: [{path, code, message}]` |
+| 422 | `redacted_input` | A submitted value contains `[REDACTED]` |
+| 422 | `admission_failed` | `details.reasons: [{camera, sensor, stream, code, message}]` |
+| 501 | `capability_unavailable` | Feature not offered by this engine |
+| 503 | `engine_starting` | Before the first supervisor snapshot |
+
+Admission reason codes: `unreadable_source`, `video_track_count`, `not_h264`,
+`not_avcc`, `missing_timestamps`, `variable_frame_rate`, `fps_out_of_range`,
+`not_starting_at_zero`, `irregular_dts`, `unsupported_reordering`,
+`not_idr_start`, `open_gop`, `idr_interval_too_long`, `source_too_large`,
+`clock_too_large`, `fps_mismatch`, `frame_count_mismatch`, `source_changed`.
+Messages never contain credentials.
+
+### Events
+
+| Event | Data |
+| --- | --- |
+| `engine` | `{state}` |
+| `config` | `{revision}` |
+| `camera` | `{id, status}`; `removed` when deleted |
+| `stream` | `{camera, stream, status}` |
+| `scene` | `{id, status, epoch_ns}` |
+| `resync` | Refetch snapshots, then resubscribe |
+
+### Capabilities
+
+`GET /status` lists the features this engine offers. Clients hide or disable a
+feature whose capability is missing; they do not probe for `404`.
+
+| Capability | Feature |
+| --- | --- |
+| `cameras` | v2 cameras, sensors and streams |
+| `scenes` | Scene resources |
+| `scene-actions` | Scene actions, and actions on cameras with their own clock, without restarting anything else |
+| `camera-rejoin` | Per-camera actions on scene members |
+| `scoped-apply` | Changes restart only the affected cameras, scenes, servers and replays |
+| `shared-pipeline` | One decode per sensor and one session per distinct upstream URL; streams of a sensor frame-locked |
+| `sync-transcode` | Transcoded renditions and effects on synchronized sensors |
+| `assets` | Media roots, file listing and asset probe |
+| `config-plan`, `diagnostics`, `sse` | As v1 |
+| `network-faults`, `recordings`, `metrics` | Reserved for later phases |
+
+## Migration from v1
+
+A v1 file loads unchanged and is converted in memory. `vcam config migrate`
+writes the v2 document and keeps the original as a backup. Conversion is
+lossless and keeps every existing RTSP URL.
+
+| v1 | v2 |
+| --- | --- |
+| Camera entry `name` | Camera `id` (allocation below) |
+| `port`, `enabled` | Camera `port`, `enabled` |
+| `source`, `loop`, `realtime`, `start_offset`, `source_timeout`, `simulation` | Sensor `main` |
+| `mode`, `video`, `audio`, `transport` | Stream `main`, with `path: <name>` to keep the URL |
+| `sync_group: X` | Scene `X` listing those cameras, dormant with fewer than two enabled members |
+| Replay `name` | Replay `id` (allocation below), with `path: <name>` to keep the URL |
+| Legacy top-level `streams:` list (an alias of `cameras:` in v1) | Read as v1 `cameras:`; in a `version: 2` document, `streams` exists only inside a camera |
+
+IDs are allocated over cameras in file order, then replays in file order, then
+scenes: the v1 name if still free, otherwise `<name>-<port>` (scenes:
+`<name>-scene`), otherwise that value with `-2`, `-3` and so on.
+
+During the transition `/api/v1` serves a camera only if it has one sensor, one
+stream without `source`, and a single-segment path that is a valid v1 name;
+that path is its v1 `name`. Other cameras are omitted from v1 listings, and v1
+mutations never change them. `/api/v1/sync-groups` lists each active scene as a
+group named by the scene ID, with only its v1-visible members.
+
+While the configuration file is v2, v1 `/config/plan` accepts only v2
+documents and rejects a v1 document with `409 config_version_mismatch`. A v1
+document cannot describe the cameras v1 hides, so applying one would silently
+remove them.
+
+## Phases
+
+1. **Model and API.** v2 loader, migration, and `/api/v2` on the current runtime:
+   one publisher per stream; camera clocks and scenes mapped onto the existing
+   sync engine; `sync_sensors: false`; admission reason codes;
+   `api_versions` in `/api/v1/status`; `PUT` added to the control API's CORS
+   methods. Plans report the engine-wide footprint of clock changes. Scene
+   actions ship in this phase only if the supervisor can restart one clock
+   alone (capability `scene-actions`); otherwise they move to phase 2.
+2. **Shared sensor pipeline and scoped apply.** One decode per sensor and one
+   session per distinct upstream URL, with several outputs; changes restart only
+   what they affect.
+3. **Assets.** Media roots, listing and probe.
+4. **Synchronized transcoding.** Transcoded renditions and effects on
+   synchronized sensors; per-camera rejoin in scenes.
+5. **Device features.** Per-camera credentials, ONVIF identity, network faults,
+   recordings.
+
+## Open questions
+
+- Mixing live and file sensors in one camera.
+- Audio on synchronized sensors.
+- Uploading media through the API.
