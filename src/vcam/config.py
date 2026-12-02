@@ -125,6 +125,12 @@ def parse_stack_text(text: str, path: Path | None, *, allow_empty: bool = False)
             stack = CameraStack.model_validate(
                 _normalise_legacy({key: value for key, value in raw.items() if key != "version"})
             )
+            nested = [camera.name for camera in stack.cameras if "/" in camera.name]
+            if nested:
+                raise ConfigError(
+                    f"{path}: camera names must be one path segment in a version 1 file: "
+                    f"{nested}; use a version 2 file for multi-segment paths"
+                )
         else:
             raise ConfigError(f"{path}: unsupported config version {version!r} (use 1 or 2)")
     except ValidationError as exc:

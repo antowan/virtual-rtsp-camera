@@ -23,13 +23,13 @@ def write_config(tmp_path: Path, payload: dict, name: str = "cameras.yaml") -> P
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("name", ["cam 1", "cam/1", "-cam", "", "cam?1"])
+@pytest.mark.parametrize("name", ["cam 1", "cam/", "/cam", "a//b", "-cam", "", "cam?1"])
 def test_invalid_camera_names_rejected(video_file: Path, name: str) -> None:
     with pytest.raises(ValidationError):
         CameraSpec(name=name, source=video_file)
 
 
-@pytest.mark.parametrize("name", ["cam1", "cam-north", "cam_north", "cam.1", "A1"])
+@pytest.mark.parametrize("name", ["cam1", "cam-north", "cam_north", "cam.1", "A1", "gate/main"])
 def test_valid_camera_names_accepted(video_file: Path, name: str) -> None:
     assert CameraSpec(name=name, source=video_file).name == name
 
