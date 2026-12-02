@@ -131,6 +131,13 @@ to `/api/v1`.
 | `GET /operations/{id}`, `/logs`, `/events` | Poll completion, get recent backend logs, or subscribe to authenticated `text/event-stream` updates. |
 | `POST /diagnostics/doctor`, `/diagnostics/probe` | Read-only backend capability check or bounded source inspection. Probe accepts `{"source":"clip.mp4"}` or `{"camera":{"port":8554,"name":"lobby"}}`. No caller-chosen executable or installation. |
 
+**API v2 (read-only preview).** `GET /api/v1/status` lists `api_versions`.
+When it includes `2`, `/api/v2` serves `status`, `cameras`, `cameras/{id}`,
+`scenes`, `scenes/{id}`, `replays`, `replays/{id}` and `urls` in the
+[camera model v2](camera-model.md#control-api-v2) shape, for v1 and v2 files
+alike. It has no write endpoints yet (capability `v2-writes`); change cameras
+through `/api/v1` or a configuration plan.
+
 **Write sequence.** On startup, wait for `GET /ready` to return `200`. Status is
 available earlier; a valid camera edit before the first supervisor snapshot
 returns `503` (`engine_starting`). Read the current config and retain its `ETag`. Send it in

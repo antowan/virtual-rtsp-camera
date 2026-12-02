@@ -118,6 +118,28 @@ def test_add_rejects_duplicate_names(tmp_path: Path, video_file: Path) -> None:
     assert "duplicate camera path" in result.output
 
 
+def test_add_refuses_a_version_2_file(tmp_path: Path, video_file: Path) -> None:
+    path = tmp_path / "cameras.yaml"
+    text = yaml.safe_dump(
+        {
+            "version": 2,
+            "cameras": [
+                {
+                    "id": "lobby",
+                    "sensors": [{"id": "cam", "source": str(video_file)}],
+                    "streams": [{"name": "main", "sensor": "cam", "path": "lobby"}],
+                }
+            ],
+        }
+    )
+    path.write_text(text, encoding="utf-8")
+
+    result = invoke("add", str(video_file), "--config", str(path), "--name", "extra")
+    assert result.exit_code == 1
+    assert "version 2" in result.output
+    assert path.read_text(encoding="utf-8") == text
+
+
 def test_list_shows_urls(tmp_path: Path, video_file: Path) -> None:
     path = tmp_path / "cameras.yaml"
     invoke("init", str(path), "--source", str(video_file))
@@ -494,3 +516,48 @@ def test_doctor_reports_toxiproxy_status(monkeypatch: pytest.MonkeyPatch) -> Non
     )
     result = invoke("doctor")
     assert "OK   toxiproxy: cli: /usr/local/bin/toxiproxy-cli" in result.output
+
+
+def test_config_migrate_keeps_urls_relative_paths_and_a_backup(tmp_path: Path) -> None:
+    (tmp_path / "media").mkdir()
+    (tmp_path / "media" / "a.mp4").write_bytes(b"\x00" * 64)
+    path = tmp_path / "cameras.yaml"
+    original = yaml.safe_dump(
+        {
+            "cameras": [
+                {"name": "front", "source": "media/a.mp4", "sync_group": "scene"},
+                {"name": "rear", "source": "media/a.mp4", "sync_group": "scene"},
+                {"name": "lobby", "source": "media/a.mp4"},
+                {"name": "lobby", "source": "media/a.mp4", "port": 8555},
+            ]
+        }
+    )
+    path.write_text(original, encoding="utf-8")
+    before = load_stack(path)
+
+    preview = invoke("config", "migrate", "--config", str(path), "--dry-run")
+    assert preview.exit_code == 0, preview.output
+    assert path.read_text(encoding="utf-8") == original
+
+    result = invoke("config", "migrate", "--config", str(path))
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / "cameras.yaml.v1.bak").read_text(encoding="utf-8") == original
+    migrated = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert migrated["version"] == 2
+    assert migrated["cameras"][0]["sensors"][0]["source"] == "media/a.mp4"
+    assert [c["id"] for c in migrated["cameras"]] == ["front", "rear", "lobby", "lobby-8555"]
+    assert migrated["scenes"] == [{"id": "scene", "cameras": ["front", "rear"]}]
+    after = load_stack(path)
+    assert [(after.effective_port(c), c.name) for c in after.cameras] == [
+        (before.effective_port(c), c.name) for c in before.cameras
+    ]
+
+    again = invoke("config", "migrate", "--config", str(path))
+    assert again.exit_code == 1 and "already version 2" in again.output
+
+
+def test_config_group_keeps_control_commands_and_migrate() -> None:
+    result = invoke("config", "--help")
+    assert result.exit_code == 0
+    for command in ("show", "plan", "apply", "reload", "migrate"):
+        assert command in result.output

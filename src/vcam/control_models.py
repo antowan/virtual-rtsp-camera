@@ -168,6 +168,7 @@ class MediaServerStatus(BaseModel):
 class EngineStatus(BaseModel):
     instance_id: str
     api_version: Literal[1]
+    api_versions: list[int]
     version: str
     pid: int
     started_at: float

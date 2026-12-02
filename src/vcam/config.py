@@ -9,6 +9,7 @@ import yaml
 from pydantic import ValidationError
 
 from .errors import ConfigError
+from .model_v2 import NotServableError, StackV2, dump_v2, migrate_v1, to_v1
 from .models import CameraSpec, CameraStack
 
 DEFAULT_CONFIG_NAMES = ("cameras.yaml", "cameras.yml", "vcam.yaml", "vcam.yml")
@@ -43,6 +44,56 @@ def _normalise_legacy(data: dict[str, Any]) -> dict[str, Any]:
     return normalised
 
 
+def config_version(data: object) -> object:
+    """The declared ``version`` of a parsed config mapping (1 when absent)."""
+    return data.get("version", 1) if isinstance(data, dict) else 1
+
+
+def text_version(text: str) -> object:
+    """The declared ``version`` of config text; unparsable text counts as v1."""
+    try:
+        return config_version(yaml.safe_load(text))
+    except yaml.YAMLError:
+        return 1
+
+
+V2_READ_ONLY = (
+    "the configuration file is version 2; v1 camera changes cannot edit it yet. "
+    "Edit the file and reload, or plan a version 2 document"
+)
+
+
+def migrate_text(text: str, path: Path | None) -> str:
+    """Convert v1 config text to an equivalent v2 document.
+
+    Source paths stay as written (relative paths remain relative), and the
+    result is checked to serve exactly the same stack before it is returned.
+    YAML comments are not carried over.
+    """
+    try:
+        raw = yaml.safe_load(text) or {}
+    except yaml.YAMLError as exc:
+        raise ConfigError(f"invalid YAML in {path}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{path}: top level must be a mapping, got {type(raw).__name__}")
+    version = config_version(raw)
+    if version == 2:
+        raise ConfigError(f"{path} is already version 2")
+    if version != 1:
+        raise ConfigError(f"{path}: unsupported config version {version!r} (use 1 or 2)")
+    try:
+        original = CameraStack.model_validate(
+            _normalise_legacy({key: value for key, value in raw.items() if key != "version"})
+        )
+        migrated = dump_v2(migrate_v1(original))
+        roundtrip = to_v1(StackV2.model_validate(yaml.safe_load(migrated)))
+    except ValidationError as exc:
+        raise ConfigError(f"{path} is invalid:\n{format_validation_error(exc)}") from exc
+    if roundtrip.model_dump() != original.model_dump():
+        raise ConfigError(f"{path}: migration would change the served cameras; not written")
+    return migrated
+
+
 def load_stack(path: Path, *, allow_empty: bool = False) -> CameraStack:
     """Parse a YAML config file into a validated :class:`CameraStack`.
 
@@ -66,10 +117,20 @@ def parse_stack_text(text: str, path: Path | None, *, allow_empty: bool = False)
     if not isinstance(raw, dict):
         raise ConfigError(f"{path}: top level must be a mapping, got {type(raw).__name__}")
 
+    version = raw.get("version", 1)
     try:
-        stack = CameraStack.model_validate(_normalise_legacy(raw))
+        if version == 2:
+            stack = to_v1(StackV2.model_validate(raw))
+        elif version == 1:
+            stack = CameraStack.model_validate(
+                _normalise_legacy({key: value for key, value in raw.items() if key != "version"})
+            )
+        else:
+            raise ConfigError(f"{path}: unsupported config version {version!r} (use 1 or 2)")
     except ValidationError as exc:
         raise ConfigError(f"{path} is invalid:\n{format_validation_error(exc)}") from exc
+    except NotServableError as exc:
+        raise ConfigError(f"{path}: {exc}") from exc
 
     if not allow_empty and not stack.cameras and not stack.replays:
         raise ConfigError(f"{path} declares no cameras or replays")

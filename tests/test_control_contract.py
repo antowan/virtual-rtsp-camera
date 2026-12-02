@@ -826,3 +826,102 @@ def test_tls_control_verifies_the_selected_certificate(owner: Controller, tmp_pa
 def test_browser_policies_are_exact(settings) -> None:
     with pytest.raises(ValueError):
         ControlSpec.model_validate(settings)
+
+
+def test_v2_file_refuses_v1_writes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("VCAM_STATE_DIR", str(tmp_path / "state"))
+    config = tmp_path / "cameras.yaml"
+    text = "version: 2\ncontrol: {enabled: true, port: 0}\ncameras: []\n"
+    document = ConfigStore(config).commit(text, expected_revision=None)
+    stack = parse_stack_text(text, config, allow_empty=True)
+    runtime = Supervisor(stack, None, work_dir=tmp_path / "runtime", allow_empty=True)
+    controller = Controller(
+        runtime, config, effective=lambda s: s, spec=stack.control, revision=document.revision
+    )
+    controller.tick(runtime)
+    with TestClient(
+        create_app(controller),
+        base_url="http://localhost" + API_PREFIX,
+        headers={"Authorization": f"Bearer {controller.token}"},
+    ) as client:
+        headers = {"If-Match": document.revision}
+        created = client.post(
+            "cameras", headers=headers, json={"name": "one", "source": "offline.mp4"}
+        )
+        assert created.status_code == 409
+        assert created.json()["error"]["code"] == "config_version_mismatch"
+        v1_plan = client.post("config/plan", headers=headers, json={"text": "cameras: []\n"})
+        assert v1_plan.json()["error"]["code"] == "config_version_mismatch"
+        v2_plan = client.post("config/plan", headers=headers, json={"text": text})
+        assert v2_plan.status_code == 200
+    assert config.read_text() == text
+
+
+def test_v2_read_api_presents_cameras_scenes_and_replays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("VCAM_STATE_DIR", str(tmp_path / "state"))
+    config = tmp_path / "cameras.yaml"
+    text = (
+        "version: 2\ncontrol: {enabled: true, port: 0}\n"
+        "cameras:\n"
+        "  - id: front\n    name: Lane 1 front\n    enabled: false\n"
+        "    sensors: [{id: cam, source: front.mp4}]\n"
+        "    streams: [{name: main, sensor: cam, path: front}]\n"
+        "  - id: rear\n    enabled: false\n"
+        "    sensors: [{id: cam, source: 'rtsp://user:secret@192.0.2.10/s1'}]\n"
+        "    streams: [{name: main, sensor: cam, path: rear}]\n"
+        "  - id: side\n    enabled: false\n"
+        "    sensors: [{id: cam, source: side.mp4}]\n"
+        "    streams: [{name: main, sensor: cam, path: side}]\n"
+        "scenes: [{id: lane1, cameras: [front, side]}]\n"
+        "replays: [{id: capture, path: cap, source: cap.pcap, port: 8600, enabled: false}]\n"
+    )
+    document = ConfigStore(config).commit(text, expected_revision=None)
+    stack = parse_stack_text(text, config, allow_empty=True)
+    runtime = Supervisor(stack, None, work_dir=tmp_path / "runtime", allow_empty=True)
+    controller = Controller(
+        runtime, config, effective=lambda s: s, spec=stack.control, revision=document.revision
+    )
+    controller.tick(runtime)
+    with TestClient(
+        create_app(controller),
+        base_url="http://localhost",
+        headers={"Authorization": f"Bearer {controller.token}"},
+    ) as client:
+        assert client.get("/api/v1/status").json()["api_versions"] == [1, 2]
+        status = client.get("/api/v2/status").json()
+        assert status["api_version"] == 2 and "cameras" in status["capabilities"]
+
+        listing = client.get("/api/v2/cameras")
+        assert listing.headers["etag"]
+        cameras = {c["id"]: c for c in listing.json()["cameras"]}
+        assert cameras["front"]["name"] == "Lane 1 front"
+        assert cameras["front"]["scene"] == "lane1"
+        assert cameras["front"]["clock"] == "none"  # dormant: no enabled member
+        assert cameras["front"]["state"]["status"] == "disabled"
+        assert cameras["front"]["streams"][0]["path"] == "front"
+        rear = cameras["rear"]["sensors"][0]
+        assert rear["kind"] == "rtsp" and rear["credentials"] is True
+        assert "secret" not in listing.text
+
+        missing = client.get("/api/v2/cameras/nope")
+        assert missing.status_code == 404
+        assert missing.json()["error"]["code"] == "camera_not_found"
+
+        scene = client.get("/api/v2/scenes/lane1").json()["scene"]
+        assert scene["state"]["status"] == "dormant"
+        assert [m["camera"] for m in scene["state"]["members"]] == ["front", "side"]
+
+        replay = client.get("/api/v2/replays/capture").json()["replay"]
+        assert replay["url"].endswith(":8600/cap")
+
+        assert client.get("/api/v2/urls").json()["urls"] == []
+        links = client.get("/api/v2/urls", params={"include_disabled": True}).json()["urls"]
+        assert {(link["kind"], link["url"].rsplit("/", 1)[-1]) for link in links} == {
+            ("camera", "front"),
+            ("camera", "rear"),
+            ("camera", "side"),
+            ("replay", "cap"),
+        }
+        assert client.get("/api/v2/status", headers={"Authorization": ""}).status_code == 401

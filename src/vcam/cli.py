@@ -24,11 +24,14 @@ from . import __version__, binaries, control_cli
 from . import service as _service
 from .cli_helpers import OverridesResolver, RunContext
 from .config import (
+    V2_READ_ONLY,
+    config_version,
     dump_stack,
     example_stack,
     find_default_config,
     format_validation_error,
     load_stack,
+    migrate_text,
     parse_stack_text,
 )
 from .config_store import ConfigStore, camera_fields, camera_nodes
@@ -1225,6 +1228,8 @@ def add(
     with _offline_write(path):
         store = ConfigStore(path)
         doc = store.read()
+        if config_version(doc.data) == 2:
+            raise _fail(f"{path}: {V2_READ_ONLY}")
         camera_nodes(doc.data).append(camera_fields(doc.data, values))
         text = store.preview(doc)
         parse_stack_text(text, path, allow_empty=True)
@@ -1775,6 +1780,43 @@ service_app = typer.Typer(
 )
 app.add_typer(service_app, name="service")
 control_cli.register(app)
+
+
+@control_cli.config_app.command("migrate")
+def config_migrate(
+    config: ConfigOption = None,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Print the version 2 document; write nothing.")
+    ] = False,
+) -> None:
+    """Rewrite a v1 config as camera model v2, keeping every RTSP URL.
+
+    The original is kept beside it as `<file>.v1.bak`. YAML comments are not
+    carried over. See docs/camera-model.md.
+    """
+    path = config or find_default_config()
+    if path is None:
+        raise _fail("no config file found. Pass --config, or create one with `vcam init`.")
+    try:
+        document = ConfigStore(path).read()
+        migrated = migrate_text(document.text, path)
+    except ConfigError as exc:
+        raise _fail(str(exc)) from exc
+    if dry_run:
+        print(migrated, end="")
+        return
+    backup = path.with_name(f"{path.name}.v1.bak")
+    with _offline_write(path):
+        try:
+            ConfigStore(backup).commit(document.text, expected_revision=None)
+        except ConfigError as exc:
+            raise _fail(f"cannot keep a backup at {backup}: {exc}") from exc
+        try:
+            ConfigStore(path).commit(migrated, expected_revision=document.revision)
+        except ConfigError as exc:
+            raise _fail(f"{exc}; the original is unchanged and copied to {backup}") from exc
+    console.print(f"Migrated {path} to version 2; the original is kept at {backup}.")
+
 
 _NameOption = Annotated[
     str,
