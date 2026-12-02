@@ -35,8 +35,8 @@ dev = [
     "scapy>=2.8.0",
     "ruff>=0.17.6",
     "mypy>=2.4.1",
-    "types-pyyaml>=6.0.12.20261113",
-    "httpx>=0.28.1",
+    "types-pyyaml>=6.0.12.20261122",
+    "httpx>=0.29.0",
 ]
 
 [tool.ruff]
