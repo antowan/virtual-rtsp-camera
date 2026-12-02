@@ -4,6 +4,12 @@
 has one monotonic scene epoch and one isolated process per camera. Existing
 independent FFmpeg cameras and capture replays remain unchanged.
 
+A `sync_group` aligns separate cameras, for example several viewpoints of one
+scene. It is not a way to group streams of one device. The proposed
+[camera model v2](camera-model.md) renames it to a scene, plans capture
+replays as scene members, and adds camera-level clocks for multi-sensor
+devices and pre-encoded renditions.
+
 ## Configuration and install
 
 ```yaml
