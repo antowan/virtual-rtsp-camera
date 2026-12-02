@@ -33,7 +33,7 @@ from starlette.middleware.cors import CORSMiddleware
 from starlette.types import Message, Receive, Scope, Send
 
 from . import __version__, diagnostics
-from .control import ControlError, Controller
+from .control import ControlError, Controller, EventLog
 from .control_models import (
     Action,
     ApplyRequest,
@@ -562,43 +562,7 @@ def create_app(controller: Controller, *, check_host: bool = True) -> _Guard:
     async def events(
         request: Request, last_event_id: str | None = Header(default=None)
     ) -> StreamingResponse:
-        seq = controller.events.parse_cursor(last_event_id)
-        if app.state.sse_clients >= MAX_SSE_CLIENTS:
-            raise ControlError(429, "too_many_subscribers", "too many event subscribers")
-        app.state.sse_clients += 1
-
-        async def stream():
-            nonlocal seq
-            try:
-                last_sent = time.monotonic()
-                while not app.state.closing.is_set():
-                    pending = controller.events.since(seq)
-                    if pending and pending[0]["seq"] > seq + 1:
-                        # Fell behind the ring buffer: tell the client to resync.
-                        yield "event: resync\ndata: {}\n\n"
-                        return
-                    for event in pending:
-                        seq = event["seq"]
-                        payload = {"time": event["time"], **event["data"]}
-                        yield (
-                            f"id: {event['id']}\nevent: {event['event']}\n"
-                            f"data: {json.dumps(payload, separators=(',', ':'))}\n\n"
-                        )
-                        last_sent = time.monotonic()
-                    if time.monotonic() - last_sent >= KEEPALIVE_SECONDS:
-                        yield ": keepalive\n\n"
-                        last_sent = time.monotonic()
-                    if await request.is_disconnected():
-                        return
-                    await asyncio.sleep(0.25)
-            finally:
-                app.state.sse_clients -= 1
-
-        return StreamingResponse(
-            stream(),
-            media_type="text/event-stream",
-            headers={"X-Accel-Buffering": "no"},
-        )
+        return _event_stream(app, controller.events, request, last_event_id)
 
     app.include_router(api, prefix=API_PREFIX)
     app.include_router(_v2_router(controller), prefix=API_V2_PREFIX)
@@ -617,8 +581,51 @@ def _display_host(stack: CameraStack, host: str | None) -> str:
     return f"[{address}]" if address.version == 6 else str(address)
 
 
+def _event_stream(
+    app: FastAPI, log: EventLog, request: Request, last_event_id: str | None
+) -> StreamingResponse:
+    """Server-sent events from ``log``, resuming after ``Last-Event-ID``."""
+    seq = log.parse_cursor(last_event_id)
+    if app.state.sse_clients >= MAX_SSE_CLIENTS:
+        raise ControlError(429, "too_many_subscribers", "too many event subscribers")
+    app.state.sse_clients += 1
+
+    async def stream():
+        nonlocal seq
+        try:
+            last_sent = time.monotonic()
+            while not app.state.closing.is_set():
+                pending = log.since(seq)
+                if pending and pending[0]["seq"] > seq + 1:
+                    # Fell behind the ring buffer: tell the client to resync.
+                    yield "event: resync\ndata: {}\n\n"
+                    return
+                for event in pending:
+                    seq = event["seq"]
+                    payload = {"time": event["time"], **event["data"]}
+                    yield (
+                        f"id: {event['id']}\nevent: {event['event']}\n"
+                        f"data: {json.dumps(payload, separators=(',', ':'))}\n\n"
+                    )
+                    last_sent = time.monotonic()
+                if time.monotonic() - last_sent >= KEEPALIVE_SECONDS:
+                    yield ": keepalive\n\n"
+                    last_sent = time.monotonic()
+                if await request.is_disconnected():
+                    return
+                await asyncio.sleep(0.25)
+        finally:
+            app.state.sse_clients -= 1
+
+    return StreamingResponse(
+        stream(),
+        media_type="text/event-stream",
+        headers={"X-Accel-Buffering": "no"},
+    )
+
+
 def _v2_router(controller: Controller) -> APIRouter:
-    """Read-only camera model v2 resources (phase 1a); see docs/camera-model.md."""
+    """Read-only camera model v2 resources and events; see docs/camera-model.md."""
     v2 = APIRouter(responses={"default": {"model": ErrorEnvelope}})
 
     def tagged(payload: dict[str, Any], revision: str | None) -> JSONResponse:
@@ -669,6 +676,16 @@ def _v2_router(controller: Controller) -> APIRouter:
             if spec.id == replay_id:
                 return {"replay": views.replay(spec)}
         raise ControlError(404, "replay_not_found", f"no replay {replay_id!r}")
+
+    @v2.get(
+        "/events",
+        response_class=StreamingResponse,
+        responses={200: {"content": {"text/event-stream": {"schema": {"type": "string"}}}}},
+    )
+    async def events(
+        request: Request, last_event_id: str | None = Header(default=None)
+    ) -> StreamingResponse:
+        return _event_stream(request.app, controller.events_v2, request, last_event_id)
 
     @v2.get("/urls")
     def urls(

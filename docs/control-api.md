@@ -133,10 +133,12 @@ to `/api/v1`.
 
 **API v2 (read-only preview).** `GET /api/v1/status` lists `api_versions`.
 When it includes `2`, `/api/v2` serves `status`, `cameras`, `cameras/{id}`,
-`scenes`, `scenes/{id}`, `replays`, `replays/{id}` and `urls` in the
+`scenes`, `scenes/{id}`, `replays`, `replays/{id}`, `urls` and `events` in the
 [camera model v2](camera-model.md#control-api-v2) shape, for v1 and v2 files
-alike. It has no write endpoints yet (capability `v2-writes`); change cameras
-through `/api/v1` or a configuration plan.
+alike. v2 events (`camera`, `stream`, `scene`, plus `engine` and `config`) name
+cameras by ID and have their own cursors; a v1 `Last-Event-ID` returns
+`409 event_cursor_wrong_instance`. It has no write endpoints yet (capability
+`v2-writes`); change cameras through `/api/v1` or a configuration plan.
 
 **Write sequence.** On startup, wait for `GET /ready` to return `200`. Status is
 available earlier; a valid camera edit before the first supervisor snapshot

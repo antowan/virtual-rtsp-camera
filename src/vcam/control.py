@@ -54,7 +54,7 @@ from .config_store import (
 from .control_v2 import V2Views, declared_v2
 from .errors import ConfigError, SupervisorError, VcamError
 from .mediamtx import MediaMTXAPIError, MediaMTXClient
-from .model_v2 import migrate_v1
+from .model_v2 import StackV2, migrate_v1
 from .models import CameraSpec, CameraStack, ControlSpec
 from .reconcile import (
     CameraKey,
@@ -503,6 +503,10 @@ class Controller:
         self.started_at = time.time()
         self.endpoint: str | None = None
         self.events = EventLog(self.instance_id)
+        # Separate history and cursors: v2 events name cameras by ID.
+        self.events_v2 = EventLog(f"{self.instance_id}-v2")
+        self._v2_states: dict[str, dict[Any, Any]] = {}
+        self._v2_declared: tuple[tuple[str, int], StackV2] | None = None
         self.logs = LogBuffer(redact=(self.token,))
         self._lock = threading.RLock()
         self._mutation = threading.Lock()
@@ -628,6 +632,7 @@ class Controller:
                         else {}
                     ),
                     "last_exit_code": runtime.process.last_exit_code,
+                    "last_error": getattr(runtime.process, "last_error", None),
                     **(
                         {"simulation_state": runtime.scheduler.state_label}
                         if runtime.scheduler is not None
@@ -665,6 +670,8 @@ class Controller:
                     "members": [member.name for member in group.members],
                     "epoch_ns": group.epoch_ns or None,
                     "lead_frames": group.lead,
+                    "fps": float(group.members[0].source.rate) if group.members else None,
+                    "frame_count": group.members[0].source.frames if group.members else None,
                 }
                 for group in supervisor.sync_groups
             ],
@@ -678,6 +685,7 @@ class Controller:
         if snapshot["engine"] != self._engine_state:
             self._engine_state = snapshot["engine"]
             self.events.publish("engine", {"state": snapshot["engine"]})
+            self.events_v2.publish("engine", {"state": snapshot["engine"]})
         states = {f"{c['port']}/{c['name']}": c["state"] for c in snapshot["cameras"]}
         for key, state in states.items():
             if self._states.get(key) != state:
@@ -687,6 +695,40 @@ class Controller:
             port, _, name = key.partition("/")
             self.events.publish("camera", {"port": int(port), "name": name, "state": "removed"})
         self._states = states
+        try:
+            views = V2Views(self._declared_v2(), self.target_stack, snapshot)
+            self._emit_v2_changes(views)
+        except Exception:
+            logger.debug("could not derive v2 events", exc_info=True)
+
+    def _emit_v2_changes(self, views: V2Views) -> None:
+        cameras = views.cameras()
+        current: dict[str, dict[Any, Any]] = {
+            "camera": {c["id"]: c["state"]["status"] for c in cameras},
+            "stream": {
+                (c["id"], s["name"]): s["status"] for c in cameras for s in c["state"]["streams"]
+            },
+            "scene": {
+                s["id"]: (s["state"]["status"], s["state"]["epoch_ns"]) for s in views.scenes()
+            },
+        }
+
+        def data(kind: str, key: Any, value: Any) -> dict[str, Any]:
+            if kind == "stream":
+                return {"camera": key[0], "stream": key[1], "status": value}
+            if kind == "scene":
+                return {"id": key, "status": value[0], "epoch_ns": value[1]}
+            return {"id": key, "status": value}
+
+        removed = {"camera": "removed", "stream": "removed", "scene": ("removed", None)}
+        for kind, states in current.items():
+            previous = self._v2_states.get(kind, {})
+            for key, value in states.items():
+                if previous.get(key) != value:
+                    self.events_v2.publish(kind, data(kind, key, value))
+            for key in previous.keys() - states.keys():
+                self.events_v2.publish(kind, data(kind, key, removed[kind]))
+        self._v2_states = current
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -855,15 +897,31 @@ class Controller:
             stack.replay_url(r, with_credentials=False) for r in stack.enabled_replays
         ]
 
-    def v2_views(self, host: str | None = None) -> tuple[V2Views, str | None]:
-        """The camera model v2 view of the desired configuration and its state."""
+    def _declared_v2(self) -> StackV2:
+        """The v2 document for the desired stack, parsed once per file revision."""
         stack = self.target_stack
         try:
-            declared = declared_v2(self._read().text, stack)
-        except (ControlError, ValidationError, yaml.YAMLError):
+            document = self._read()
+        except ControlError:
+            return migrate_v1(stack)
+        key = (document.revision, id(stack))
+        cached = self._v2_declared
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        try:
+            declared = declared_v2(document.text, stack)
+        except (ValidationError, yaml.YAMLError):
             # An unreadable or mid-edit file must not hide the running cameras.
             declared = migrate_v1(stack)
-        return V2Views(declared, stack, self.snapshot(), host), self._desired_revision()
+        self._v2_declared = (key, declared)
+        return declared
+
+    def v2_views(self, host: str | None = None) -> tuple[V2Views, str | None]:
+        """The camera model v2 view of the desired configuration and its state."""
+        return (
+            V2Views(self._declared_v2(), self.target_stack, self.snapshot(), host),
+            self._desired_revision(),
+        )
 
     def config(self) -> dict[str, Any]:
         """Declared (YAML) and effective (with CLI overrides) stacks, redacted.
@@ -1218,6 +1276,7 @@ class Controller:
                 self.target_stack = target
                 operation.config_persisted = self.store is not None and text is not None
             self.events.publish("config", {"revision": revision})
+            self.events_v2.publish("config", {"revision": revision})
 
         def commit_on_owner() -> None:
             # Queue admission and the final version check precede every durable side effect.

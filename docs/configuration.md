@@ -275,24 +275,45 @@ Migration keeps every RTSP URL and relative source path, and checks that the
 result serves exactly the same cameras before writing. YAML comments are not
 carried over.
 
-This release still runs the v1 engine underneath, so a v2 file is limited to
-what v1 can serve: one sensor and one stream per camera, a one-segment `path:`
-on every stream, and scenes of file cameras. `vcam add` and v1 camera changes
-through the control API refuse to edit a v2 file; edit it and run
-`vcam config reload --apply` instead.
+Each stream runs as its own publisher at its path, `<camera>/<stream>` unless
+it sets `path:`. A file camera with more than one source (sensors or
+pre-encoded renditions) runs them on one clock, and an active scene puts all
+its cameras on one clock. Streams on a clock publish their file unchanged: no
+transcoding, effects, audio or start offset. Use a pre-encoded rendition for a
+frame-locked sub stream, or set `sync_sensors: false` to run every stream on its
+own. A camera with one source can mix copy and transcoded streams; they are not
+frame-locked.
+
+Not yet: replays in scenes, multi-segment replay paths, and v2 writes. `vcam
+add` and v1 camera changes through the control API refuse to edit a v2 file;
+edit it and run `vcam config reload --apply` instead. The v1 API lists every
+stream as a camera named by its path, but its per-camera routes cannot address
+a multi-segment path; use `/api/v2`.
 
 ```yaml
 version: 2
 cameras:
-  - id: front
-    sensors: [{id: cam, source: media/lane1-front.mp4}]
-    streams: [{name: main, sensor: cam, path: front}]
+  - id: gate                                    # rtsp://host:8554/gate/main, gate/sub, gate/ir
+    sensors:
+      - {id: visible, source: media/gate-rgb.mp4}
+      - {id: thermal, source: media/gate-ir.mp4}
+    streams:
+      - {name: main, sensor: visible}
+      - {name: sub, sensor: visible, source: media/gate-rgb-640.mp4}  # pre-encoded
+      - {name: ir, sensor: thermal}
   - id: rear
     sensors: [{id: cam, source: media/lane1-rear.mp4}]
-    streams: [{name: main, sensor: cam, path: rear}]
+    streams: [{name: main, sensor: cam}]
+  - id: lobby                                   # no clock: copy main, transcoded sub
+    sensors: [{id: cam, source: media/lobby.mp4}]
+    streams:
+      - {name: main, sensor: cam}
+      - {name: sub, sensor: cam, mode: transcode, video: {resolution: 640x360}}
 scenes:
-  - {id: lane1, cameras: [front, rear]}
+  - {id: lane1, cameras: [gate, rear]}           # one clock for all four streams
 ```
+
+Every source on a clock needs the same frame rate and frame count.
 
 ## Server binary
 

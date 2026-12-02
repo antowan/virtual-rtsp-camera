@@ -925,3 +925,80 @@ def test_v2_read_api_presents_cameras_scenes_and_replays(
             ("replay", "cap"),
         }
         assert client.get("/api/v2/status", headers={"Authorization": ""}).status_code == 401
+
+
+def test_v2_multi_stream_camera_and_events(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("VCAM_STATE_DIR", str(tmp_path / "state"))
+    config = tmp_path / "cameras.yaml"
+    text = (
+        "version: 2\ncontrol: {enabled: true, port: 0}\n"
+        "cameras:\n"
+        "  - id: gate\n    enabled: false\n"
+        "    sensors: [{id: visible, source: rgb.mp4}, {id: thermal, source: ir.mp4}]\n"
+        "    streams:\n"
+        "      - {name: main, sensor: visible}\n"
+        "      - {name: sub, sensor: visible, source: rgb-640.mp4}\n"
+        "      - {name: ir, sensor: thermal}\n"
+        "scenes: [{id: lane, cameras: [gate]}]\n"
+    )
+    document = ConfigStore(config).commit(text, expected_revision=None)
+    stack = parse_stack_text(text, config, allow_empty=True)
+    # Every member is disabled, so the scene keeps its group, as in v1.
+    assert [(c.name, c.sync_group) for c in stack.cameras] == [
+        ("gate/main", "lane"),
+        ("gate/sub", "lane"),
+        ("gate/ir", "lane"),
+    ]
+    runtime = Supervisor(stack, None, work_dir=tmp_path / "runtime", allow_empty=True)
+    controller = Controller(
+        runtime, config, effective=lambda s: s, spec=stack.control, revision=document.revision
+    )
+    controller.tick(runtime)
+    controller.tick(runtime)
+    events = [(e["event"], e["data"]) for e in controller.events_v2.since(0)]
+    assert ("camera", {"id": "gate", "status": "disabled"}) in events
+    assert ("stream", {"camera": "gate", "stream": "ir", "status": "stopped"}) in events
+    assert ("scene", {"id": "lane", "status": "dormant", "epoch_ns": None}) in events
+    assert len([e for e in events if e[0] == "camera"]) == 1  # unchanged on the second tick
+
+    with TestClient(
+        create_app(controller),
+        base_url="http://localhost",
+        headers={"Authorization": f"Bearer {controller.token}"},
+    ) as client:
+        gate = client.get("/api/v2/cameras/gate").json()["camera"]
+        assert gate["clock"] == "camera"
+        assert [s["path"] for s in gate["streams"]] == ["gate/main", "gate/sub", "gate/ir"]
+        assert [s["url"].rsplit(":", 1)[-1] for s in gate["state"]["streams"]] == [
+            "8554/gate/main",
+            "8554/gate/sub",
+            "8554/gate/ir",
+        ]
+        v1_cursor = {"Last-Event-ID": f"{controller.instance_id}:0"}
+        wrong = client.get("/api/v2/events", headers=v1_cursor)
+        assert wrong.json()["error"]["code"] == "event_cursor_wrong_instance"
+
+    server = ControlServer(controller)
+    try:
+        server.start()
+        parts = urlsplit(server.endpoint)
+        with socket.create_connection((parts.hostname, parts.port), timeout=5) as conn:
+            conn.sendall(
+                (
+                    "GET /api/v2/events HTTP/1.1\r\nHost: localhost\r\n"
+                    f"Authorization: Bearer {controller.token}\r\n"
+                    f"Last-Event-ID: {controller.instance_id}-v2:0\r\n\r\n"
+                ).encode()
+            )
+            received = b""
+            while b'"id":"gate"' not in received:
+                chunk = conn.recv(4096)
+                assert chunk, received
+                received += chunk
+        assert (
+            b"event: camera" in received
+            and f"id: {controller.instance_id}-v2:".encode() in received
+        )
+    finally:
+        runtime.shutdown()
+        server.stop()

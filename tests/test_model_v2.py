@@ -191,23 +191,173 @@ def test_dormant_scene_runs_unsynchronized() -> None:
     assert all(c.sync_group is None for c in to_v1(stack).cameras)
 
 
+GATE = {
+    "id": "gate",
+    "sensors": [
+        {"id": "visible", "source": "rgb.mp4"},
+        {"id": "thermal", "source": "ir.mp4"},
+    ],
+    "streams": [
+        {"name": "main", "sensor": "visible"},
+        {"name": "sub", "sensor": "visible", "source": "rgb-640.mp4"},
+        {"name": "main-ir", "sensor": "thermal"},
+    ],
+}
+
+
+def publishers(stack: StackV2) -> dict[str, tuple[str, str | None]]:
+    return {c.name: (Path(c.source).name, c.sync_group) for c in to_v1(stack).cameras}
+
+
+def test_runtime_runs_one_publisher_per_stream_on_the_camera_clock() -> None:
+    stack = v2(cameras=[GATE])
+    assert stack.clock_of(stack.cameras[0]) == "camera"
+    assert publishers(stack) == {
+        "gate/main": ("rgb.mp4", "gate"),
+        "gate/sub": ("rgb-640.mp4", "gate"),
+        "gate/main-ir": ("ir.mp4", "gate"),
+    }
+
+
+def test_active_scene_merges_camera_clocks() -> None:
+    stack = v2(cameras=[GATE, camera("door")], scenes=[{"id": "lane", "cameras": ["gate", "door"]}])
+    assert {group for _, group in publishers(stack).values()} == {"lane"}
+    assert stack.clock_of(stack.cameras[1]) == "scene"
+
+
+def test_dormant_scene_member_keeps_its_camera_clock() -> None:
+    stack = v2(
+        cameras=[GATE, camera("door", enabled=False)],
+        scenes=[{"id": "lane", "cameras": ["gate", "door"]}],
+    )
+    assert publishers(stack)["gate/main"] == ("rgb.mp4", "gate")
+    assert stack.clock_of(stack.cameras[0]) == "camera"
+
+
+def test_single_source_camera_runs_independent_streams() -> None:
+    sub = {"name": "sub", "sensor": "cam", "video": {"resolution": "640x360"}}
+    stack = v2(cameras=[camera("lobby", streams=[{"name": "main", "sensor": "cam"}, sub])])
+    runtime = to_v1(stack).cameras
+    assert [(c.name, c.sync_group) for c in runtime] == [("lobby/main", None), ("lobby/sub", None)]
+    assert runtime[1].video.resolution == "640x360"
+    assert stack.clock_of(stack.cameras[0]) == "none"
+
+
+def test_sync_sensors_false_runs_every_stream_independently() -> None:
+    sensors = [{"id": "rgb", "source": "a.mp4"}, {"id": "ir", "source": "b.mp4", "start_offset": 3}]
+    streams = [
+        {"name": "rgb", "sensor": "rgb", "mode": "transcode", "video": {"fps": 10}},
+        {"name": "ir", "sensor": "ir", "audio": True},
+    ]
+    stack = v2(cameras=[camera("pair", sensors=sensors, streams=streams, sync_sensors=False)])
+    assert all(group is None for _, group in publishers(stack).values())
+    assert stack.clock_of(stack.cameras[0]) == "none"
+
+
+def test_live_camera_relays_upstream_renditions() -> None:
+    streams = [
+        {"name": "main", "sensor": "cam"},
+        {"name": "sub", "sensor": "cam", "source": "rtsp://192.0.2.1/stream2"},
+    ]
+    stack = v2(cameras=[camera("door", source="rtsp://192.0.2.1/stream1", streams=streams)])
+    runtime = to_v1(stack).cameras
+    assert [str(c.source) for c in runtime] == [
+        "rtsp://192.0.2.1/stream1",
+        "rtsp://192.0.2.1/stream2",
+    ]
+    assert all(c.sync_group is None for c in runtime)
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"mode": "transcode"}, "mode transcode"),
+        ({"video": {"resolution": "640x360"}}, "video settings"),
+        ({"audio": True}, "audio"),
+        ({"transport": "udp"}, "transport udp"),
+    ],
+)
+def test_clock_publishes_copy_streams_only(change: dict[str, object], message: str) -> None:
+    gate = {**GATE, "streams": [{**GATE["streams"][0], **change}, *GATE["streams"][1:]]}
+    with pytest.raises(ValidationError, match=f"{message}.*sync_sensors: false"):
+        v2(cameras=[gate])
+
+
+def test_clock_rejects_sensor_effects() -> None:
+    sensors = [{**GATE["sensors"][0], "simulation": {"mode": "noise"}}, GATE["sensors"][1]]
+    with pytest.raises(ValidationError, match="simulation noise"):
+        v2(cameras=[{**GATE, "sensors": sensors}])
+
+
+def test_scene_member_publishes_copy_streams_only() -> None:
+    sub = {"name": "sub", "sensor": "cam", "mode": "transcode"}
+    door = camera("door", streams=[{"name": "main", "sensor": "cam"}, sub])
+    with pytest.raises(ValidationError, match="mode transcode") as caught:
+        v2(cameras=[door, camera("lobby")], scenes=[{"id": "s", "cameras": ["door", "lobby"]}])
+    assert "sync_sensors" not in str(caught.value)
+
+
 @pytest.mark.parametrize(
     ("fields", "message"),
     [
         (
-            {"streams": [{"name": "main", "sensor": "cam"}, {"name": "sub", "sensor": "cam"}]},
-            "several sensors or streams",
+            {
+                "sync_sensors": False,
+                "streams": [{"name": "main", "sensor": "cam", "source": "b.mp4"}],
+            },
+            "needs the camera clock",
         ),
-        ({}, "multi-segment path 'a/main'"),
         (
-            {"streams": [{"name": "main", "sensor": "cam", "path": "a", "source": "b.mp4"}]},
-            "own source",
+            {"streams": [{"name": "main", "sensor": "cam", "source": "rtsp://192.0.2.1/x"}]},
+            "must be a file",
+        ),
+        (
+            {
+                "sensors": [{"id": "cam", "source": "rtsp://192.0.2.1/x"}],
+                "streams": [{"name": "main", "sensor": "cam", "source": "b.mp4"}],
+            },
+            "must be an upstream URL",
         ),
     ],
 )
-def test_runtime_rejects_what_v1_cannot_serve(fields: dict[str, object], message: str) -> None:
+def test_rendition_sources(fields: dict[str, object], message: str) -> None:
+    with pytest.raises(ValidationError, match=message):
+        v2(cameras=[camera("a", **fields)])
+
+
+def test_clocked_paths_unique_across_ports() -> None:
+    other = {**GATE, "id": "gate2", "port": 8555}
+    with pytest.raises(ValidationError, match="unique across ports"):
+        v2(
+            cameras=[
+                {**GATE, "streams": [{**s, "path": f"x/{s['name']}"} for s in GATE["streams"]]},
+                {**other, "streams": [{**s, "path": f"x/{s['name']}"} for s in GATE["streams"]]},
+            ]
+        )
+
+
+@pytest.mark.parametrize(
+    ("fields", "message"),
+    [
+        (
+            {"replays": [{"id": "r", "source": "c.pcap", "port": 8600, "path": "a/b"}]},
+            "multi-segment path 'a/b'",
+        ),
+        (
+            {
+                "cameras": [camera("a")],
+                "replays": [{"id": "r", "source": "c.pcap", "port": 8600}],
+                "scenes": [{"id": "s", "cameras": ["a"], "replays": ["r"]}],
+            },
+            "capability replay-scenes",
+        ),
+    ],
+)
+def test_runtime_rejects_what_the_engine_cannot_serve(
+    fields: dict[str, object], message: str
+) -> None:
     with pytest.raises(NotServableError, match=message):
-        to_v1(v2(cameras=[camera("a", **fields)]))
+        to_v1(v2(**fields))
 
 
 def test_loader_reads_version_2(tmp_path: Path, video_file: Path) -> None:
@@ -234,8 +384,15 @@ def test_loader_reads_version_2(tmp_path: Path, video_file: Path) -> None:
 
 
 def test_loader_explains_unservable_v2() -> None:
-    text = yaml.safe_dump({"version": 2, "cameras": [camera("a")]})
+    replay = {"id": "r", "source": "c.pcap", "port": 8600, "path": "a/b"}
+    text = yaml.safe_dump({"version": 2, "replays": [replay]})
     with pytest.raises(ConfigError, match="cannot serve yet"):
+        parse_stack_text(text, None)
+
+
+def test_version_1_names_stay_one_segment() -> None:
+    text = yaml.safe_dump({"cameras": [{"name": "a/b", "source": "a.mp4"}]})
+    with pytest.raises(ConfigError, match="one path segment"):
         parse_stack_text(text, None)
 
 
