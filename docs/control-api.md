@@ -127,7 +127,7 @@ to `/api/v1`.
 | `POST /engine/actions` | Start, stop or restart stream orchestration. Stop/restart require `"allow_disruption":true`. No action launches or terminates the daemon process. |
 | `GET /replays`, `/replays/{port}/{name}`, `/sync-groups`, `/sync-groups/{name}` | Read-only views of advanced streams and groups. Use a full configuration plan for disruptive changes. |
 | `GET /config` | Redacted declared/effective settings, override provenance and revisions. Not a raw YAML editor/export. Never submit the redacted result as replacement YAML. |
-| `POST /config/plan`, `/config/reload`, `/config/apply` | Preview a full proposed YAML document (`{"text":"…"}`) or the edited local file, then apply its `plan_id` using its `base_revision`. Disruptive changes require explicit confirmation. Reload alone does not write or change streams. |
+| `POST /config/plan`, `/config/reload`, `/config/apply` | Preview a full proposed YAML document (`{"text":"…"}`) or the edited local file, then apply its `plan_id` using its `base_revision`. Changes are scoped: a clock with a changed member re-forms (`reformed_sync_groups`, `restarted`), changed replays restart alone, and only server or ingest edits restart the engine (`engine_restart`). Plans that restart more than they change require explicit confirmation. Reload alone does not write or change streams. |
 | `GET /operations/{id}`, `/logs`, `/events` | Poll completion, get recent backend logs, or subscribe to authenticated `text/event-stream` updates. |
 | `POST /diagnostics/doctor`, `/diagnostics/probe` | Read-only backend capability check or bounded source inspection. Probe accepts `{"source":"clip.mp4"}` or `{"camera":{"port":8554,"name":"lobby"}}`. No caller-chosen executable or installation. |
 
@@ -144,7 +144,8 @@ take `If-Match` and `Idempotency-Key` as below, plus the query flags
 need a `version: 2` file. With capability `scene-actions`, `POST
 /scenes/{id}/actions` and actions on a camera with its own clock stop, start or
 restart that clock alone; actions on a scene member return
-`409 scene_action_required`. v2 events (`camera`, `stream`, `scene`, plus `engine`
+`409 scene_action_required`. With capability `scoped-apply`, changes restart
+only the cameras, clocks and replays they affect. v2 events (`camera`, `stream`, `scene`, plus `engine`
 and `config`) name cameras by ID and have their own cursors; a v1
 `Last-Event-ID` returns `409 event_cursor_wrong_instance`.
 

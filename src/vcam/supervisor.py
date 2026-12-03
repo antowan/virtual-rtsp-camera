@@ -40,10 +40,17 @@ from .models import (
     StreamMode,
 )
 from .probe import MediaInfo, probe, try_probe
-from .reconcile import CameraKey, MediaAdmission, camera_key, enabled_by_key, plan_changes
+from .reconcile import (
+    CameraKey,
+    MediaAdmission,
+    camera_key,
+    enabled_by_key,
+    plan_changes,
+    scope,
+)
 from .service import vcam_command
 from .sources import display_source
-from .synchronized import SyncGroup, SyncMember, admit_source
+from .synchronized import CopySource, SyncGroup, SyncMember, admit_source
 
 logger = logging.getLogger("vcam")
 
@@ -618,29 +625,13 @@ class Supervisor:
         for instance in self.instances:
             self.servers.append(self._server_process(instance))
 
-        sync_sources = {
-            camera.name: (
-                admission.synchronized[Path(camera.source)]
-                if admission and Path(camera.source) in admission.synchronized
-                else admit_source(Path(camera.source))
-            )
-            for camera in cameras
-            if camera.sync_group is not None
-        }
         grouped: dict[str, list[CameraSpec]] = {}
         for camera in cameras:
             if camera.sync_group is not None:
                 grouped.setdefault(camera.sync_group, []).append(camera)
         sync_members = {}
         for name, members in grouped.items():
-            group = SyncGroup(
-                name,
-                [
-                    (camera.name, sync_sources[camera.name], self.stack.publish_url(camera))
-                    for camera in members
-                ],
-                self.max_restarts,
-            )
+            group = self._build_group(name, members, admission)
             self.sync_groups.append(group)
             sync_members.update({member.name: member for member in group.members})
 
@@ -648,26 +639,40 @@ class Supervisor:
             for camera in instance.cameras:
                 self.runtimes.append(self._build_runtime(camera, instance, sync_members, admission))
 
-        verbose = logger.isEnabledFor(logging.DEBUG)
-        for replay in replays:
-            self.replays.append(
-                ReplayRuntime(
-                    replay=replay,
-                    read_url=self.stack.replay_url(replay, with_credentials=False),
-                    read_url_with_credentials=self.stack.replay_url(replay),
-                    process=ManagedProcess(
-                        name=replay.name,
-                        kind="replay",
-                        command=build_replay_command(
-                            replay,
-                            self.stack,
-                            host=self.stack.server.host,
-                            verbose=verbose,
-                        ),
-                        env=build_replay_env(self.stack) or None,
-                    ),
-                )
-            )
+        self.replays = [self._build_replay(replay) for replay in replays]
+
+    def _build_replay(self, replay: ReplaySpec) -> ReplayRuntime:
+        return ReplayRuntime(
+            replay=replay,
+            read_url=self.stack.replay_url(replay, with_credentials=False),
+            read_url_with_credentials=self.stack.replay_url(replay),
+            process=ManagedProcess(
+                name=replay.name,
+                kind="replay",
+                command=build_replay_command(
+                    replay,
+                    self.stack,
+                    host=self.stack.server.host,
+                    verbose=logger.isEnabledFor(logging.DEBUG),
+                ),
+                env=build_replay_env(self.stack) or None,
+            ),
+        )
+
+    def _build_group(
+        self, name: str, members: list[CameraSpec], admission: MediaAdmission | None
+    ) -> SyncGroup:
+        def source(camera: CameraSpec) -> CopySource:
+            path = Path(camera.source)
+            if admission is not None and path in admission.synchronized:
+                return admission.synchronized[path]
+            return admit_source(path)
+
+        return SyncGroup(
+            name,
+            [(c.name, source(c), self.stack.publish_url(c)) for c in members],
+            self.max_restarts,
+        )
 
     def _server_process(self, instance: ServerInstance) -> ManagedProcess:
         def write_config() -> None:
@@ -1127,24 +1132,57 @@ class Supervisor:
                 plan = dataclasses.replace(plan, removed=(*plan.removed, key))
             elif key in desired and runtime.camera != desired[key] and key not in plan.updated:
                 plan = dataclasses.replace(plan, updated=(*plan.updated, key))
-        if full:
+        if plan.full:
+            if not full:
+                raise SupervisorError(
+                    "change needs a full apply: " + "; ".join(plan.engine_reasons)
+                )
             self._engine_stop()
             self.stack = stack
             self._engine_start(admission)
             return {"mode": "full", "plan": plan.to_dict(), "engine": self.engine_state}
-        if plan.disruptive:
+        plan = scope(plan, self.stack, stack)
+        if plan.disruptive and not full:
             raise SupervisorError(
-                "change needs a full apply: " + "; ".join(plan.disruptive_reasons)
+                "change needs a confirmed apply: " + "; ".join(plan.disruptive_reasons)
             )
         failures: dict[str, str] = {}
         current = {camera_key(stack, c): c for c in stack.enabled_cameras}
+        reformed = set(plan.reformed)
+        # Paths that stay declared while their publisher is replaced.
+        kept = set(plan.updated)
+        for group in [g for g in self.sync_groups if g.name in reformed]:
+            try:
+                if not group.held:  # a held clock is already stopped
+                    group.stop()
+            except SupervisorError as exc:
+                failures[f"sync_group {group.name}"] = str(exc)
+            self.sync_groups.remove(group)
+            for runtime in [
+                r
+                for r in self.runtimes
+                if isinstance(r.process, SyncMember) and r.process.group is group
+            ]:
+                key = (runtime.instance.rtsp_port, runtime.camera.name)
+                if key in desired:
+                    kept.add(key)
+                try:
+                    self._remove_camera(key, keep_path=key in desired)
+                except (MediaMTXAPIError, OSError, SupervisorError) as exc:
+                    failures[f"{key[1]}@{key[0]}"] = str(exc)
         for key in (*plan.removed, *plan.updated):
             try:
                 self._remove_camera(key, keep_path=key in plan.updated)
             except (MediaMTXAPIError, OSError, SupervisorError) as exc:
                 failures[f"{key[1]}@{key[0]}"] = str(exc)
+        replaced = {*plan.replays_removed, *plan.replays_updated}
+        for replay in [r for r in self.replays if (r.replay.port, r.replay.name) in replaced]:
+            replay.process.stop()
+            self.replays.remove(replay)
         self.stack = stack
-        new_ports = {key[0] for key in plan.added} - {i.rtsp_port for i in self.instances}
+        new_ports = {key[0] for key in (*plan.added, *plan.restarted)} - {
+            i.rtsp_port for i in self.instances
+        }
         for instance in plan_instances(stack, existing=self.instances):
             if instance.rtsp_port not in new_ports:
                 continue
@@ -1155,19 +1193,66 @@ class Supervisor:
                     failures[f"{camera.name}@{instance.rtsp_port}"] = str(exc)
         for key in (*plan.updated, *plan.added):
             label = f"{key[1]}@{key[0]}"
-            if label in failures:
-                continue
+            if label in failures or current[key].sync_group is not None:
+                continue  # A synchronized camera joins with its clock below.
             try:
                 # Retained paths and paths of a freshly started server (written
                 # into its config) already exist; only new paths on a running
                 # server are declared through the API.
-                declare = key not in plan.updated and key[0] not in new_ports
+                declare = key not in kept and key[0] not in new_ports
                 self._add_camera(current[key], key, declare_path=declare, admission=admission)
             except (MediaMTXAPIError, OSError, SupervisorError) as exc:
                 failures[label] = str(exc)
+        for name in plan.reformed:
+            members = [c for c in stack.enabled_cameras if c.sync_group == name]
+            labels = [f"{c.name}@{stack.effective_port(c)}" for c in members]
+            if not members or any(label in failures for label in labels):
+                continue
+            try:
+                self._add_group(name, members, kept, new_ports, admission)
+            except (MediaMTXAPIError, OSError, SupervisorError) as exc:
+                for label in labels:
+                    failures[label] = str(exc)
+        for key in (*plan.replays_updated, *plan.replays_added):
+            spec = next(r for r in stack.enabled_replays if (r.port, r.name) == key)
+            replay = self._build_replay(spec)
+            self.replays.append(replay)
+            if not replay.process.start():
+                failures[f"replay {key[1]}@{key[0]}"] = "replay failed to start"
         if failures:
             raise ApplyError(failures)
         return {"mode": "granular", "plan": plan.to_dict(), "engine": self.engine_state}
+
+    def _add_group(
+        self,
+        name: str,
+        members: list[CameraSpec],
+        kept: set[CameraKey],
+        new_ports: set[int],
+        admission: MediaAdmission | None,
+    ) -> None:
+        """Serve a re-formed clock and start it on a new epoch, unless it is held.
+
+        A clock that fails its start barrier stays registered as failed, so a
+        clock action can start it again.
+        """
+        group = self._build_group(name, members, admission)
+        by_name = {member.name: member for member in group.members}
+        for camera in members:
+            key = camera_key(self.stack, camera)
+            self._add_camera(
+                camera,
+                key,
+                declare_path=key not in kept and key[0] not in new_ports,
+                admission=admission,
+                sync_members=by_name,
+            )
+        self.sync_groups.append(group)
+        if name in self.held_groups:
+            group.held = True
+            return
+        # Blocks the command queue for the start barrier, as a clock action does.
+        group.start(service=self._tick_sync_groups)
 
     def _instance_for(self, port: int) -> ServerInstance | None:
         return next((i for i in self.instances if i.rtsp_port == port), None)
@@ -1201,11 +1286,12 @@ class Supervisor:
         *,
         declare_path: bool,
         admission: MediaAdmission | None = None,
+        sync_members: dict[str, SyncMember] | None = None,
     ) -> None:
         instance = self._instance_for(key[0])
         if instance is None:
             raise SupervisorError(f"no MediaMTX instance serves port {key[0]}")
-        runtime = self._build_runtime(camera, instance, {}, admission)
+        runtime = self._build_runtime(camera, instance, sync_members or {}, admission)
         if declare_path:
             MediaMTXClient(instance.api_url).add_path(camera.path_suffix())
         process = runtime.process

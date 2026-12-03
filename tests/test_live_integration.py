@@ -511,7 +511,13 @@ def test_control_requires_confirmation_for_sync_reload_and_restores_it_after_res
     prefix = (
         f"control: {{enabled: true, port: 0}}\nserver: {{host: 127.0.0.1, rtsp_port: {rtsp}}}\n"
     )
-    config.write_text(prefix + "cameras: []\n")
+
+    def scene(*names: str) -> str:
+        return "cameras:\n" + "".join(
+            f"  - {{name: {name}, source: scene.mp4, sync_group: scene}}\n" for name in names
+        )
+
+    config.write_text(prefix + scene("left", "right"))
     state = tmp_path / "state"
     env = {**os.environ, "VCAM_STATE_DIR": str(state)}
     identity = None
@@ -535,24 +541,30 @@ def test_control_requires_confirmation_for_sync_reload_and_restores_it_after_res
                 )
                 if launch == 0:
                     identity = descriptor["instance_id"]
+                    wait_until(
+                        lambda c=client: c.request("GET", "status")["counts"]["running"] == 2,
+                        timeout=60,
+                    )
                     config.write_text(
                         prefix
-                        + "cameras:\n"
-                        + "".join(
-                            f"  - {{name: {name}, source: scene.mp4, sync_group: scene}}\n"
-                            for name in ("left", "right")
-                        )
+                        + scene("left", "right", "center")
                         + "replays:\n"
                         + f"  - {{name: capture, source: scene.pcap, port: {replay_port}}}\n"
                     )
+                    # Joining the scene re-forms its clock: left and right restart
+                    # with center, so it needs confirmation. The new replay starts
+                    # alone and the engine keeps running.
                     plan = client.request("POST", "config/reload", {"preview": True})
                     assert plan["disruptive"] and plan["reset_sync_groups"] == ["scene"]
-                    assert plan["restart_replays"] == [{"port": replay_port, "name": "capture"}]
+                    assert not plan["engine_restart"] and plan["restart_replays"] == []
+                    assert plan["replays"]["added"] == [{"port": replay_port, "name": "capture"}]
+                    assert {c["name"] for c in plan["restarted"]} == {"left", "right"}
                     body = {"plan_id": plan["plan_id"]}
                     with pytest.raises(ControlClientError) as denied:
                         client.request("POST", "config/apply", body, revision=plan["base_revision"])
                     assert denied.value.code == "disruption_not_acknowledged"
-                    assert client.request("GET", "cameras")["cameras"] == []
+                    names = {c["name"] for c in client.request("GET", "cameras")["cameras"]}
+                    assert names == {"left", "right"}
                     op = client.request(
                         "POST",
                         "config/apply",
@@ -563,11 +575,11 @@ def test_control_requires_confirmation_for_sync_reload_and_restores_it_after_res
                 else:
                     assert descriptor["instance_id"] != identity
                 wait_until(
-                    lambda c=client: c.request("GET", "status")["counts"]["running"] == 2,
+                    lambda c=client: c.request("GET", "status")["counts"]["running"] == 3,
                     timeout=60,
                 )
                 group = client.request("GET", "sync-groups/scene")["sync_group"]
-                assert set(group["members"]) == {"left", "right"} and group["epoch_ns"]
+                assert set(group["members"]) == {"left", "right", "center"} and group["epoch_ns"]
                 replay = client.request("GET", f"replays/{replay_port}/capture")["replay"]
                 assert replay["state"] == "running"
                 with socket.create_connection(("127.0.0.1", replay_port), timeout=5) as listener:
@@ -735,7 +747,7 @@ def test_api_v2_writes_cameras_and_scenes_on_a_running_engine(tmp_path: Path) ->
 
             wait_until(ready, timeout=60)
             capabilities = client.request("GET", "status")["capabilities"]
-            assert {"v2-writes", "scene-actions"} <= set(capabilities)
+            assert {"v2-writes", "scene-actions", "scoped-apply"} <= set(capabilities)
 
             def camera_status(camera_id: str) -> str:
                 return client.request("GET", f"cameras/{camera_id}")["camera"]["state"]["status"]
@@ -775,14 +787,21 @@ def test_api_v2_writes_cameras_and_scenes_on_a_running_engine(tmp_path: Path) ->
                 (r.get("camera"), r.get("stream"), r["code"]) for r in refused.details["reasons"]
             } == {("bad", "main", "unreadable_source")}
 
-            # Forming a scene restarts the engine, so it needs confirmation.
+            # Forming a scene merges the clocks of gate and door, restarting
+            # both though neither is edited, so it needs confirmation. Scoped
+            # apply leaves lobby and the server playing.
             scene = {"cameras": ["gate", "door"]}
             refused = rejected("PUT", "scenes/entrance", scene)
             assert refused.status == 409 and refused.code == "disruption_required"
-            effects = {c["id"]: c["effect"] for c in refused.details["plan"]["cameras"]}
-            assert effects["door"] == "restart" and effects["lobby"] == "restart"
-            assert {"id": "entrance", "effect": "form"} in refused.details["plan"]["scenes"]
-            apply("PUT", "scenes/entrance", scene, allow_disruption="true")
+            plan = refused.details["plan"]
+            effects = {c["id"]: c["effect"] for c in plan["cameras"]}
+            assert effects == {"gate": "restart", "lobby": "none", "door": "restart"}
+            assert {"id": "entrance", "effect": "form"} in plan["scenes"]
+            assert {server["effect"] for server in plan["servers"]} == {"none"}
+            keeps_playing(
+                "lobby/main",
+                lambda: apply("PUT", "scenes/entrance", scene, allow_disruption="true"),
+            )
 
             def entrance() -> dict:
                 return client.request("GET", "scenes/entrance")["scene"]["state"]
