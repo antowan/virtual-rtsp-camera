@@ -30,11 +30,18 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+import yaml
 from pydantic import ValidationError
 from ruamel.yaml.comments import CommentedMap
 
 from . import __version__
-from .config import format_validation_error, parse_stack_text
+from .config import (
+    V2_READ_ONLY,
+    config_version,
+    format_validation_error,
+    parse_stack_text,
+    text_version,
+)
 from .config_store import (
     ConfigDocument,
     ConfigMigrationRequired,
@@ -44,8 +51,10 @@ from .config_store import (
     camera_fields,
     camera_nodes,
 )
+from .control_v2 import V2Views, declared_v2
 from .errors import ConfigError, SupervisorError, VcamError
 from .mediamtx import MediaMTXAPIError, MediaMTXClient
+from .model_v2 import migrate_v1
 from .models import CameraSpec, CameraStack, ControlSpec
 from .reconcile import (
     CameraKey,
@@ -846,6 +855,16 @@ class Controller:
             stack.replay_url(r, with_credentials=False) for r in stack.enabled_replays
         ]
 
+    def v2_views(self, host: str | None = None) -> tuple[V2Views, str | None]:
+        """The camera model v2 view of the desired configuration and its state."""
+        stack = self.target_stack
+        try:
+            declared = declared_v2(self._read().text, stack)
+        except (ControlError, ValidationError, yaml.YAMLError):
+            # An unreadable or mid-edit file must not hide the running cameras.
+            declared = migrate_v1(stack)
+        return V2Views(declared, stack, self.snapshot(), host), self._desired_revision()
+
     def config(self) -> dict[str, Any]:
         """Declared (YAML) and effective (with CLI overrides) stacks, redacted.
 
@@ -1134,6 +1153,8 @@ class Controller:
                 return reused
             document = self._read()
             self._check_precondition(document, if_match)
+            if config_version(document.data) == 2:
+                raise ControlError(409, "config_version_mismatch", V2_READ_ONLY)
             current = self._validate(document.text)
             try:
                 edit(document.data, current)
@@ -1308,6 +1329,13 @@ class Controller:
         document = self._read()
         if text is not None:
             _match(if_match, document.revision)
+            if config_version(document.data) == 2 and text_version(text) != 2:
+                # A v1 document cannot describe v2-only cameras; applying it would drop them.
+                raise ControlError(
+                    409,
+                    "config_version_mismatch",
+                    "the configuration file is version 2; plan a version 2 document",
+                )
         owner_revision = self.expected_revision
         target, plan = self._document_plan(text if text is not None else document.text)
         return self._store_plan(

@@ -1,0 +1,294 @@
+"""Tests for the v2 camera model, its loader and v1 conversion."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+import yaml
+from pydantic import ValidationError
+
+from vcam.config import ConfigError, load_stack, parse_stack_text
+from vcam.model_v2 import NotServableError, StackV2, migrate_v1, to_v1
+from vcam.models import CameraSpec, CameraStack, ReplaySpec
+
+
+def v2(**fields: object) -> StackV2:
+    return StackV2.model_validate({"version": 2, **fields})
+
+
+def camera(camera_id: str, source: str = "a.mp4", **fields: object) -> dict[str, object]:
+    return {
+        "id": camera_id,
+        "sensors": [{"id": "cam", "source": source}],
+        "streams": [{"name": "main", "sensor": "cam"}],
+        **fields,
+    }
+
+
+# ---------------------------------------------------------------------------
+# validation
+# ---------------------------------------------------------------------------
+
+
+def test_doc_example_validates() -> None:
+    stack = v2(
+        cameras=[
+            {
+                "id": "gate",
+                "name": "North gate",
+                "sensors": [
+                    {"id": "visible", "source": "media/gate-rgb.mp4"},
+                    {"id": "thermal", "source": "media/gate-ir.mp4"},
+                ],
+                "streams": [
+                    {"name": "main", "sensor": "visible"},
+                    {"name": "sub", "sensor": "visible", "source": "media/gate-rgb-640.mp4"},
+                    {"name": "main-ir", "sensor": "thermal"},
+                ],
+            },
+            camera("door"),
+        ],
+        scenes=[{"id": "entrance", "cameras": ["gate", "door"]}],
+        replays=[{"id": "cam1-capture", "source": "captures/cam1.pcapng", "port": 8600}],
+    )
+    gate = stack.cameras[0]
+    assert [gate.stream_path(s) for s in gate.streams] == ["gate/main", "gate/sub", "gate/main-ir"]
+    assert stack.scene_of("door") is stack.scenes[0]
+
+
+@pytest.mark.parametrize(
+    ("fields", "message"),
+    [
+        ({"streams": [{"name": "main", "sensor": "nope"}]}, "unknown sensor"),
+        (
+            {
+                "sensors": [{"id": "cam", "source": "a.mp4"}, {"id": "cam", "source": "b.mp4"}],
+            },
+            "sensor ids must be unique",
+        ),
+        (
+            {
+                "streams": [
+                    {"name": "main", "sensor": "cam"},
+                    {"name": "main", "sensor": "cam"},
+                ]
+            },
+            "stream names must be unique",
+        ),
+        (
+            {
+                "sensors": [
+                    {"id": "cam", "source": "a.mp4"},
+                    {"id": "ir", "source": "rtsp://192.0.2.1/ir"},
+                ]
+            },
+            "all files or all live",
+        ),
+        ({"streams": [{"name": "main", "sensor": "cam", "path": "/bad"}]}, "ID segments"),
+    ],
+)
+def test_camera_rejects_inconsistent_parts(fields: dict[str, object], message: str) -> None:
+    with pytest.raises(ValidationError, match=message):
+        v2(cameras=[camera("cam1", **fields)])
+
+
+def test_ids_share_one_namespace() -> None:
+    with pytest.raises(ValidationError, match="must be unique"):
+        v2(
+            cameras=[camera("lobby")],
+            replays=[{"id": "lobby", "source": "c.pcap", "port": 8600}],
+        )
+
+
+def test_stream_paths_unique_per_port() -> None:
+    clash = {"streams": [{"name": "main", "sensor": "cam", "path": "shared"}]}
+    with pytest.raises(ValidationError, match="duplicate stream path"):
+        v2(cameras=[camera("a", **clash), camera("b", **clash)])
+    v2(cameras=[camera("a", **clash), camera("b", port=8555, **clash)])
+
+
+def test_member_belongs_to_one_scene() -> None:
+    with pytest.raises(ValidationError, match="at most one scene"):
+        v2(
+            cameras=[camera("a"), camera("b"), camera("c")],
+            scenes=[{"id": "s1", "cameras": ["a", "b"]}, {"id": "s2", "cameras": ["a", "c"]}],
+        )
+
+
+@pytest.mark.parametrize(
+    ("cameras", "message"),
+    [
+        ([camera("a", source="rtsp://192.0.2.1/x")], "live camera"),
+        ([camera("a", sync_sensors=False)], "sync_sensors: false"),
+        ([], "unknown camera"),
+    ],
+)
+def test_scene_rejects_unsuitable_cameras(cameras: list[object], message: str) -> None:
+    with pytest.raises(ValidationError, match=message):
+        v2(cameras=cameras, scenes=[{"id": "s", "cameras": ["a"]}])
+
+
+def test_scene_replay_must_loop_at_normal_speed() -> None:
+    with pytest.raises(ValidationError, match="speed: 1"):
+        v2(
+            replays=[{"id": "r", "source": "c.pcap", "port": 8600, "speed": 2}],
+            scenes=[{"id": "s", "replays": ["r"]}],
+        )
+
+
+# ---------------------------------------------------------------------------
+# v1 -> v2 migration
+# ---------------------------------------------------------------------------
+
+
+def test_migration_keeps_urls_and_settings(video_file: Path) -> None:
+    v1 = CameraStack(
+        cameras=[
+            CameraSpec(name="lobby", source=video_file, start_offset=3, audio=True),
+            CameraSpec(name="lobby", source=video_file, port=8555),
+            CameraSpec(name="dock", source="rtsp://192.0.2.10/stream1"),
+        ],
+        replays=[ReplaySpec(name="dock", source=video_file, port=8600)],
+    )
+    migrated = migrate_v1(v1)
+
+    assert [c.id for c in migrated.cameras] == ["lobby", "lobby-8555", "dock"]
+    assert [r.id for r in migrated.replays] == ["dock-8600"]
+    lobby = migrated.cameras[0]
+    assert lobby.sensors[0].start_offset == 3
+    assert lobby.streams[0].audio is True
+    assert lobby.stream_path(lobby.streams[0]) == "lobby"
+    assert to_v1(migrated).model_dump() == v1.model_dump()
+
+
+def test_migration_turns_sync_groups_into_scenes(video_file: Path) -> None:
+    v1 = CameraStack(
+        cameras=[
+            CameraSpec(name="scene", source=video_file, sync_group="scene"),
+            CameraSpec(name="rear", source=video_file, sync_group="scene"),
+        ]
+    )
+    migrated = migrate_v1(v1)
+    assert [(s.id, s.cameras) for s in migrated.scenes] == [("scene-scene", ["scene", "rear"])]
+    assert {c.sync_group for c in to_v1(migrated).cameras} == {"scene-scene"}
+
+
+# ---------------------------------------------------------------------------
+# v2 -> v1 runtime conversion
+# ---------------------------------------------------------------------------
+
+
+def test_dormant_scene_runs_unsynchronized() -> None:
+    def flat(camera_id: str, **fields: object) -> dict[str, object]:
+        streams = [{"name": "main", "sensor": "cam", "path": camera_id}]
+        return camera(camera_id, streams=streams, **fields)
+
+    stack = v2(
+        cameras=[flat("a"), flat("b", enabled=False)],
+        scenes=[{"id": "s", "cameras": ["a", "b"]}],
+    )
+    assert all(c.sync_group is None for c in to_v1(stack).cameras)
+
+
+@pytest.mark.parametrize(
+    ("fields", "message"),
+    [
+        (
+            {"streams": [{"name": "main", "sensor": "cam"}, {"name": "sub", "sensor": "cam"}]},
+            "several sensors or streams",
+        ),
+        ({}, "multi-segment path 'a/main'"),
+        (
+            {"streams": [{"name": "main", "sensor": "cam", "path": "a", "source": "b.mp4"}]},
+            "own source",
+        ),
+    ],
+)
+def test_runtime_rejects_what_v1_cannot_serve(fields: dict[str, object], message: str) -> None:
+    with pytest.raises(NotServableError, match=message):
+        to_v1(v2(cameras=[camera("a", **fields)]))
+
+
+def test_loader_reads_version_2(tmp_path: Path, video_file: Path) -> None:
+    path = tmp_path / "cameras.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "version": 2,
+                "cameras": [
+                    {
+                        "id": "lobby",
+                        "sensors": [{"id": "cam", "source": video_file.name}],
+                        "streams": [{"name": "main", "sensor": "cam", "path": "lobby"}],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / video_file.name).write_bytes(video_file.read_bytes())
+    stack = load_stack(path)
+    assert [c.name for c in stack.cameras] == ["lobby"]
+    assert stack.cameras[0].source == (tmp_path / video_file.name).resolve()
+
+
+def test_loader_explains_unservable_v2() -> None:
+    text = yaml.safe_dump({"version": 2, "cameras": [camera("a")]})
+    with pytest.raises(ConfigError, match="cannot serve yet"):
+        parse_stack_text(text, None)
+
+
+@pytest.mark.parametrize("version", [1, 3])
+def test_loader_version_field(version: int, video_file: Path) -> None:
+    text = yaml.safe_dump(
+        {"version": version, "cameras": [{"name": "a", "source": str(video_file)}]}
+    )
+    if version == 1:
+        assert parse_stack_text(text, None).cameras[0].name == "a"
+    else:
+        with pytest.raises(ConfigError, match="unsupported config version"):
+            parse_stack_text(text, None)
+
+
+def test_all_disabled_group_round_trips(video_file: Path) -> None:
+    v1 = CameraStack(
+        cameras=[
+            CameraSpec(name="a", source=video_file, sync_group="g", enabled=False),
+            CameraSpec(name="b", source=video_file, sync_group="g", enabled=False),
+        ]
+    )
+    assert to_v1(migrate_v1(v1)).model_dump() == v1.model_dump()
+
+
+@pytest.mark.parametrize(
+    ("enabled", "streams", "expected"),
+    [
+        (False, ["running"], "disabled"),
+        (True, ["running", "running"], "running"),
+        (True, ["running", "failed"], "degraded"),
+        (True, ["failed", "starting"], "failed"),
+        (True, ["waiting-for-source"], "starting"),
+        (True, ["stopped", "suspended"], "stopped"),
+        (True, [], "unknown"),
+    ],
+)
+def test_camera_status_first_match_wins(enabled: bool, streams: list[str], expected: str) -> None:
+    from vcam.control_v2 import camera_status
+
+    assert camera_status(enabled, streams) == expected
+
+
+def test_v2_view_of_a_v1_stack_maps_runtime_state(video_file: Path) -> None:
+    from vcam.control_v2 import V2Views
+
+    target = CameraStack(cameras=[CameraSpec(name="lobby", source=video_file)])
+    snapshot = {
+        "engine": "running",
+        "cameras": [{"port": 8554, "name": "lobby", "state": "publishing", "mode": "copy"}],
+    }
+    view = V2Views(migrate_v1(target), target, snapshot).cameras()[0]
+    assert view["id"] == "lobby"
+    assert view["state"]["status"] == "running"
+    assert view["state"]["streams"][0]["effective_mode"] == "copy"
+    assert view["state"]["streams"][0]["url"] == "rtsp://127.0.0.1:8554/lobby"

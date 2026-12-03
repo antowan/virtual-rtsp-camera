@@ -260,6 +260,40 @@ If a change is saved but a camera fails to start, the command says so; fix the
 cause and retry with `vcam config reload --apply` or `vcam camera start NAME`.
 A camera held with `vcam camera stop` stays stopped across `vcam engine restart`.
 
+## Version 2 files (preview)
+
+A file that starts with `version: 2` uses the [camera model v2](camera-model.md):
+cameras with sensors and streams, scenes instead of `sync_group`, and replays
+with IDs. A file without `version` is read as v1, as before.
+
+```bash
+uv run vcam config migrate --dry-run   # print the v2 document
+uv run vcam config migrate             # rewrite cameras.yaml; keep cameras.yaml.v1.bak
+```
+
+Migration keeps every RTSP URL and relative source path, and checks that the
+result serves exactly the same cameras before writing. YAML comments are not
+carried over.
+
+This release still runs the v1 engine underneath, so a v2 file is limited to
+what v1 can serve: one sensor and one stream per camera, a one-segment `path:`
+on every stream, and scenes of file cameras. `vcam add` and v1 camera changes
+through the control API refuse to edit a v2 file; edit it and run
+`vcam config reload --apply` instead.
+
+```yaml
+version: 2
+cameras:
+  - id: front
+    sensors: [{id: cam, source: media/lane1-front.mp4}]
+    streams: [{name: main, sensor: cam, path: front}]
+  - id: rear
+    sensors: [{id: cam, source: media/lane1-rear.mp4}]
+    streams: [{name: main, sensor: cam, path: rear}]
+scenes:
+  - {id: lane1, cameras: [front, rear]}
+```
+
 ## Server binary
 
 Resolution order: `--mediamtx-binary` → `$VCAM_MEDIAMTX_BIN` → `mediamtx` on `PATH` →

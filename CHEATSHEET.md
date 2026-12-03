@@ -45,6 +45,7 @@ own their listener so no component can re-packetise the captured RTP.
 | `vcam camera enable\|disable\|start\|stop\|restart` | Toggle (YAML) or hold/resume (runtime only) one camera |
 | `vcam engine start\|stop\|restart` | Stop/start all streams; the API stays up (`--allow-disruption`) |
 | `vcam config show\|plan\|apply\|reload` | Preview, then explicitly apply full or hand-edited configs |
+| `vcam config migrate [--dry-run]` | Rewrite a v1 config as [camera model v2](docs/camera-model.md); keeps a `.v1.bak` |
 | `vcam events` / `vcam logs` | Follow the change feed / recent engine log records |
 
 ## Use case 1 — one clip, one camera, right now

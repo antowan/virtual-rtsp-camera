@@ -55,16 +55,19 @@ from .control_models import (
     StreamLink,
     StreamLinks,
 )
+from .control_v2 import API_VERSIONS, CAPABILITIES
 from .errors import ProbeError
 from .models import LOOPBACK_HOSTS, CameraSpec, CameraStack
 
 logger = logging.getLogger("vcam")
 
 API_PREFIX = "/api/v1"
+API_V2_PREFIX = "/api/v2"
 MAX_BODY = 1024 * 1024
 MAX_SSE_CLIENTS = 16
 KEEPALIVE_SECONDS = 15.0
 NAME = Path(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.-]*$"
 PORT = Path(ge=1, le=65535)
 REQUIRED_BODY = Body(...)
 OPTIONAL_BODY = Body(default=None)
@@ -289,6 +292,7 @@ def create_app(controller: Controller, *, check_host: bool = True) -> _Guard:
         return {
             **controller.status(),
             "api_version": 1,
+            "api_versions": API_VERSIONS,
             "capabilities": ["camera-actions", "camera-crud", "config-plan", "diagnostics", "sse"],
         }
 
@@ -453,16 +457,7 @@ def create_app(controller: Controller, *, check_host: bool = True) -> _Guard:
         host: str | None = Query(default=None, max_length=253), include_disabled: bool = False
     ) -> StreamLinks:
         stack = controller.target_stack
-        display = host if host is not None else stack.display_host()
-        try:
-            address = ipaddress.ip_address(display.strip("[]") if ":" in display else display)
-        except ValueError:
-            if not re.fullmatch(r"[a-zA-Z0-9.-]+", display):
-                raise ControlError(
-                    422, "invalid_display_host", "expected a hostname or IP"
-                ) from None
-        else:
-            display = f"[{address}]" if address.version == 6 else str(address)
+        display = _display_host(stack, host)
         streams = [
             StreamLink(
                 name=c.name,
@@ -606,7 +601,83 @@ def create_app(controller: Controller, *, check_host: bool = True) -> _Guard:
         )
 
     app.include_router(api, prefix=API_PREFIX)
+    app.include_router(_v2_router(controller), prefix=API_V2_PREFIX)
     return _Guard(app, controller, check_host=check_host)
+
+
+def _display_host(stack: CameraStack, host: str | None) -> str:
+    """Validate a caller-chosen URL host; default to the stack's display host."""
+    display = host if host is not None else stack.display_host()
+    try:
+        address = ipaddress.ip_address(display.strip("[]") if ":" in display else display)
+    except ValueError:
+        if not re.fullmatch(r"[a-zA-Z0-9.-]+", display):
+            raise ControlError(422, "invalid_display_host", "expected a hostname or IP") from None
+        return display
+    return f"[{address}]" if address.version == 6 else str(address)
+
+
+def _v2_router(controller: Controller) -> APIRouter:
+    """Read-only camera model v2 resources (phase 1a); see docs/camera-model.md."""
+    v2 = APIRouter(responses={"default": {"model": ErrorEnvelope}})
+
+    def tagged(payload: dict[str, Any], revision: str | None) -> JSONResponse:
+        return JSONResponse(payload, headers={"ETag": f'"{revision}"'} if revision else {})
+
+    @v2.get("/status")
+    def status() -> dict[str, Any]:
+        return {
+            **controller.status(),
+            "api_version": 2,
+            "api_versions": API_VERSIONS,
+            "capabilities": CAPABILITIES,
+        }
+
+    @v2.get("/cameras")
+    def cameras() -> JSONResponse:
+        views, revision = controller.v2_views()
+        return tagged({"revision": revision, "cameras": views.cameras()}, revision)
+
+    @v2.get("/cameras/{camera_id}")
+    def camera(camera_id: str = Path(pattern=ID_PATTERN)) -> JSONResponse:
+        views, revision = controller.v2_views()
+        for spec in views.stack.cameras:
+            if spec.id == camera_id:
+                return tagged({"revision": revision, "camera": views.camera(spec)}, revision)
+        raise ControlError(404, "camera_not_found", f"no camera {camera_id!r}")
+
+    @v2.get("/scenes")
+    def scenes() -> dict[str, Any]:
+        return {"scenes": controller.v2_views()[0].scenes()}
+
+    @v2.get("/scenes/{scene_id}")
+    def scene(scene_id: str = Path(pattern=ID_PATTERN)) -> dict[str, Any]:
+        views = controller.v2_views()[0]
+        for spec in views.stack.scenes:
+            if spec.id == scene_id:
+                return {"scene": views.scene(spec)}
+        raise ControlError(404, "scene_not_found", f"no scene {scene_id!r}")
+
+    @v2.get("/replays")
+    def replays() -> dict[str, Any]:
+        return {"replays": controller.v2_views()[0].replays()}
+
+    @v2.get("/replays/{replay_id}")
+    def replay(replay_id: str = Path(pattern=ID_PATTERN)) -> dict[str, Any]:
+        views = controller.v2_views()[0]
+        for spec in views.stack.replays:
+            if spec.id == replay_id:
+                return {"replay": views.replay(spec)}
+        raise ControlError(404, "replay_not_found", f"no replay {replay_id!r}")
+
+    @v2.get("/urls")
+    def urls(
+        host: str | None = Query(default=None, max_length=253), include_disabled: bool = False
+    ) -> dict[str, Any]:
+        views = controller.v2_views(_display_host(controller.target_stack, host))[0]
+        return {"urls": views.urls(include_disabled)}
+
+    return v2
 
 
 class ControlServer:
