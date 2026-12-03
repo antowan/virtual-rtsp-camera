@@ -1,12 +1,12 @@
 # Camera model (v2)
 
-> **Status: phase 1 in progress, the rest proposed.** The engine serves
+> **Status: phase 1 shipped, the rest proposed.** The engine serves
 > `version: 2` files, including cameras with several sensors and streams, camera
 > clocks and pre-encoded renditions. `vcam config migrate` converts v1 files.
 > `/api/v2` reads and changes cameras and scenes, with plans, admission reason
-> codes and events; per-clock restart is next (see [Phases](#phases)). Everything
-> else here is the target contract for the engine refactor and for clients such
-> as the web UI. v1 configurations keep loading; see
+> codes and events, and starts, stops or restarts one clock without touching
+> the rest of the engine (see [Phases](#phases)). Everything else here is the
+> target contract for the engine refactor and for clients such as the web UI. v1 configurations keep loading; see
 > [Migration from v1](#migration-from-v1).
 
 ## Why a new model
@@ -214,11 +214,18 @@ Changing a scene's membership or a member's media re-forms the scene: every
 member restarts with a new epoch. Until per-camera rejoin ships, a camera action
 on a scene member returns `409 scene_action_required` and clients act on the scene.
 
-Scene actions, and camera actions on a camera with its own clock, need a
-runtime that restarts one clock without touching the rest of the engine. An
-engine that cannot do this omits capability `scene-actions` and answers these
-actions with `501 capability_unavailable`; clients then change the scene
-through a configuration plan, which reports the engine-wide footprint.
+Scene actions, and camera actions on a camera with its own clock, act on that
+one clock; every other camera, scene and server keeps playing. `stop` stops
+every stream on the clock. `start` starts them behind one barrier and releases
+them on a new epoch, and `restart` does both. A start or restart holds other
+control requests until the clock's streams line up (up to about 16 s). A
+stopped clock stays stopped, across engine restarts and configuration changes
+that keep it, until it is started again; changing its membership does not
+start it. An action on a dormant scene acts on its one enabled camera as a
+camera action would. An engine that cannot act on one clock omits capability
+`scene-actions` and answers these actions with `501 capability_unavailable`;
+clients then change the scene through a configuration plan, which reports the
+engine-wide footprint.
 
 ## Relay
 
@@ -647,7 +654,10 @@ remove them.
      `v2-writes`). Plans report the engine-wide footprint of clock changes until
      `scoped-apply`. `GET /config` returns the declared v2 document; CLI
      overrides appear in `provenance.overridden`.
-   - **1d. Per-clock restart** (capability `scene-actions`).
+   - **1d. Per-clock restart** (capability `scene-actions`). `POST
+     /scenes/{id}/actions` and camera actions on cameras with their own clock
+     stop, start or restart that clock alone, on a new epoch; a stopped clock
+     stays stopped until started.
 2. **Shared sensor pipeline, scoped apply and rejoin.** One decode per sensor
    and one session per distinct upstream URL, with several outputs; changes
    restart only what they affect; per-camera actions on scene members

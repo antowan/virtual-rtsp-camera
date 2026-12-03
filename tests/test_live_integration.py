@@ -10,6 +10,7 @@ import socket
 import subprocess
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -627,7 +628,7 @@ cameras:
 
 
 def test_api_v2_writes_cameras_and_scenes_on_a_running_engine(tmp_path: Path) -> None:
-    """Phase 1b + 1c end to end: v2 cameras on camera clocks, changed through /api/v2."""
+    """Phase 1 end to end: v2 cameras on clocks, changed and restarted through /api/v2."""
     import random
     import sys
 
@@ -673,6 +674,25 @@ def test_api_v2_writes_cameras_and_scenes_on_a_running_engine(tmp_path: Path) ->
         wait_until(probe, timeout=30)
         return found[-1]
 
+    def keeps_playing(path: str, action: Callable[[], None]) -> None:
+        """Run ``action`` while a reader of ``path`` stays connected and keeps decoding."""
+        progress = tmp_path / f"{path.replace('/', '-')}.progress"
+        progress.unlink(missing_ok=True)
+        reader = subprocess.Popen(
+            ["ffmpeg", "-v", "error", "-rtsp_transport", "tcp", "-i",
+             f"rtsp://127.0.0.1:{rtsp}/{path}", "-f", "null", "-", "-progress", str(progress)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )  # fmt: skip
+        try:
+            wait_until(lambda: progress.exists() and _progress_frames(progress) > 25)
+            action()
+            mark = _progress_frames(progress)
+            wait_until(lambda: _progress_frames(progress) > mark + 25)
+            assert reader.poll() is None, f"the {path} reader was disconnected"
+        finally:
+            reader.terminate()
+            reader.wait(timeout=10)
+
     with log_path.open("w") as log:
         engine = subprocess.Popen(
             [sys.executable, "-m", "vcam", "run", "-c", str(config)],
@@ -714,7 +734,8 @@ def test_api_v2_writes_cameras_and_scenes_on_a_running_engine(tmp_path: Path) ->
                 wait_until(ready, timeout=60)
 
             wait_until(ready, timeout=60)
-            assert "v2-writes" in client.request("GET", "status")["capabilities"]
+            capabilities = client.request("GET", "status")["capabilities"]
+            assert {"v2-writes", "scene-actions"} <= set(capabilities)
 
             def camera_status(camera_id: str) -> str:
                 return client.request("GET", f"cameras/{camera_id}")["camera"]["state"]["status"]
@@ -722,6 +743,13 @@ def test_api_v2_writes_cameras_and_scenes_on_a_running_engine(tmp_path: Path) ->
             wait_until(lambda: camera_status("gate") == "running", timeout=60)
             assert client.request("GET", "cameras/gate")["camera"]["clock"] == "camera"
             assert decodes("gate/sub")["width"] == 160
+
+            # A camera clock restarts on its own; other cameras keep playing.
+            keeps_playing(
+                "lobby/main", lambda: apply("POST", "cameras/gate/actions", {"action": "restart"})
+            )
+            wait_until(lambda: camera_status("gate") == "running", timeout=60)
+            assert decodes("gate/ir")["codec_name"] == "h264"
 
             # A granular update leaves the file's comments in place.
             apply("PATCH", "cameras/lobby", {"name": "Lobby"})
@@ -766,9 +794,26 @@ def test_api_v2_writes_cameras_and_scenes_on_a_running_engine(tmp_path: Path) ->
             for path in ("gate/main", "gate/sub", "gate/ir", "door/main", "lobby/main"):
                 assert decodes(path)["codec_name"] == "h264", path
 
-            # Scene members follow the scene's clock; free cameras act alone.
+            # Scene members follow the scene's clock, which acts without the
+            # rest of the engine; free cameras act alone.
             refused = rejected("POST", "cameras/door/actions", {"action": "restart"})
             assert refused.status == 409 and refused.code == "scene_action_required"
+
+            def scene_action(action: str) -> Callable[[], None]:
+                return lambda: apply("POST", "scenes/entrance/actions", {"action": action})
+
+            epoch = formed["epoch_ns"]
+            keeps_playing("lobby/main", scene_action("stop"))
+            assert entrance()["status"] == "stopped"
+            assert camera_status("gate") == camera_status("door") == "stopped"
+            keeps_playing("lobby/main", scene_action("start"))
+            wait_until(lambda: entrance()["status"] == "running", timeout=60)
+            started = entrance()["epoch_ns"]
+            keeps_playing("lobby/main", scene_action("restart"))
+            wait_until(lambda: entrance()["status"] == "running", timeout=60)
+            assert epoch < started < entrance()["epoch_ns"]
+            for path in ("gate/main", "door/main"):
+                assert decodes(path)["codec_name"] == "h264", path
             apply("POST", "cameras/lobby/actions", {"action": "restart"})
             assert decodes("lobby/main")["codec_name"] == "h264"
 

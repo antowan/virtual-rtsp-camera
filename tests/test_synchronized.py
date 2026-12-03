@@ -317,6 +317,69 @@ def test_startup_waits_keep_active_groups_serviced(clip: Path, tmp_path: Path, m
     assert starting.epoch_ns > active.epoch_ns
 
 
+def test_clock_actions_restart_one_clock_and_hold_it(
+    clip: Path, tmp_path: Path, monkeypatch
+) -> None:
+    from types import SimpleNamespace
+
+    from vcam.control import _camera_state
+    from vcam.synchronized import SyncGroup
+
+    source = admit_source(clip)
+    scene = SyncGroup("scene", [("a", source, "u"), ("b", source, "u")], max_restarts=1)
+    other = SyncGroup("other", [("c", source, "u")], max_restarts=1)
+    log: list[str] = []
+    for member in (*scene.members, *other.members):
+
+        def start(m: SyncMember = member) -> None:
+            log.append(m.name)
+            m.ready = True
+
+        monkeypatch.setattr(member, "start", start)
+        monkeypatch.setattr(member, "stop", lambda m=member: log.append(f"-{m.name}"))
+        monkeypatch.setattr(member, "release", lambda: None)
+        monkeypatch.setattr(member, "drain", lambda: None)
+    monkeypatch.setattr(SyncMember, "running", property(lambda self: True))
+    serviced: list[float] = []
+    monkeypatch.setattr(other, "tick", serviced.append)
+    supervisor = Supervisor(sync_stack(clip), Path("unused"), work_dir=tmp_path / "w", verify=False)
+    supervisor.sync_groups = [scene, other]
+    scene.epoch_ns, other.epoch_ns = 5, 7
+    first = scene.members[0]
+    first.gave_up, first.last_error, first.restarts = True, "boom", 3
+
+    # A restart re-forms only this clock, on a new epoch, with a fresh budget.
+    restarted = supervisor._clock_action("scene", "restart")
+    assert log == ["-a", "-b", "a", "b"]
+    assert restarted["state"] == "running" and restarted["epoch_ns"] > 5
+    assert (first.gave_up, first.last_error, first.restart_origin) == (False, None, 3)
+    assert other.epoch_ns == 7 and serviced  # kept running through the barrier
+    log.clear()
+    assert supervisor._clock_action("scene", "start")["state"] == "running"
+    assert log == []  # already running
+
+    # A stopped clock is held: not ticked, reported stopped, kept on engine start.
+    stopped = supervisor._clock_action("scene", "stop")
+    assert stopped == {"clock": "scene", "state": "stopped", "epoch_ns": None}
+    assert supervisor.held_groups == {"scene"} and scene.held
+    monkeypatch.setattr(scene, "tick", lambda now: pytest.fail("ticked a held clock"))
+    supervisor._tick_sync_groups()
+    assert _camera_state(SimpleNamespace(process=first), None) == "stopped"
+    scene.held, other.epoch_ns = False, 0
+    log.clear()
+    assert supervisor._start_engine()
+    assert scene.held and not scene.epoch_ns and log == ["c"]
+    with pytest.raises(LookupError, match="nope"):
+        supervisor._clock_action("nope", "stop")
+
+    # Held clocks outlive changes that keep them, and go with the clock.
+    supervisor.engine_state = "stopped"
+    supervisor._apply(sync_stack(clip), full=False)
+    assert supervisor.held_groups == {"scene"}
+    supervisor._apply(CameraStack(cameras=[CameraSpec(name="x", source=clip)]), full=False)
+    assert supervisor.held_groups == set()
+
+
 def test_cli_override_rejects_invalid_sync_and_dry_run_describes_backend(tmp_path: Path) -> None:
     from typer.testing import CliRunner
 
