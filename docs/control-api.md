@@ -204,7 +204,7 @@ directory must be writable for atomic replacement. Out-of-band edits are not
 auto-applied: preview with reload and explicitly apply the plan. Advisory locks
 protect cooperating VCAM writers, not external editors that ignore them.
 
-## Web and desktop integration
+## Client integration
 
 Use the OpenAPI contract and authenticated streaming `fetch` for SSE; native
 browser `EventSource` cannot attach a bearer header. Keep tokens out of query
@@ -220,7 +220,6 @@ proposed [camera model v2](camera-model.md) adds cameras with sensors and
 streams, scenes, and `/api/v2`; until `GET /api/v1/status` lists `2` in
 `api_versions`, treat each v1 camera as one device with one stream.
 
-A Tauri client can store credentials in the OS-protected credential store
-and call the same API. Window closure should only close subscriptions, not
-stop the backend. Use the local OS service manager or Docker for daemon
-lifecycle, independently of every connected client.
+A client that disconnects should only close its subscriptions, not stop the
+backend. Use the local OS service manager or Docker for daemon lifecycle,
+independently of every connected client.
