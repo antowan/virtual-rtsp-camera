@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .errors import SupervisorError
+from .errors import ProbeError, SupervisorError, VcamError
 from .mediamtx import _port_is_free
 from .models import CameraSpec, CameraStack
 from .probe import MediaInfo, probe
@@ -97,39 +97,95 @@ class MediaAdmission:
     synchronized: dict[Path, CopySource] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class Rejection:
+    """Why admission refused one publisher (``camera``) or one replay.
+
+    ``reason`` is safe to show API clients: it names no path or credential.
+    """
+
+    code: str
+    reason: str
+    camera: CameraKey | None = None
+    replay: CameraKey | None = None
+
+
+class AdmissionFailed(SupervisorError):
+    def __init__(self, rejections: list[Rejection]) -> None:
+        self.rejections = tuple(rejections)
+        super().__init__("; ".join(r.reason for r in rejections))
+
+
 def preflight(target: CameraStack, plan: ChangePlan, ffprobe: str) -> MediaAdmission:
-    """Admit changed media before committing or interrupting a running publisher."""
+    """Admit changed media before committing or interrupting a running publisher.
+
+    Every source is checked; :class:`AdmissionFailed` lists all rejections.
+    """
     from .replay_source import load
-    from .synchronized import admit_source, compatible_sources
+    from .synchronized import SourceRejected, admit_source, compatible_sources
 
     changed = set(plan.added + plan.updated)
-    groups: dict[str, list[CopySource]] = {}
+    groups: dict[str, list[tuple[CameraKey, CopySource]]] = {}
     admission = MediaAdmission()
+    rejections: list[Rejection] = []
+    refused: dict[Path, Rejection] = {}
     for camera in target.enabled_cameras:
-        if not plan.disruptive and camera_key(target, camera) not in changed:
+        key = camera_key(target, camera)
+        if not plan.disruptive and key not in changed:
             continue
         if not isinstance(camera.source, Path):
             continue  # An offline live source can be admitted and retried later.
         path = camera.source
-        if path not in admission.stamps:
-            admission.stamps[path] = file_stamp(path)
-            info = probe(path, ffprobe=ffprobe, timeout=20)
-            if not info.codec:
-                raise SupervisorError("camera source has no video track")
-            admission.media[path] = info
-        if camera.sync_group:
-            if path not in admission.synchronized:
-                admission.synchronized[path] = admit_source(path)
-            groups.setdefault(camera.sync_group, []).append(admission.synchronized[path])
-    for sources in groups.values():
-        compatible_sources(sources)
+        try:
+            if path in refused:
+                raise SourceRejected(refused[path].code, refused[path].reason)
+            if path not in admission.stamps:
+                try:
+                    stamp = file_stamp(path)
+                    info = probe(path, ffprobe=ffprobe, timeout=20)
+                except (SupervisorError, ProbeError, OSError) as exc:
+                    raise SourceRejected("unreadable_source", "cannot read the source") from exc
+                if not info.codec:
+                    raise SourceRejected("video_track_count", "the source has no video track")
+                admission.stamps[path] = stamp
+                admission.media[path] = info
+            if camera.sync_group:
+                if path not in admission.synchronized:
+                    admission.synchronized[path] = admit_source(path)
+                groups.setdefault(camera.sync_group, []).append((key, admission.synchronized[path]))
+        except SourceRejected as exc:
+            rejection = Rejection(exc.code, exc.reason, camera=key)
+            refused.setdefault(path, rejection)
+            rejections.append(rejection)
+    for members in groups.values():
+        try:
+            compatible_sources([source for _, source in members])
+        except SourceRejected as exc:
+            first = members[0][1]
+            attribute = {"fps_mismatch": "rate", "frame_count_mismatch": "frames"}.get(exc.code)
+            rejections += [
+                Rejection(exc.code, exc.reason, camera=key)
+                for key, source in members
+                if attribute is None or getattr(source, attribute) != getattr(first, attribute)
+            ]
     if plan.disruptive:
         for replay in target.enabled_replays:
-            if replay.source not in admission.stamps:
-                admission.stamps[replay.source] = file_stamp(replay.source)
-            if replay.sdp and replay.sdp not in admission.stamps:
-                admission.stamps[replay.sdp] = file_stamp(replay.sdp)
-            load(replay.source, sdp_override=replay.sdp)
+            try:
+                if replay.source not in admission.stamps:
+                    admission.stamps[replay.source] = file_stamp(replay.source)
+                if replay.sdp and replay.sdp not in admission.stamps:
+                    admission.stamps[replay.sdp] = file_stamp(replay.sdp)
+                load(replay.source, sdp_override=replay.sdp)
+            except (VcamError, OSError, ValueError):
+                rejections.append(
+                    Rejection(
+                        "unreadable_source",
+                        "cannot read the capture",
+                        replay=(replay.port, replay.name),
+                    )
+                )
+    if rejections:
+        raise AdmissionFailed(rejections)
     return admission
 
 

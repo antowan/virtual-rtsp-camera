@@ -1,0 +1,440 @@
+"""Camera model v2 phase 1c: writes, plans and admission reasons on /api/v2."""
+
+import contextlib
+from collections.abc import Iterator
+from fractions import Fraction
+from pathlib import Path
+
+import pytest
+from ruamel.yaml.comments import CommentedMap
+
+from vcam.config import parse_stack_text
+from vcam.config_store import ConfigDocument, ConfigStore
+from vcam.control import Controller
+from vcam.control_v2 import camera_document, impact, merge_patch, replace_node
+from vcam.model_v2 import StackV2
+from vcam.probe import MediaInfo
+from vcam.reconcile import AdmissionFailed, plan_changes, preflight
+from vcam.supervisor import StreamsCommand, Supervisor
+from vcam.synchronized import CopySource
+
+pytest.importorskip("fastapi")
+from fastapi.testclient import TestClient
+
+from vcam.control_api import create_app
+
+SECRET = "rtsp://user:secret@192.0.2.10/s1"
+
+DISABLED = (
+    "version: 2\n"
+    "control: {enabled: true, port: 0}\n"
+    "# cameras below are edited through the API\n"
+    "cameras:\n"
+    "  - id: gate  # north gate\n"
+    "    name: North gate\n"
+    "    enabled: false\n"
+    "    sensors:\n"
+    f"      - id: cam  # relay\n        source: '{SECRET}'\n"
+    "    streams:\n"
+    "      - {name: main, sensor: cam}\n"
+    "  - id: door\n"
+    "    enabled: false\n"
+    "    sensors: [{id: cam, source: door.mp4}]\n"
+    "    streams: [{name: main, sensor: cam, path: door}]\n"
+    "scenes: [{id: lane, cameras: [door]}]\n"
+)
+
+ENABLED = (
+    "version: 2\n"
+    "control: {enabled: true, port: 0}\n"
+    "cameras:\n"
+    "  - id: front\n"
+    "    sensors: [{id: cam, source: front.mp4}]\n"
+    "    streams: [{name: main, sensor: cam}]\n"
+    "  - id: side\n"
+    "    sensors: [{id: cam, source: side.mp4}]\n"
+    "    streams: [{name: main, sensor: cam}]\n"
+)
+
+
+def _owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str) -> Controller:
+    monkeypatch.setenv("VCAM_STATE_DIR", str(tmp_path / "state"))
+    config = tmp_path / "cameras.yaml"
+    document = ConfigStore(config).commit(text, expected_revision=None)
+    stack = parse_stack_text(text, config, allow_empty=True)
+    runtime = Supervisor(stack, None, work_dir=tmp_path / "runtime", allow_empty=True)
+    controller = Controller(
+        runtime, config, effective=lambda s: s, spec=stack.control, revision=document.revision
+    )
+    controller.tick(runtime)
+    return controller
+
+
+@contextlib.contextmanager
+def _client(controller: Controller) -> Iterator[TestClient]:
+    with TestClient(
+        create_app(controller),
+        base_url="http://localhost/api/v2/",
+        headers={"Authorization": f"Bearer {controller.token}"},
+    ) as client:
+        client.headers["If-Match"] = controller.expected_revision
+        yield client
+
+
+def _applied(controller: Controller, client: TestClient, response) -> dict:
+    assert response.status_code == 202, response.json()
+    assert response.headers["location"].startswith("/api/v2/operations/")
+    controller.supervisor._drain_commands()
+    operation = client.get(f"operations/{response.json()['id']}").json()
+    assert operation["status"] == "succeeded", operation
+    client.headers["If-Match"] = controller.expected_revision
+    return operation
+
+
+@pytest.fixture
+def media(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Fraction]:
+    """Admit every existing .mp4 as H.264 at the rate set per file name."""
+    rates: dict[str, Fraction] = {}
+
+    def admit(path: Path) -> CopySource:
+        return CopySource(path, rates.get(path.name, Fraction(25)), (), (0,), 1, "x")
+
+    monkeypatch.setattr("vcam.reconcile.probe", lambda p, **kw: MediaInfo(path=p, codec="h264"))
+    monkeypatch.setattr("vcam.synchronized.admit_source", admit)
+    for name in ("front.mp4", "side.mp4", "door.mp4"):
+        (tmp_path / name).touch()
+    return rates
+
+
+def test_status_advertises_writes_and_config_is_v2(tmp_path, monkeypatch) -> None:
+    owner = _owner(tmp_path, monkeypatch, DISABLED)
+    with _client(owner) as client:
+        capabilities = client.get("status").json()["capabilities"]
+        assert {"v2-writes", "config-plan", "diagnostics"} <= set(capabilities)
+        assert "scene-actions" not in capabilities
+        config = client.get("config")
+        assert config.headers["etag"] == f'"{owner.expected_revision}"'
+        body = config.json()
+        assert body["version"] == 2
+        assert body["declared"]["cameras"][0]["id"] == "gate"
+        assert "secret" not in config.text
+        assert client.get("schema/config").json()["title"] == "StackV2"
+        assert client.get("ready").status_code == 200
+
+
+def test_camera_crud_keeps_comments_and_stored_sources(tmp_path, monkeypatch) -> None:
+    owner = _owner(tmp_path, monkeypatch, DISABLED)
+    config = owner.config_path
+    with _client(owner) as client:
+        # Round-tripping a GET response without `source` keeps the credentials.
+        gate = client.get("cameras/gate").json()["camera"]
+        for sensor in gate["sensors"]:
+            del sensor["source"]
+        before = config.read_text()
+        _applied(owner, client, client.put("cameras/gate", json=gate))
+        assert config.read_text() == before
+
+        _applied(owner, client, client.patch("cameras/gate", json={"name": "Gate"}))
+        text = config.read_text()
+        assert "name: Gate" in text and SECRET in text
+        assert text.index("name: Gate") < text.index("enabled: false")  # after id, not last
+        assert "# north gate" in text and "# relay" in text and "# cameras below" in text
+
+        # Arrays replace whole; a sensor matched by id keeps its stored source.
+        patch = {"sensors": [{"id": "cam", "loop": False}]}
+        _applied(owner, client, client.patch("cameras/gate", json=patch))
+        assert SECRET in config.read_text() and "loop: false" in config.read_text()
+
+        created = {
+            "id": "yard",
+            "enabled": False,
+            "sensors": [{"id": "cam", "source": "yard.mp4"}],
+            "streams": [{"name": "main", "sensor": "cam"}, {"name": "sub", "sensor": "cam"}],
+        }
+        _applied(owner, client, client.post("cameras", json=created))
+        yard = client.get("cameras/yard").json()["camera"]
+        assert [s["path"] for s in yard["streams"]] == ["yard/main", "yard/sub"]
+        assert "path: yard/main" not in config.read_text()  # defaults stay implicit
+
+        _applied(owner, client, client.delete("cameras/door"))
+        stored = StackV2.model_validate(__import__("yaml").safe_load(config.read_text()))
+        assert [c.id for c in stored.cameras] == ["gate", "yard"]
+        assert stored.scenes[0].cameras == []  # deleting a member leaves the scene
+        assert "# north gate" in config.read_text()
+
+
+def test_writes_reject_conflicts_and_invalid_documents(tmp_path, monkeypatch) -> None:
+    owner = _owner(tmp_path, monkeypatch, DISABLED)
+    before = owner.config_path.read_bytes()
+    camera = {
+        "id": "gate",
+        "enabled": False,
+        "sensors": [{"id": "cam", "source": "x.mp4"}],
+        "streams": [{"name": "main", "sensor": "cam"}],
+    }
+    with _client(owner) as client:
+
+        def error(response, status: int, code: str) -> dict:
+            assert response.status_code == status, response.json()
+            assert response.json()["error"]["code"] == code
+            return response.json()["error"]
+
+        error(client.post("cameras", json=camera), 409, "id_in_use")
+        error(client.post("cameras", json={**camera, "id": "lane"}), 409, "id_in_use")
+        taken = {
+            **camera,
+            "id": "other",
+            "streams": [{"name": "m", "sensor": "cam", "path": "door"}],
+        }
+        conflict = error(client.post("cameras", json=taken), 409, "path_in_use")
+        assert conflict["details"]["camera"] == "door"
+        broken = {**camera, "id": "other", "streams": [{"name": "m", "sensor": "nope"}]}
+        invalid = error(client.post("cameras", json=broken), 422, "validation_failed")
+        assert "unknown sensor" in invalid["details"]["errors"][0]["message"]
+        redacted = {
+            **camera,
+            "id": "x",
+            "sensors": [{"id": "cam", "source": "rtsp://h/s?[REDACTED]"}],
+        }
+        error(client.post("cameras", json=redacted), 422, "redacted_input")
+        error(client.patch("cameras/gate", json={"id": "renamed"}), 422, "validation_failed")
+        error(client.put("cameras/nope", json={**camera, "id": "nope"}), 404, "camera_not_found")
+        error(client.delete("scenes/nope"), 404, "scene_not_found")
+        error(client.put("scenes/lane", json={"cameras": ["gate"]}), 422, "validation_failed")
+        error(client.put("scenes/door", json={"cameras": []}), 409, "id_in_use")
+        error(client.put("scenes/lane", json={"replays": ["x"]}), 501, "capability_unavailable")
+        missing = client.delete("cameras/gate", headers={"If-Match": ""})
+        assert missing.status_code in {412, 428}
+        error(
+            client.delete("cameras/gate", headers={"If-Match": "stale"}), 412, "revision_mismatch"
+        )
+    assert owner.config_path.read_bytes() == before
+
+
+def test_v1_file_refuses_v2_writes_but_plans_v2_documents(tmp_path, monkeypatch) -> None:
+    text = "control: {enabled: true, port: 0}\ncameras: []\n"
+    owner = _owner(tmp_path, monkeypatch, text)
+    with _client(owner) as client:
+        body = {"id": "x", "sensors": [{"id": "c", "source": "x.mp4"}], "streams": []}
+        refused = client.post("cameras", json=body)
+        assert refused.json()["error"]["code"] == "config_version_mismatch"
+        assert client.post("config/plan", json={"text": text}).status_code == 409
+        plan = client.post("config/plan", json={"text": "version: 2\n" + text}).json()
+        assert plan["disruptive"] is False and plan["plan_id"]
+        assert client.post("config/reload").json()["cameras"] == []
+
+
+def test_disruptive_change_needs_confirmation_and_dry_run_plans(
+    tmp_path, monkeypatch, media
+) -> None:
+    owner = _owner(tmp_path, monkeypatch, ENABLED)
+    before = owner.config_path.read_bytes()
+    with _client(owner) as client:
+        body = {"cameras": ["front", "side"]}
+        refused = client.put("scenes/lane", json=body)
+        assert refused.status_code == 409
+        error = refused.json()["error"]
+        assert error["code"] == "disruption_required"
+        plan = error["details"]["plan"]
+        assert plan["disruptive"] is True
+        assert plan["scenes"] == [{"id": "lane", "effect": "form"}]
+        assert {c["id"]: c["effect"] for c in plan["cameras"]} == {
+            "front": "restart",
+            "side": "restart",
+        }
+        assert all(c["reason"] == "scene lane re-forms" for c in plan["cameras"])
+        assert plan["servers"] == [{"port": 8554, "effect": "restart"}]
+        assert owner.config_path.read_bytes() == before
+
+        dry = client.put("scenes/lane", json=body, params={"dry_run": True})
+        assert dry.status_code == 200 and dry.json()["plan_id"]
+        assert owner.config_path.read_bytes() == before and owner.supervisor.commands.empty()
+
+        rename = client.patch("cameras/front", json={"name": "Front"}, params={"dry_run": True})
+        quiet = rename.json()
+        assert quiet["disruptive"] is False
+        assert {c["id"]: c["effect"] for c in quiet["cameras"]} == {
+            "front": "update",
+            "side": "none",
+        }
+
+        applied = client.post(
+            "config/apply", json={"plan_id": dry.json()["plan_id"], "allow_disruption": True}
+        )
+        assert applied.status_code == 202
+        assert applied.headers["location"].startswith("/api/v2/operations/")
+        accepted = client.put("scenes/lane", json=body, params={"allow_disruption": True})
+        assert accepted.status_code == 202
+
+
+def test_admission_reasons_name_cameras_sensors_and_streams(tmp_path, monkeypatch, media) -> None:
+    text = ENABLED + "scenes: [{id: lane, cameras: [front]}]\n"
+    owner = _owner(tmp_path, monkeypatch, text)
+    with _client(owner) as client:
+        media["side.mp4"] = Fraction(30)
+        mismatch = client.put(
+            "scenes/lane", json={"cameras": ["front", "side"]}, params={"dry_run": True}
+        )
+        assert mismatch.status_code == 422
+        error = mismatch.json()["error"]
+        assert error["code"] == "admission_failed"
+        assert error["details"]["reasons"] == [
+            {
+                "camera": "side",
+                "sensor": "cam",
+                "stream": "main",
+                "code": "fps_mismatch",
+                "message": "synchronization group sources must have identical rate/frame count",
+            }
+        ]
+        missing = {
+            "id": "back",
+            "sensors": [{"id": "ir", "source": "missing.mp4"}],
+            "streams": [{"name": "main", "sensor": "ir"}],
+        }
+        reasons = client.post("cameras", json=missing).json()["error"]["details"]["reasons"]
+        assert reasons == [
+            {
+                "camera": "back",
+                "sensor": "ir",
+                "stream": "main",
+                "code": "unreadable_source",
+                "message": "cannot read the source",
+            }
+        ]
+        assert "missing.mp4" not in str(reasons)
+
+
+def test_camera_and_scene_actions_follow_clocks(tmp_path, monkeypatch) -> None:
+    text = (
+        "version: 2\ncontrol: {enabled: true, port: 0}\ncameras:\n"
+        "  - id: solo\n    sensors: [{id: cam, source: 'rtsp://192.0.2.1/s'}]\n"
+        "    streams: [{name: main, sensor: cam}, {name: sub, sensor: cam}]\n"
+        "  - id: pair\n    sensors: [{id: a, source: a.mp4}, {id: b, source: b.mp4}]\n"
+        "    streams: [{name: a, sensor: a}, {name: b, sensor: b}]\n"
+        "  - id: m1\n    sensors: [{id: c, source: m1.mp4}]\n"
+        "    streams: [{name: main, sensor: c}]\n"
+        "  - id: m2\n    sensors: [{id: c, source: m2.mp4}]\n"
+        "    streams: [{name: main, sensor: c}]\n"
+        "  - id: spare\n    enabled: false\n"
+        "    sensors: [{id: c, source: spare.mp4}]\n    streams: [{name: main, sensor: c}]\n"
+        "scenes: [{id: lane, cameras: [m1, m2]}]\n"
+    )
+    owner = _owner(tmp_path, monkeypatch, text)
+    with _client(owner) as client:
+
+        def code(path: str) -> tuple[int, str]:
+            response = client.post(path, json={"action": "restart"})
+            return response.status_code, response.json()["error"]["code"]
+
+        assert code("cameras/nope/actions") == (404, "camera_not_found")
+        assert code("cameras/spare/actions") == (409, "camera_disabled")
+        assert code("cameras/m1/actions") == (409, "scene_action_required")
+        assert code("cameras/pair/actions") == (501, "capability_unavailable")
+        assert code("cameras/solo/actions") == (409, "engine_stopped")
+        assert code("scenes/lane/actions") == (501, "capability_unavailable")
+        assert code("scenes/nope/actions") == (404, "scene_not_found")
+
+    calls = []
+    monkeypatch.setattr(
+        owner.supervisor, "_camera_action", lambda key, action: calls.append((key, action)) or {}
+    )
+    command = StreamsCommand(((8554, "solo/main"), (8554, "solo/sub")), "stop")
+    assert owner.supervisor._execute(command) == {"streams": [{}, {}]}
+    assert calls == [((8554, "solo/main"), "stop"), ((8554, "solo/sub"), "stop")]
+
+
+def test_preflight_reports_every_rejected_source(tmp_path: Path) -> None:
+    text = (
+        "cameras:\n  - {name: a, source: a.mp4}\n  - {name: b, source: b.mp4}\n"
+        "  - {name: live, source: 'rtsp://192.0.2.1/s'}\n"
+    )
+    stack = parse_stack_text(text, tmp_path / "cameras.yaml")
+    empty = parse_stack_text("cameras: []\n", tmp_path / "cameras.yaml", allow_empty=True)
+    with pytest.raises(AdmissionFailed) as failed:
+        preflight(stack, plan_changes(empty, stack), "ffprobe")
+    assert [(r.camera, r.code) for r in failed.value.rejections] == [
+        ((8554, "a"), "unreadable_source"),
+        ((8554, "b"), "unreadable_source"),
+    ]
+
+
+def test_camera_document_drops_read_only_fields_and_keeps_sources() -> None:
+    stored = {
+        "id": "gate",
+        "sensors": [{"id": "cam", "source": SECRET, "loop": True}],
+        "streams": [{"name": "main", "sensor": "cam", "path": "gate/main"}],
+    }
+    response = {
+        "id": "gate",
+        "name": "gate",
+        "enabled": True,
+        "port": None,
+        "scene": "lane",
+        "clock": "none",
+        "state": {"status": "running"},
+        "sync_sensors": True,
+        "sensors": [
+            {"id": "cam", "kind": "rtsp", "credentials": True, "loop": True, "realtime": True}
+        ],
+        "streams": [
+            {"name": "main", "sensor": "cam", "path": "gate/main", "source": None, "mode": "auto"},
+            {"name": "sub", "sensor": "cam", "path": "gate/sub", "video": None},
+        ],
+    }
+    assert camera_document(response, "gate", stored) == {
+        "id": "gate",
+        "sensors": [{"id": "cam", "source": SECRET, "loop": True}],
+        "streams": [
+            {"name": "main", "sensor": "cam", "path": "gate/main"},
+            {"name": "sub", "sensor": "cam"},
+        ],
+    }
+    assert merge_patch({"a": {"b": 1, "c": 2}, "l": [1]}, {"a": {"b": None}, "l": [2]}) == {
+        "a": {"c": 2},
+        "l": [2],
+    }
+
+
+def test_replace_node_reuses_matched_nodes() -> None:
+    document = ConfigDocument.parse(
+        "cameras:\n"
+        "  - id: a  # keep me\n"
+        "    sensors:\n"
+        "      - id: s1  # first\n        source: one.mp4\n"
+        "      - id: s2  # second\n        source: two.mp4\n"
+    )
+    node = document.data["cameras"][0]
+    replace_node(
+        node,
+        {"id": "a", "name": "A", "sensors": [{"id": "s2", "source": "two.mp4", "loop": False}]},
+    )
+    text = ConfigStore.preview(document)
+    assert list(node) == ["id", "name", "sensors"]
+    assert "# keep me" in text and "# second" in text
+    assert "s1" not in text and "loop: false" in text
+    assert isinstance(node["sensors"][0], CommentedMap)
+
+
+def test_impact_lists_engine_wide_restart_without_scoped_apply(tmp_path: Path) -> None:
+    def stack(extra: str) -> StackV2:
+        return StackV2.model_validate(__import__("yaml").safe_load("version: 2\n" + extra))
+
+    cameras = (
+        "cameras:\n"
+        "  - {id: a, sensors: [{id: c, source: a.mp4}], streams: [{name: m, sensor: c}]}\n"
+        "  - {id: b, port: 8600, sensors: [{id: c, source: b.mp4}],"
+        " streams: [{name: m, sensor: c}]}\n"
+        "replays: [{id: r, source: r.pcap, port: 8700}]\n"
+    )
+    from vcam.reconcile import ChangePlan
+
+    plan = ChangePlan(updated=((8554, "a/m"),), disruptive_reasons=("server settings changed",))
+    result = impact(stack(cameras), stack(cameras), plan, ports=(8554, 8554))
+    assert {c["id"]: c["effect"] for c in result["cameras"]} == {"a": "restart", "b": "restart"}
+    assert result["cameras"][1]["reason"] == "the engine restarts: server settings changed"
+    assert result["servers"] == [
+        {"port": 8554, "effect": "restart"},
+        {"port": 8600, "effect": "restart"},
+    ]
+    assert result["replays"] == [{"id": "r", "effect": "restart"}]

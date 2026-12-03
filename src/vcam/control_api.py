@@ -17,6 +17,7 @@ import ssl
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path as FilePath
 from typing import Any
 from urllib.parse import urlsplit
@@ -49,6 +50,7 @@ from .control_models import (
     PlanRequest,
     PlanResult,
     ProbeCamera,
+    ProbeSensor,
     ProbeSource,
     ReadyView,
     ReloadRequest,
@@ -57,6 +59,7 @@ from .control_models import (
 )
 from .control_v2 import API_VERSIONS, CAPABILITIES
 from .errors import ProbeError
+from .model_v2 import StackV2
 from .models import LOOPBACK_HOSTS, CameraSpec, CameraStack
 
 logger = logging.getLogger("vcam")
@@ -211,7 +214,7 @@ def create_app(controller: Controller, *, check_host: bool = True) -> _Guard:
         app.add_middleware(
             CORSMiddleware,
             allow_origins=controller.spec.allowed_origins,
-            allow_methods=["GET", "POST", "PATCH", "DELETE"],
+            allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
             allow_headers=[
                 "Authorization",
                 "Content-Type",
@@ -256,12 +259,7 @@ def create_app(controller: Controller, *, check_host: bool = True) -> _Guard:
         logger.error("control API request %s failed (%s)", request_id(request), type(exc).__name__)
         return _envelope(500, "internal_error", "internal error", request_id(request))
 
-    def reject_redacted(value: Any) -> None:
-        if isinstance(value, dict):
-            for item in value.values():
-                reject_redacted(item)
-        elif isinstance(value, str) and "[REDACTED]" in value:
-            raise ControlError(422, "redacted_input", "supply the actual value or omit this field")
+    reject_redacted = _reject_redacted
 
     def accepted(operation: dict[str, Any]) -> JSONResponse:
         return JSONResponse(
@@ -523,27 +521,19 @@ def create_app(controller: Controller, *, check_host: bool = True) -> _Guard:
 
     @api.post("/diagnostics/probe")
     def probe(body: ProbeCamera | ProbeSource) -> dict[str, Any]:
-        if not controller.media_slots.acquire(blocking=False):
-            raise ControlError(429, "diagnostics_busy", "all probe workers are busy")
-        try:
-            if isinstance(body, ProbeCamera):
-                stack = controller.target_stack
-                for camera in stack.cameras:
-                    if (stack.effective_port(camera), camera.name) == (
-                        body.camera.port,
-                        body.camera.name,
-                    ):
-                        break
-                else:
-                    raise ControlError(404, "camera_not_found", "no camera at this port and name")
-            else:
-                camera = CameraSpec(name="probe", source=body.source)
-            base = controller.config_path.parent if controller.config_path else FilePath.cwd()
-            return diagnostics.media_probe(camera, base, controller.supervisor.ffprobe)
-        except (ProbeError, ValidationError):
-            raise ControlError(422, "probe_failed", "cannot probe this media source") from None
-        finally:
-            controller.media_slots.release()
+        def target() -> CameraSpec:
+            if isinstance(body, ProbeSource):
+                return CameraSpec(name="probe", source=body.source)
+            stack = controller.target_stack
+            for camera in stack.cameras:
+                if (stack.effective_port(camera), camera.name) == (
+                    body.camera.port,
+                    body.camera.name,
+                ):
+                    return camera
+            raise ControlError(404, "camera_not_found", "no camera at this port and name")
+
+        return _probe(controller, target)
 
     @api.get("/logs")
     def logs(
@@ -567,6 +557,30 @@ def create_app(controller: Controller, *, check_host: bool = True) -> _Guard:
     app.include_router(api, prefix=API_PREFIX)
     app.include_router(_v2_router(controller), prefix=API_V2_PREFIX)
     return _Guard(app, controller, check_host=check_host)
+
+
+def _reject_redacted(value: Any) -> None:
+    if isinstance(value, dict):
+        for item in value.values():
+            _reject_redacted(item)
+    elif isinstance(value, list):
+        for item in value:
+            _reject_redacted(item)
+    elif isinstance(value, str) and "[REDACTED]" in value:
+        raise ControlError(422, "redacted_input", "supply the actual value or omit this field")
+
+
+def _probe(controller: Controller, target: Callable[[], CameraSpec]) -> dict[str, Any]:
+    if not controller.media_slots.acquire(blocking=False):
+        raise ControlError(429, "diagnostics_busy", "all probe workers are busy")
+    try:
+        camera = target()
+        base = controller.config_path.parent if controller.config_path else FilePath.cwd()
+        return diagnostics.media_probe(camera, base, controller.supervisor.ffprobe)
+    except (ProbeError, ValidationError):
+        raise ControlError(422, "probe_failed", "cannot probe this media source") from None
+    finally:
+        controller.media_slots.release()
 
 
 def _display_host(stack: CameraStack, host: str | None) -> str:
@@ -625,11 +639,36 @@ def _event_stream(
 
 
 def _v2_router(controller: Controller) -> APIRouter:
-    """Read-only camera model v2 resources and events; see docs/camera-model.md."""
+    """Camera model v2 resources, changes and events; see docs/camera-model.md."""
     v2 = APIRouter(responses={"default": {"model": ErrorEnvelope}})
 
     def tagged(payload: dict[str, Any], revision: str | None) -> JSONResponse:
         return JSONResponse(payload, headers={"ETag": f'"{revision}"'} if revision else {})
+
+    def accepted(operation: dict[str, Any]) -> JSONResponse:
+        return JSONResponse(
+            operation,
+            status_code=202,
+            headers={"Location": f"{API_V2_PREFIX}/operations/{operation['id']}"},
+        )
+
+    def change(
+        run: Callable[..., dict[str, Any]],
+        *args: Any,
+        dry_run: bool,
+        allow_disruption: bool,
+        if_match: str | None,
+        idempotency_key: str | None,
+    ) -> JSONResponse:
+        """A configuration change: ``200`` with the plan for a dry run, else ``202``."""
+        result = run(
+            *args,
+            dry_run=dry_run,
+            allow_disruption=allow_disruption,
+            if_match=if_match,
+            idempotency_key=idempotency_key,
+        )
+        return JSONResponse(result) if dry_run else accepted(result)
 
     @v2.get("/status")
     def status() -> dict[str, Any]:
@@ -640,10 +679,53 @@ def _v2_router(controller: Controller) -> APIRouter:
             "capabilities": CAPABILITIES,
         }
 
+    @v2.get("/health")
+    def health() -> dict[str, Any]:
+        _, observed = controller.health()
+        return {**observed, "servers": controller.snapshot().get("servers", [])}
+
+    @v2.get("/ready", response_model=ReadyView, responses={503: {"model": ReadyView}})
+    def ready(request: Request) -> JSONResponse:
+        ok, payload = controller.ready()
+        ok = ok and not request.app.state.closing.is_set()
+        return JSONResponse({**payload, "ready": ok}, status_code=200 if ok else 503)
+
+    @v2.get("/schema/config")
+    def config_schema() -> dict[str, Any]:
+        return StackV2.model_json_schema()
+
+    @v2.post("/engine/actions", status_code=202, response_model=OperationResult)
+    def engine_actions(
+        body: EngineAction, idempotency_key: str | None = Header(default=None)
+    ) -> JSONResponse:
+        return accepted(
+            controller.engine_action(
+                body.action, allow_disruption=body.allow_disruption, idempotency_key=idempotency_key
+            )
+        )
+
     @v2.get("/cameras")
     def cameras() -> JSONResponse:
         views, revision = controller.v2_views()
         return tagged({"revision": revision, "cameras": views.cameras()}, revision)
+
+    @v2.post("/cameras", status_code=202, response_model=OperationResult)
+    def create_camera(
+        body: dict[str, Any] = REQUIRED_BODY,
+        dry_run: bool = False,
+        allow_disruption: bool = False,
+        if_match: str | None = Header(default=None),
+        idempotency_key: str | None = Header(default=None),
+    ) -> JSONResponse:
+        _reject_redacted(body)
+        return change(
+            controller.create_camera_v2,
+            body,
+            dry_run=dry_run,
+            allow_disruption=allow_disruption,
+            if_match=if_match,
+            idempotency_key=idempotency_key,
+        )
 
     @v2.get("/cameras/{camera_id}")
     def camera(camera_id: str = Path(pattern=ID_PATTERN)) -> JSONResponse:
@@ -652,6 +734,73 @@ def _v2_router(controller: Controller) -> APIRouter:
             if spec.id == camera_id:
                 return tagged({"revision": revision, "camera": views.camera(spec)}, revision)
         raise ControlError(404, "camera_not_found", f"no camera {camera_id!r}")
+
+    @v2.put("/cameras/{camera_id}", status_code=202, response_model=OperationResult)
+    def replace_camera(
+        camera_id: str = Path(pattern=ID_PATTERN),
+        body: dict[str, Any] = REQUIRED_BODY,
+        dry_run: bool = False,
+        allow_disruption: bool = False,
+        if_match: str | None = Header(default=None),
+        idempotency_key: str | None = Header(default=None),
+    ) -> JSONResponse:
+        _reject_redacted(body)
+        return change(
+            controller.replace_camera_v2,
+            camera_id,
+            body,
+            dry_run=dry_run,
+            allow_disruption=allow_disruption,
+            if_match=if_match,
+            idempotency_key=idempotency_key,
+        )
+
+    @v2.patch("/cameras/{camera_id}", status_code=202, response_model=OperationResult)
+    def patch_camera(
+        camera_id: str = Path(pattern=ID_PATTERN),
+        body: dict[str, Any] = REQUIRED_BODY,
+        dry_run: bool = False,
+        allow_disruption: bool = False,
+        if_match: str | None = Header(default=None),
+        idempotency_key: str | None = Header(default=None),
+    ) -> JSONResponse:
+        _reject_redacted(body)
+        return change(
+            controller.patch_camera_v2,
+            camera_id,
+            body,
+            dry_run=dry_run,
+            allow_disruption=allow_disruption,
+            if_match=if_match,
+            idempotency_key=idempotency_key,
+        )
+
+    @v2.delete("/cameras/{camera_id}", status_code=202, response_model=OperationResult)
+    def delete_camera(
+        camera_id: str = Path(pattern=ID_PATTERN),
+        dry_run: bool = False,
+        allow_disruption: bool = False,
+        if_match: str | None = Header(default=None),
+        idempotency_key: str | None = Header(default=None),
+    ) -> JSONResponse:
+        return change(
+            controller.delete_camera_v2,
+            camera_id,
+            dry_run=dry_run,
+            allow_disruption=allow_disruption,
+            if_match=if_match,
+            idempotency_key=idempotency_key,
+        )
+
+    @v2.post("/cameras/{camera_id}/actions", status_code=202, response_model=OperationResult)
+    def camera_actions(
+        body: Action,
+        camera_id: str = Path(pattern=ID_PATTERN),
+        idempotency_key: str | None = Header(default=None),
+    ) -> JSONResponse:
+        return accepted(
+            controller.camera_action_v2(camera_id, body.action, idempotency_key=idempotency_key)
+        )
 
     @v2.get("/scenes")
     def scenes() -> dict[str, Any]:
@@ -665,6 +814,46 @@ def _v2_router(controller: Controller) -> APIRouter:
                 return {"scene": views.scene(spec)}
         raise ControlError(404, "scene_not_found", f"no scene {scene_id!r}")
 
+    @v2.put("/scenes/{scene_id}", status_code=202, response_model=OperationResult)
+    def put_scene(
+        scene_id: str = Path(pattern=ID_PATTERN),
+        body: dict[str, Any] = REQUIRED_BODY,
+        dry_run: bool = False,
+        allow_disruption: bool = False,
+        if_match: str | None = Header(default=None),
+        idempotency_key: str | None = Header(default=None),
+    ) -> JSONResponse:
+        return change(
+            controller.put_scene_v2,
+            scene_id,
+            body,
+            dry_run=dry_run,
+            allow_disruption=allow_disruption,
+            if_match=if_match,
+            idempotency_key=idempotency_key,
+        )
+
+    @v2.delete("/scenes/{scene_id}", status_code=202, response_model=OperationResult)
+    def delete_scene(
+        scene_id: str = Path(pattern=ID_PATTERN),
+        dry_run: bool = False,
+        allow_disruption: bool = False,
+        if_match: str | None = Header(default=None),
+        idempotency_key: str | None = Header(default=None),
+    ) -> JSONResponse:
+        return change(
+            controller.delete_scene_v2,
+            scene_id,
+            dry_run=dry_run,
+            allow_disruption=allow_disruption,
+            if_match=if_match,
+            idempotency_key=idempotency_key,
+        )
+
+    @v2.post("/scenes/{scene_id}/actions", status_code=202, response_model=OperationResult)
+    def scene_actions(body: Action, scene_id: str = Path(pattern=ID_PATTERN)) -> JSONResponse:
+        return accepted(controller.scene_action_v2(scene_id, body.action))
+
     @v2.get("/replays")
     def replays() -> dict[str, Any]:
         return {"replays": controller.v2_views()[0].replays()}
@@ -677,6 +866,60 @@ def _v2_router(controller: Controller) -> APIRouter:
                 return {"replay": views.replay(spec)}
         raise ControlError(404, "replay_not_found", f"no replay {replay_id!r}")
 
+    @v2.get("/urls")
+    def urls(
+        host: str | None = Query(default=None, max_length=253), include_disabled: bool = False
+    ) -> dict[str, Any]:
+        views = controller.v2_views(_display_host(controller.target_stack, host))[0]
+        return {"urls": views.urls(include_disabled)}
+
+    @v2.get("/config")
+    def config() -> JSONResponse:
+        payload = controller.config_v2()
+        return tagged(payload, payload["revision"])
+
+    @v2.post("/config/plan")
+    def plan(
+        body: PlanRequest | None = None, if_match: str | None = Header(default=None)
+    ) -> dict[str, Any]:
+        if body:
+            _reject_redacted(body.text)
+        return controller.plan_v2(body.text if body else None, if_match=if_match)
+
+    @v2.post("/config/apply", status_code=202, response_model=OperationResult)
+    def apply(
+        body: ApplyRequest,
+        if_match: str | None = Header(default=None),
+        idempotency_key: str | None = Header(default=None),
+    ) -> JSONResponse:
+        return accepted(
+            controller.apply(
+                body.plan_id,
+                if_match=if_match,
+                allow_disruption=body.allow_disruption,
+                idempotency_key=idempotency_key,
+            )
+        )
+
+    @v2.post("/config/reload")
+    def reload(body: ReloadRequest | None = None) -> dict[str, Any]:
+        if body and not body.preview:
+            raise ControlError(409, "preview_required", "preview the file, then apply the plan")
+        return controller.reload_v2()
+
+    @v2.get("/operations/{operation_id}", response_model=OperationResult)
+    def operation(operation_id: str = Path(max_length=64)) -> dict[str, Any]:
+        return controller.operation(operation_id)
+
+    @v2.get("/logs")
+    def logs(
+        limit: int = Query(default=200, ge=1, le=2000),
+        since: int = Query(default=0, ge=0),
+        level: str | None = Query(default=None, pattern=r"^(DEBUG|INFO|WARNING|ERROR|CRITICAL)$"),
+        resource: str | None = Query(default=None, min_length=1, max_length=128),
+    ) -> dict[str, Any]:
+        return controller.logs.page(limit, since, level, resource)
+
     @v2.get(
         "/events",
         response_class=StreamingResponse,
@@ -687,12 +930,26 @@ def _v2_router(controller: Controller) -> APIRouter:
     ) -> StreamingResponse:
         return _event_stream(request.app, controller.events_v2, request, last_event_id)
 
-    @v2.get("/urls")
-    def urls(
-        host: str | None = Query(default=None, max_length=253), include_disabled: bool = False
-    ) -> dict[str, Any]:
-        views = controller.v2_views(_display_host(controller.target_stack, host))[0]
-        return {"urls": views.urls(include_disabled)}
+    @v2.post("/diagnostics/doctor")
+    def doctor() -> dict[str, Any]:
+        runtime = controller.supervisor
+        return diagnostics.doctor(runtime.ffmpeg, runtime.ffprobe, runtime.mediamtx_binary)
+
+    @v2.post("/diagnostics/probe")
+    def probe(body: ProbeSensor | ProbeSource) -> dict[str, Any]:
+        def target() -> CameraSpec:
+            if isinstance(body, ProbeSource):
+                return CameraSpec(name="probe", source=body.source)
+            stack = controller.v2_views()[0].stack
+            camera = next((c for c in stack.cameras if c.id == body.camera), None)
+            if camera is None:
+                raise ControlError(404, "camera_not_found", f"no camera {body.camera!r}")
+            sensor = next((s for s in camera.sensors if s.id == body.sensor), None)
+            if sensor is None:
+                raise ControlError(404, "sensor_not_found", f"no sensor {body.sensor!r}")
+            return CameraSpec(name="probe", source=sensor.source)
+
+        return _probe(controller, target)
 
     return v2
 

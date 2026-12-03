@@ -131,14 +131,19 @@ to `/api/v1`.
 | `GET /operations/{id}`, `/logs`, `/events` | Poll completion, get recent backend logs, or subscribe to authenticated `text/event-stream` updates. |
 | `POST /diagnostics/doctor`, `/diagnostics/probe` | Read-only backend capability check or bounded source inspection. Probe accepts `{"source":"clip.mp4"}` or `{"camera":{"port":8554,"name":"lobby"}}`. No caller-chosen executable or installation. |
 
-**API v2 (read-only preview).** `GET /api/v1/status` lists `api_versions`.
-When it includes `2`, `/api/v2` serves `status`, `cameras`, `cameras/{id}`,
-`scenes`, `scenes/{id}`, `replays`, `replays/{id}`, `urls` and `events` in the
-[camera model v2](camera-model.md#control-api-v2) shape, for v1 and v2 files
-alike. v2 events (`camera`, `stream`, `scene`, plus `engine` and `config`) name
-cameras by ID and have their own cursors; a v1 `Last-Event-ID` returns
-`409 event_cursor_wrong_instance`. It has no write endpoints yet (capability
-`v2-writes`); change cameras through `/api/v1` or a configuration plan.
+**API v2 (preview).** `GET /api/v1/status` lists `api_versions`. When it
+includes `2`, `/api/v2` serves the [camera model v2](camera-model.md#control-api-v2)
+for v1 and v2 files alike: `cameras`, `scenes`, `replays`, `urls`, `config`,
+`operations`, `logs`, `diagnostics` and `events`. With capability `v2-writes` it
+also creates, replaces, patches and deletes cameras and scenes. These changes
+take `If-Match` and `Idempotency-Key` as below, plus the query flags
+`dry_run=true` (return the plan, change nothing) and `allow_disruption=true`
+(required when the plan restarts more than the change edits; otherwise
+`409 disruption_required` returns the plan). Media problems return
+`422 admission_failed` with one reason code per camera, sensor and stream. Edits
+need a `version: 2` file. v2 events (`camera`, `stream`, `scene`, plus `engine`
+and `config`) name cameras by ID and have their own cursors; a v1
+`Last-Event-ID` returns `409 event_cursor_wrong_instance`.
 
 **Write sequence.** On startup, wait for `GET /ready` to return `200`. Status is
 available earlier; a valid camera edit before the first supervisor snapshot
