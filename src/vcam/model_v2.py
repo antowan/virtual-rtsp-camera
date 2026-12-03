@@ -1,13 +1,12 @@
 """Camera model v2: cameras with sensors and streams, scenes and replays.
 
-See ``docs/camera-model.md``. Phase 1a loads and validates v2 documents and
-converts between v1 and v2. The runtime still serves a v1 :class:`CameraStack`,
-so :func:`to_v1` accepts only what v1 can represent.
+See ``docs/camera-model.md``. The engine serves a :class:`CameraStack` whose
+entries are publishers: :func:`to_v1` turns every v2 stream into one publisher at
+the stream's path, and every camera clock or active scene into one sync group.
 """
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
 from typing import Literal
 
@@ -17,21 +16,20 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from .errors import ConfigError
 from .models import (
     CAMERA_NAME_RE,
+    PATH_RE,
     CameraSpec,
     CameraStack,
     ControlSpec,
     IngestSpec,
     ReplaySpec,
     ServerSpec,
+    SimulationMode,
     SimulationSpec,
     StreamMode,
     Transport,
     VideoSettings,
 )
 from .sources import LIVE_READ_TIMEOUT, is_live_source, parse_source
-
-#: One or more ID segments joined by ``/``.
-PATH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*(/[A-Za-z0-9][A-Za-z0-9_.-]*)*$")
 
 
 def _check_id(value: str, what: str) -> str:
@@ -137,6 +135,20 @@ class CameraV2(BaseModel):
             raise ValueError(f"camera {self.id!r}: stream paths must be unique")
         if len({sensor.is_live for sensor in self.sensors}) > 1:
             raise ValueError(f"camera {self.id!r}: sensors must be all files or all live")
+        for stream in self.streams:
+            if stream.source is None:
+                continue
+            if is_live_source(stream.source) != self.is_live:
+                kind = "an upstream URL" if self.is_live else "a file"
+                raise ValueError(
+                    f"camera {self.id!r}: stream {stream.name!r} source must be {kind}, "
+                    "like its sensors"
+                )
+            if not self.is_live and not self.sync_sensors:
+                raise ValueError(
+                    f"camera {self.id!r}: stream {stream.name!r} is a pre-encoded rendition, "
+                    "which needs the camera clock; remove sync_sensors: false"
+                )
         if self.is_live:
             for sensor in self.sensors:
                 if sensor.start_offset:
@@ -158,6 +170,20 @@ class CameraV2(BaseModel):
 
     def sensor(self, sensor_id: str) -> SensorSpec:
         return next(sensor for sensor in self.sensors if sensor.id == sensor_id)
+
+    @property
+    def file_sources(self) -> int:
+        """Published file sources: sensors with a copy of their own, plus renditions."""
+        if self.is_live:
+            return 0
+        renditions = sum(1 for stream in self.streams if stream.source is not None)
+        sensors = {stream.sensor for stream in self.streams if stream.source is None}
+        return renditions + len(sensors)
+
+    @property
+    def has_own_clock(self) -> bool:
+        """Whether the camera aligns its own sources (spec: "Synchronization")."""
+        return self.sync_sensors and self.file_sources > 1
 
 
 class SceneSpec(BaseModel):
@@ -272,6 +298,29 @@ class StackV2(BaseModel):
                         f"scene {scene.id!r}: replay {replay_id!r} must keep loop: true, "
                         "speed: 1 and rewrite_on_loop: true"
                     )
+
+        clocked: dict[str, str] = {}
+        for camera in self.cameras:
+            if not (camera.has_own_clock or camera.id in member_of):
+                continue
+            for stream in camera.streams:
+                problems = _clock_problems(camera, stream)
+                if problems:
+                    raise ValueError(
+                        f"camera {camera.id!r}: stream {stream.name!r} is on a clock, which "
+                        f"publishes copy streams only ({'; '.join(problems)}). Transcoded "
+                        "renditions and effects on synchronized sensors need capability "
+                        "sync-transcode; use a pre-encoded rendition"
+                        + ("" if camera.id in member_of else " or set sync_sensors: false")
+                    )
+                # The engine keys synchronized publishers by path across ports.
+                path = camera.stream_path(stream)
+                if clocked.get(path, camera.id) != camera.id:
+                    raise ValueError(
+                        f"stream path {path!r} is used by cameras {clocked[path]!r} and "
+                        f"{camera.id!r}; streams on a clock need paths unique across ports"
+                    )
+                clocked[path] = camera.id
         return self
 
     def effective_port(self, camera: CameraV2) -> int:
@@ -282,6 +331,46 @@ class StackV2(BaseModel):
             (scene for scene in self.scenes if member in (*scene.cameras, *scene.replays)),
             None,
         )
+
+    def enabled_members(self, scene: SceneSpec) -> int:
+        enabled = {camera.id for camera in self.cameras if camera.enabled}
+        enabled |= {replay.id for replay in self.replays if replay.enabled}
+        return len(enabled.intersection([*scene.cameras, *scene.replays]))
+
+    def is_active(self, scene: SceneSpec) -> bool:
+        """A scene runs its clock with two or more enabled members; else it is dormant."""
+        return self.enabled_members(scene) >= 2
+
+    def clock_of(self, camera: CameraV2) -> Literal["scene", "camera", "none"]:
+        scene = self.scene_of(camera.id)
+        if scene is not None and self.is_active(scene):
+            return "scene"
+        return "camera" if camera.has_own_clock else "none"
+
+
+def _clock_problems(camera: CameraV2, stream: StreamSpec) -> list[str]:
+    """Settings a stream on a clock cannot use (spec: admission rules)."""
+    sensor = camera.sensor(stream.sensor)
+    problems = []
+    if stream.mode not in (StreamMode.AUTO, StreamMode.COPY):
+        problems.append(f"mode {stream.mode.value}")
+    if stream.video is not None and stream.video != VideoSettings():
+        problems.append("video settings")
+    if stream.audio:
+        problems.append("audio")
+    if stream.transport is not Transport.TCP:
+        problems.append(f"transport {stream.transport.value}")
+    if not sensor.loop:
+        problems.append(f"sensor {sensor.id!r} loop: false")
+    if not sensor.realtime:
+        problems.append(f"sensor {sensor.id!r} realtime: false")
+    if sensor.start_offset:
+        problems.append(f"sensor {sensor.id!r} start_offset")
+    if sensor.simulation != SimulationSpec():
+        mode = sensor.simulation.mode
+        effect = mode.value if mode is not SimulationMode.NORMAL else "filters"
+        problems.append(f"sensor {sensor.id!r} simulation {effect}")
+    return problems
 
 
 # ---------------------------------------------------------------------------
@@ -380,29 +469,16 @@ def migrate_v1(stack: CameraStack) -> StackV2:
 
 
 # ---------------------------------------------------------------------------
-# v2 -> v1 (phase 1a runtime)
+# v2 -> runtime stack
 # ---------------------------------------------------------------------------
 
 
 class NotServableError(ConfigError):
-    """A valid v2 document uses features the current runtime cannot serve."""
+    """A valid v2 document uses features this engine does not offer yet."""
 
 
-def _v1_problems(stack: StackV2) -> list[str]:
+def _unservable(stack: StackV2) -> list[str]:
     problems: list[str] = []
-    for camera in stack.cameras:
-        label = f"camera {camera.id!r}"
-        if len(camera.sensors) != 1 or len(camera.streams) != 1:
-            problems.append(f"{label}: several sensors or streams need camera clocks")
-            continue
-        stream = camera.streams[0]
-        path = camera.stream_path(stream)
-        if stream.source is not None:
-            problems.append(f"{label}: stream renditions with their own source")
-        if not CAMERA_NAME_RE.fullmatch(path):
-            problems.append(f"{label}: multi-segment path {path!r}")
-        if not camera.sync_sensors:
-            problems.append(f"{label}: sync_sensors: false")
     for replay in stack.replays:
         if not CAMERA_NAME_RE.fullmatch(replay.effective_path):
             problems.append(f"replay {replay.id!r}: multi-segment path {replay.effective_path!r}")
@@ -412,40 +488,53 @@ def _v1_problems(stack: StackV2) -> list[str]:
     return problems
 
 
+def _sync_group(stack: StackV2, camera: CameraV2) -> str | None:
+    scene = stack.scene_of(camera.id)
+    if scene is not None:
+        enabled = {c.id for c in stack.cameras if c.enabled}
+        # v1 rejects a group with exactly one enabled camera; v2 keeps it
+        # dormant. A group with no enabled camera is valid in v1 and kept, so
+        # migration round-trips.
+        if len(enabled.intersection(scene.cameras)) != 1:
+            return scene.id
+    return camera.id if camera.has_own_clock else None
+
+
 def to_v1(stack: StackV2) -> CameraStack:
-    """Build the v1 stack the current runtime serves for a v2 document."""
-    problems = _v1_problems(stack)
+    """Build the stack the engine serves: one publisher per stream.
+
+    Each stream publishes at its path; a camera clock or an active scene is one
+    sync group, named after the camera or scene. The result is a valid v1
+    document only for single-stream cameras with one-segment paths.
+    """
+    problems = _unservable(stack)
     if problems:
         raise NotServableError(
             "this engine cannot serve yet:\n" + "\n".join(f"  - {p}" for p in problems)
         )
-    enabled = {camera.id for camera in stack.cameras if camera.enabled}
-    # v1 rejects a group with exactly one enabled camera; v2 keeps it dormant.
-    # A group with no enabled camera is valid in v1 and kept, so migration
-    # round-trips.
-    active = {scene.id for scene in stack.scenes if len(enabled.intersection(scene.cameras)) != 1}
     cameras: list[CameraSpec] = []
     for camera in stack.cameras:
-        sensor, stream = camera.sensors[0], camera.streams[0]
-        scene = stack.scene_of(camera.id)
-        cameras.append(
-            CameraSpec(
-                name=camera.stream_path(stream),
-                source=sensor.source,
-                source_timeout=sensor.source_timeout,
-                enabled=camera.enabled,
-                loop=sensor.loop,
-                realtime=sensor.realtime,
-                mode=stream.mode,
-                start_offset=sensor.start_offset,
-                transport=stream.transport,
-                audio=stream.audio,
-                port=camera.port,
-                video=stream.video or VideoSettings(),
-                simulation=sensor.simulation,
-                sync_group=scene.id if scene is not None and scene.id in active else None,
+        group = _sync_group(stack, camera)
+        for stream in camera.streams:
+            sensor = camera.sensor(stream.sensor)
+            cameras.append(
+                CameraSpec(
+                    name=camera.stream_path(stream),
+                    source=stream.source if stream.source is not None else sensor.source,
+                    source_timeout=sensor.source_timeout,
+                    enabled=camera.enabled,
+                    loop=sensor.loop,
+                    realtime=sensor.realtime,
+                    mode=stream.mode,
+                    start_offset=sensor.start_offset,
+                    transport=stream.transport,
+                    audio=stream.audio,
+                    port=camera.port,
+                    video=stream.video or VideoSettings(),
+                    simulation=sensor.simulation,
+                    sync_group=group,
+                )
             )
-        )
     replays = [
         ReplaySpec(
             name=replay.effective_path,

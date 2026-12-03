@@ -13,6 +13,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from .sources import LIVE_READ_TIMEOUT, is_live_source, parse_source
 
 CAMERA_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+#: One or more name segments joined by ``/``: an RTSP path a camera publishes at.
+PATH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*(/[A-Za-z0-9][A-Za-z0-9_.-]*)*$")
 RESOLUTION_RE = re.compile(r"^(\d+)x(\d+)$")
 BITRATE_RE = re.compile(r"^\d+(\.\d+)?[kKmM]?$")
 #: MediaMTX only accepts this character set in plain credentials.
@@ -215,10 +217,12 @@ class CameraSpec(BaseModel):
     @field_validator("name")
     @classmethod
     def _check_name(cls, value: str) -> str:
-        if not CAMERA_NAME_RE.match(value):
+        # A version 1 file allows one segment (see config.parse_stack_text); the
+        # runtime also serves version 2 streams, whose paths can have several.
+        if not PATH_RE.fullmatch(value):
             raise ValueError(
-                f"camera name {value!r} is not a valid RTSP path segment "
-                "(use letters, digits, '_', '-', '.')"
+                f"camera name {value!r} is not a valid RTSP path "
+                "(use letters, digits, '_', '-', '.', and '/' between segments)"
             )
         return value
 

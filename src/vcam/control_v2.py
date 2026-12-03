@@ -1,9 +1,9 @@
-"""Read-only views for ``/api/v2`` (camera model v2, phase 1a).
+"""Read-only views and events for ``/api/v2`` (camera model v2).
 
-The runtime still serves the v1 stack produced by :func:`vcam.model_v2.to_v1`.
-These helpers present that runtime through the v2 model: the declared v2
-document when the file is ``version: 2``, otherwise the v1 stack migrated in
-memory. Each v2 stream maps to the v1 camera at the same port and path.
+The engine serves the publisher stack produced by :func:`vcam.model_v2.to_v1`.
+These helpers present it through the v2 model: the declared v2 document when the
+file is ``version: 2``, otherwise the v1 stack migrated in memory. Each v2
+stream maps to the publisher at the same port and path.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from .models import CameraSpec, CameraStack
 from .sources import display_source, is_live_source
 
 API_VERSIONS = [1, 2]
-#: Phase 1a: v2 resources are readable; writes ship with capability ``v2-writes``.
+#: v2 resources and events are readable; writes ship with capability ``v2-writes``.
 CAPABILITIES = ["cameras", "scenes", "sse"]
 
 STREAM_STATUSES = frozenset(
@@ -96,11 +96,6 @@ class V2Views:
     def v1_camera(self, camera: CameraV2, stream: StreamSpec) -> CameraSpec | None:
         return self.v1_cameras.get((self.port(camera), camera.stream_path(stream)))
 
-    def active(self, scene: SceneSpec) -> bool:
-        enabled = {c.id for c in self.stack.cameras if c.enabled}
-        enabled |= {r.id for r in self.stack.replays if r.enabled}
-        return len(enabled.intersection([*scene.cameras, *scene.replays])) >= 2
-
     def stream_state(self, camera: CameraV2, stream: StreamSpec) -> dict[str, Any]:
         port, path = self.port(camera), camera.stream_path(stream)
         live = self.live.get((port, path))
@@ -117,24 +112,13 @@ class V2Views:
             "url": self.url(port, path),
             "generation": live.get("generation") if live else None,
             "restarts": live.get("restarts", 0) if live else 0,
-            "last_error": None,
+            "last_error": live.get("last_error") if live else None,
         }
 
     # -- resources ----------------------------------------------------------------
 
     def camera(self, camera: CameraV2) -> dict[str, Any]:
         scene = self.stack.scene_of(camera.id)
-        file_sources = (
-            0
-            if camera.is_live
-            else len(camera.sensors) + sum(1 for s in camera.streams if s.source is not None)
-        )
-        if scene is not None and self.active(scene):
-            clock = "scene"
-        elif camera.sync_sensors and file_sources > 1:
-            clock = "camera"
-        else:
-            clock = "none"
         streams = [self.stream_state(camera, s) for s in camera.streams]
         return {
             "id": camera.id,
@@ -143,7 +127,7 @@ class V2Views:
             "port": self.port(camera),
             "sync_sensors": camera.sync_sensors,
             "scene": scene.id if scene is not None else None,
-            "clock": clock,
+            "clock": self.stack.clock_of(camera),
             "sensors": [_sensor(s) for s in camera.sensors],
             "streams": [_stream(camera, s) for s in camera.streams],
             "state": {
@@ -179,12 +163,16 @@ class V2Views:
             members.append(
                 {"replay": replay_id, "status": self.replay(replays[replay_id])["state"]["status"]}
             )
+        # A dormant scene runs no clock; its members may still run their own.
         group = next(
-            (g for g in self.snapshot.get("sync_groups", []) if g.get("name") in groups), None
+            (g for g in self.snapshot.get("sync_groups", []) if g.get("name") in groups),
+            None,
         )
+        if not self.stack.is_active(scene):
+            group = None
         epoch = group.get("epoch_ns") if group else None
         statuses = [m["status"] for m in members]
-        if not self.active(scene):
+        if not self.stack.is_active(scene):
             status = "dormant"
         elif any(s == "failed" for s in statuses):
             status = "failed"
@@ -203,8 +191,8 @@ class V2Views:
             "state": {
                 "status": status,
                 "epoch_ns": epoch,
-                "fps": None,
-                "frame_count": None,
+                "fps": group.get("fps") if group else None,
+                "frame_count": group.get("frame_count") if group else None,
                 "lead_frames": group.get("lead_frames") if group else None,
                 "members": members,
             },

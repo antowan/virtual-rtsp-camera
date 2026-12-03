@@ -1,10 +1,12 @@
 # Camera model (v2)
 
-> **Status: phase 1a in progress, the rest proposed.** The engine loads
-> `version: 2` files that v1 can serve, `vcam config migrate` converts v1 files,
-> and `/api/v2` is read-only (see [Phases](#phases)). Everything else here is
-> the target contract for the engine refactor and for clients such as the web
-> UI. v1 configurations keep loading; see [Migration from v1](#migration-from-v1).
+> **Status: phase 1 in progress, the rest proposed.** The engine serves
+> `version: 2` files, including cameras with several sensors and streams, camera
+> clocks and pre-encoded renditions. `vcam config migrate` converts v1 files,
+> and `/api/v2` is read-only, with events (see [Phases](#phases)). Everything
+> else here is the target contract for the engine refactor and for clients such
+> as the web UI. v1 configurations keep loading; see
+> [Migration from v1](#migration-from-v1).
 
 ## Why a new model
 
@@ -565,7 +567,7 @@ feature whose capability is missing; they do not probe for `404`.
 | Capability | Feature |
 | --- | --- |
 | `cameras` | v2 cameras, sensors and streams |
-| `v2-writes` | `POST`, `PUT`, `PATCH`, `DELETE` and actions on `/api/v2` resources (phase 1b); without it `/api/v2` is read-only |
+| `v2-writes` | `POST`, `PUT`, `PATCH`, `DELETE` and actions on `/api/v2` resources (phase 1c); without it `/api/v2` is read-only |
 | `scenes` | Scene resources |
 | `scene-actions` | Scene actions, and actions on cameras with their own clock, without restarting anything else |
 | `camera-rejoin` | Per-camera actions on scene members |
@@ -610,21 +612,23 @@ remove them.
 
 ## Phases
 
-1. **Model and API**, in two pull requests:
+1. **Model and API**, in four pull requests:
    - **1a. Model and read-only API.** v2 loader and validation, `vcam config
      migrate`, `api_versions` in `/api/v1/status`, and read-only `/api/v2`
-     (`status`, `cameras`, `scenes`, `replays`, `urls`). The runtime still runs
-     the v1 stack produced by conversion, so a v2 file is limited to what v1
-     can serve: one sensor and one stream per camera, single-segment paths
-     (set `path:` explicitly), and scenes of file cameras only. While the file
-     is v2, v1 camera changes and `vcam add` refuse to edit it with
+     (`status`, `cameras`, `scenes`, `replays`, `urls`). While the file is v2,
+     v1 camera changes and `vcam add` refuse to edit it with
      `409 config_version_mismatch`; edit the file and reload instead. Clients
      can build against v2 from here.
-   - **1b. Writes and clocks.** v2 changes and plans, camera clocks with several
-     sensors and pre-encoded renditions, `sync_sensors: false`, admission
-     reason codes, `PUT` in the control API's CORS methods, and per-clock
-     restart (capability `scene-actions`). Plans report the engine-wide
-     footprint of other clock changes until `scoped-apply`.
+   - **1b. Camera clocks.** Every stream runs as its own publisher at its own
+     path, so cameras can have several sensors and streams and default
+     `<camera>/<stream>` paths. A camera clock or an active scene is one sync
+     group. Pre-encoded renditions, upstream renditions and
+     `sync_sensors: false` work. Scene `fps` and `frame_count`, stream
+     `last_error`, and `/api/v2/events` are filled in.
+   - **1c. Writes.** v2 changes and plans, admission reason codes, and `PUT` in
+     the control API's CORS methods (capability `v2-writes`). Plans report the
+     engine-wide footprint of clock changes until `scoped-apply`.
+   - **1d. Per-clock restart** (capability `scene-actions`).
 2. **Shared sensor pipeline, scoped apply and rejoin.** One decode per sensor
    and one session per distinct upstream URL, with several outputs; changes
    restart only what they affect; per-camera actions on scene members
