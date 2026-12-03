@@ -660,7 +660,18 @@ def test_api_v2_writes_cameras_and_scenes_on_a_running_engine(tmp_path: Path) ->
     log_path = tmp_path / "run.log"
 
     def decodes(path: str) -> dict:
-        return stream_format(f"rtsp://127.0.0.1:{rtsp}/{path}")
+        # An operation succeeds once the publisher starts; it publishes a moment later.
+        found: list[dict] = []
+
+        def probe() -> bool:
+            try:
+                found.append(stream_format(f"rtsp://127.0.0.1:{rtsp}/{path}"))
+            except subprocess.CalledProcessError:
+                return False
+            return True
+
+        wait_until(probe, timeout=30)
+        return found[-1]
 
     with log_path.open("w") as log:
         engine = subprocess.Popen(
