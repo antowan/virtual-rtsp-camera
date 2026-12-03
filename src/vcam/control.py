@@ -443,6 +443,12 @@ class _Plan:
     document: str = ""
     """The full document ``target`` comes from (the file on disk when ``text`` is None)."""
     created_at: float = field(default_factory=time.time)
+    v2_disruptive: bool | None = None
+    """Whether the v2 rendering restarts more than it edits; None for v1 plans."""
+
+    @property
+    def disruptive(self) -> bool:
+        return self.plan.disruptive if self.v2_disruptive is None else self.v2_disruptive
 
 
 _PathTarget = tuple[str, int | None, tuple[tuple[str, int | None], ...]]
@@ -1170,33 +1176,24 @@ class Controller:
             self._admit(plan.target, plan.plan)
         self._keep_plan(plan)
         stacks = (self.target_stack, plan.target)
-        affected = set(plan.plan.added + plan.plan.updated + plan.plan.removed)
-        if plan.plan.disruptive:
+        changes = plan.plan
+        affected = set(changes.added + changes.updated + changes.removed + changes.restarted)
+        if changes.full:
             affected.update(camera_key(s, c) for s in stacks for c in s.enabled_cameras)
+        replays = set(changes.replays_updated)
+        if changes.full:
+            replays.update((r.port, r.name) for s in stacks for r in s.enabled_replays)
         return {
             "plan_id": plan.id,
             "base_revision": plan.base_revision,
             "proposed": plan.text is not None,
             "affected": [{"port": port, "name": name} for port, name in sorted(affected)],
             "reset_sync_groups": sorted(
-                {
-                    c.sync_group
-                    for s in stacks
-                    for c in s.enabled_cameras
-                    if plan.plan.disruptive and c.sync_group
-                }
+                {c.sync_group for s in stacks for c in s.enabled_cameras if c.sync_group}
+                if changes.full
+                else set(changes.reformed)
             ),
-            "restart_replays": [
-                {"port": port, "name": name}
-                for port, name in sorted(
-                    {
-                        (r.port, r.name)
-                        for s in stacks
-                        for r in s.enabled_replays
-                        if plan.plan.disruptive
-                    }
-                )
-            ],
+            "restart_replays": [{"port": port, "name": name} for port, name in sorted(replays)],
             **plan.plan.to_dict(),
         }
 
@@ -1491,11 +1488,11 @@ class Controller:
                 raise ControlError(
                     409, "plan_stale", "configuration changed since this plan; plan again"
                 )
-            if plan.plan.disruptive and not allow_disruption:
+            if plan.disruptive and not allow_disruption:
                 raise ControlError(
                     409,
                     "disruption_not_acknowledged",
-                    "this plan restarts the engine; set allow_disruption",
+                    "this plan restarts more than it changes; set allow_disruption",
                     plan.plan.to_dict(),
                 )
             accepted = self._commit_and_apply(
@@ -1559,7 +1556,7 @@ class Controller:
         return {**payload, "version": version, "declared": redact(declared.model_dump(mode="json"))}
 
     def _render_v2(self, plan: _Plan, after: StackV2) -> dict[str, Any]:
-        return impact(
+        rendered = impact(
             self._declared_v2(),
             after,
             plan.plan,
@@ -1567,6 +1564,8 @@ class Controller:
             plan_id=plan.id,
             base_revision=plan.base_revision,
         )
+        plan.v2_disruptive = rendered["disruptive"]
+        return rendered
 
     def _check_v2(self, text: str) -> tuple[StackV2, CameraStack]:
         """Validate a v2 document; return it and the stack the engine would serve."""
@@ -1655,11 +1654,11 @@ class Controller:
                 text,
             )
             rendered = self._render_v2(proposal, after)
-            if dry_run or (plan.disruptive and not allow_disruption):
+            if dry_run or (proposal.disruptive and not allow_disruption):
                 self._keep_plan(proposal)
             if dry_run:
                 return rendered
-            if plan.disruptive and not allow_disruption:
+            if proposal.disruptive and not allow_disruption:
                 raise ControlError(
                     409,
                     "disruption_required",

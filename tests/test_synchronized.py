@@ -380,6 +380,121 @@ def test_clock_actions_restart_one_clock_and_hold_it(
     assert supervisor.held_groups == set()
 
 
+def test_scoped_apply_reforms_only_the_changed_clock(
+    clip: Path, tmp_path: Path, monkeypatch
+) -> None:
+    from vcam import supervisor as supervisor_module
+    from vcam.models import ReplaySpec
+    from vcam.reconcile import plan_changes
+
+    log: list[str] = []
+    paths: list[tuple[str, str]] = []
+
+    class Paths:
+        def __init__(self, api_url: str, timeout: float = 3.0) -> None:
+            pass
+
+        def add_path(self, name: str) -> None:
+            paths.append(("add", name))
+
+        def delete_path(self, name: str) -> None:
+            paths.append(("delete", name))
+
+    def start(member: SyncMember) -> None:
+        log.append(member.name)
+        member.ready = True
+
+    def managed_start(process: ManagedProcess) -> bool:
+        if process.before_start is not None:
+            process.before_start()
+        log.append(process.name)
+        return True
+
+    monkeypatch.setattr(SyncMember, "start", start)
+    monkeypatch.setattr(SyncMember, "stop", lambda m: log.append(f"-{m.name}"))
+    monkeypatch.setattr(SyncMember, "release", lambda m: None)
+    monkeypatch.setattr(SyncMember, "drain", lambda m: None)
+    monkeypatch.setattr(SyncMember, "running", property(lambda self: True))
+    monkeypatch.setattr(SyncMember, "tick", lambda m, now: None)  # fakes make no progress
+    monkeypatch.setattr(ManagedProcess, "start", managed_start)
+    monkeypatch.setattr(ManagedProcess, "stop", lambda p, timeout=5.0: log.append(f"-{p.name}"))
+    monkeypatch.setattr(supervisor_module, "MediaMTXClient", Paths)
+    monkeypatch.setattr(supervisor_module, "_wait_for_port", lambda *a, **k: True)
+    capture = tmp_path / "capture.pcap"
+    capture.write_bytes(b"")
+    other = tmp_path / "other.mp4"
+    other.write_bytes(clip.read_bytes())
+
+    def stack(scene: list[str], pair: Path | None = clip, speed: float = 1.0) -> CameraStack:
+        cameras = [CameraSpec(name=n, source=clip, sync_group="scene") for n in scene]
+        if pair is not None:
+            cameras += [CameraSpec(name=n, source=pair, sync_group="pair") for n in ("c", "d")]
+        cameras.append(CameraSpec(name="e", source=clip))
+        replays = [ReplaySpec(name="r", source=capture, port=8700, speed=speed)]
+        return CameraStack(cameras=cameras, replays=replays)
+
+    binary = tmp_path / "mediamtx"
+    binary.write_text("#!/bin/sh\n")
+    binary.chmod(0o755)
+    supervisor = Supervisor(stack(["a", "b"]), binary, work_dir=tmp_path / "w", verify=False)
+    supervisor.prepare()
+    assert supervisor._start_engine()
+    pair = next(g for g in supervisor.sync_groups if g.name == "pair")
+    pair_epoch = pair.epoch_ns
+    independent = supervisor.runtime_for((8554, "e"))
+    replay = supervisor.replays[0]
+
+    # Joining a scene re-forms that scene alone; it restarts a and b, so it
+    # needs confirmation, and kept paths are not declared again.
+    widened = stack(["a", "b", "f"])
+    plan = plan_changes(supervisor.stack, widened)
+    assert (plan.added, plan.reformed, plan.restarted) == (
+        ((8554, "f"),),
+        ("scene",),
+        ((8554, "a"), (8554, "b")),
+    )
+    assert plan.disruptive_reasons == ("sync_group scene re-forms",) and not plan.full
+    with pytest.raises(SupervisorError, match="confirmed apply"):
+        supervisor._apply(widened, full=False)
+    log.clear()
+    assert supervisor._apply(widened, full=True)["mode"] == "granular"
+    assert log == ["-a", "-b", "a", "b", "f"]
+    assert paths == [("add", "f")]
+    scene = next(g for g in supervisor.sync_groups if g.name == "scene")
+    assert [m.name for m in scene.members] == ["a", "b", "f"] and scene.epoch_ns
+    assert pair.epoch_ns == pair_epoch and pair in supervisor.sync_groups
+    assert supervisor.runtime_for((8554, "e")) is independent
+    assert supervisor.replays == [replay]
+
+    # A held clock re-forms but stays stopped; a changed replay restarts alone.
+    supervisor._clock_action("pair", "stop")
+    log.clear()
+    edited = stack(["a", "b", "f"], pair=other, speed=2.0)
+    supervisor._apply(edited, full=False)
+    assert log == ["-r", "r"]
+    held = next(g for g in supervisor.sync_groups if g.name == "pair")
+    assert held is not pair and held.held and not held.epoch_ns
+    assert supervisor.replays[0] is not replay and supervisor.replays[0].replay.speed == 2.0
+
+    # Dropping a clock removes its paths and forgets its hold; nothing else
+    # restarts, and the held clock is not stopped twice.
+    log.clear()
+    paths.clear()
+    supervisor._apply(stack(["a", "b", "f"], pair=None, speed=2.0), full=False)
+    assert log == [] and paths == [("delete", "c"), ("delete", "d")]
+    assert [g.name for g in supervisor.sync_groups] == ["scene"]
+    assert supervisor.held_groups == set()
+
+    # Server changes still restart the engine, and only with confirmation.
+    moved = supervisor.stack.model_copy(
+        update={"server": supervisor.stack.server.model_copy(update={"api_port": 9998})}
+    )
+    with pytest.raises(SupervisorError, match="full apply"):
+        supervisor._apply(moved, full=False)
+    assert supervisor._apply(moved, full=True)["mode"] == "full"
+    supervisor._engine_stop()
+
+
 def test_cli_override_rejects_invalid_sync_and_dry_run_describes_backend(tmp_path: Path) -> None:
     from typer.testing import CliRunner
 

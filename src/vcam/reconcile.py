@@ -7,7 +7,7 @@ plus an addition.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -32,10 +32,13 @@ def enabled_by_key(stack: CameraStack) -> dict[CameraKey, CameraSpec]:
 class ChangePlan:
     """What applying a desired stack does to the running one.
 
-    Granular changes (``added``/``removed``/``updated`` independent cameras)
-    leave every other publisher, server and reader connection alone.
-    ``disruptive_reasons`` lists changes that need a full engine restart;
-    ``restart_required`` lists settings only a new ``vcam run`` picks up.
+    Changes are scoped: ``added``/``removed``/``updated`` cameras and replays
+    restart alone, and a clock (``sync_group``) with a changed member re-forms
+    on a new epoch, restarting its unchanged members (``restarted``) with it.
+    Everything else keeps playing. ``engine_reasons`` lists changes only a
+    full engine restart applies; ``disruptive_reasons`` lists every reason a
+    change restarts more than it edits; ``restart_required`` lists settings
+    only a new ``vcam run`` picks up.
     """
 
     added: tuple[CameraKey, ...] = ()
@@ -43,14 +46,33 @@ class ChangePlan:
     updated: tuple[CameraKey, ...] = ()
     disruptive_reasons: tuple[str, ...] = ()
     restart_required: tuple[str, ...] = ()
+    engine_reasons: tuple[str, ...] = ()
+    reformed: tuple[str, ...] = ()
+    restarted: tuple[CameraKey, ...] = ()
+    replays_added: tuple[CameraKey, ...] = ()
+    replays_removed: tuple[CameraKey, ...] = ()
+    replays_updated: tuple[CameraKey, ...] = ()
 
     @property
     def disruptive(self) -> bool:
         return bool(self.disruptive_reasons)
 
     @property
+    def full(self) -> bool:
+        """True when only an engine restart applies the change."""
+        return bool(self.engine_reasons)
+
+    @property
     def empty(self) -> bool:
-        return not (self.added or self.removed or self.updated or self.disruptive_reasons)
+        return not (
+            self.added
+            or self.removed
+            or self.updated
+            or self.disruptive_reasons
+            or self.replays_added
+            or self.replays_removed
+            or self.replays_updated
+        )
 
     def to_dict(self) -> dict[str, Any]:
         def refs(keys: tuple[CameraKey, ...]) -> list[dict[str, Any]]:
@@ -63,6 +85,14 @@ class ChangePlan:
             "disruptive": self.disruptive,
             "disruptive_reasons": list(self.disruptive_reasons),
             "restart_required": list(self.restart_required),
+            "engine_restart": self.full,
+            "reformed_sync_groups": list(self.reformed),
+            "restarted": refs(self.restarted),
+            "replays": {
+                "added": refs(self.replays_added),
+                "removed": refs(self.replays_removed),
+                "updated": refs(self.replays_updated),
+            },
         }
 
 
@@ -124,14 +154,14 @@ def preflight(target: CameraStack, plan: ChangePlan, ffprobe: str) -> MediaAdmis
     from .replay_source import load
     from .synchronized import SourceRejected, admit_source, compatible_sources
 
-    changed = set(plan.added + plan.updated)
+    changed = set(plan.added + plan.updated + plan.restarted)
     groups: dict[str, list[tuple[CameraKey, CopySource]]] = {}
     admission = MediaAdmission()
     rejections: list[Rejection] = []
     refused: dict[Path, Rejection] = {}
     for camera in target.enabled_cameras:
         key = camera_key(target, camera)
-        if not plan.disruptive and key not in changed:
+        if not plan.full and key not in changed:
             continue
         if not isinstance(camera.source, Path):
             continue  # An offline live source can be admitted and retried later.
@@ -168,8 +198,9 @@ def preflight(target: CameraStack, plan: ChangePlan, ffprobe: str) -> MediaAdmis
                 for key, source in members
                 if attribute is None or getattr(source, attribute) != getattr(first, attribute)
             ]
-    if plan.disruptive:
-        for replay in target.enabled_replays:
+    replays = set(plan.replays_added + plan.replays_updated)
+    for replay in target.enabled_replays:
+        if plan.full or (replay.port, replay.name) in replays:
             try:
                 if replay.source not in admission.stamps:
                     admission.stamps[replay.source] = file_stamp(replay.source)
@@ -194,34 +225,65 @@ def _dump(model: Any) -> Any:
 
 
 def plan_changes(current: CameraStack, target: CameraStack) -> ChangePlan:
-    reasons: list[str] = []
+    engine: list[str] = []
     restart: list[str] = []
     if _dump(current.server) != _dump(target.server):
-        reasons.append("server settings changed")
+        engine.append("server settings changed")
     if current.server.ntp_server != target.server.ntp_server:
         restart.append("clock configuration takes effect on the next `vcam run`")
     if _dump(current.ingest) != _dump(target.ingest):
-        reasons.append("ingest settings changed")
-    if [_dump(r) for r in current.enabled_replays] != [_dump(r) for r in target.enabled_replays]:
-        reasons.append("replays changed")
+        engine.append("ingest settings changed")
     if _dump(current.control) != _dump(target.control):
         restart.append("control settings take effect on the next `vcam run`")
 
     before = enabled_by_key(current)
     after = enabled_by_key(target)
-    added = tuple(key for key in after if key not in before)
-    removed = tuple(key for key in before if key not in after)
-    updated = tuple(
-        key for key in after if key in before and _dump(before[key]) != _dump(after[key])
+    old_replays = {(r.port, r.name): r for r in current.enabled_replays}
+    new_replays = {(r.port, r.name): r for r in target.enabled_replays}
+    return scope(
+        ChangePlan(
+            added=tuple(key for key in after if key not in before),
+            removed=tuple(key for key in before if key not in after),
+            updated=tuple(
+                key for key in after if key in before and _dump(before[key]) != _dump(after[key])
+            ),
+            restart_required=tuple(restart),
+            engine_reasons=tuple(engine),
+            replays_added=tuple(key for key in new_replays if key not in old_replays),
+            replays_removed=tuple(key for key in old_replays if key not in new_replays),
+            replays_updated=tuple(
+                key
+                for key in new_replays
+                if key in old_replays and _dump(old_replays[key]) != _dump(new_replays[key])
+            ),
+        ),
+        current,
+        target,
     )
-    groups = sorted(
+
+
+def scope(plan: ChangePlan, current: CameraStack, target: CameraStack) -> ChangePlan:
+    """Fill in the clocks ``plan`` re-forms and the unchanged cameras restarting with them.
+
+    A clock re-forms when a camera joins, leaves or changes on it: every
+    member restarts behind one barrier on a new epoch.
+    """
+    before = enabled_by_key(current)
+    after = enabled_by_key(target)
+    changed = {*plan.added, *plan.removed, *plan.updated}
+    reformed = sorted(
         {
             camera.sync_group
-            for key in (*added, *removed, *updated)
+            for key in changed
             for camera in (before.get(key), after.get(key))
             if camera is not None and camera.sync_group is not None
         }
     )
-    if groups:
-        reasons.append("synchronized cameras changed (sync_group " + ", ".join(groups) + ")")
-    return ChangePlan(added, removed, updated, tuple(reasons), tuple(restart))
+    restarted = tuple(
+        key for key, camera in after.items() if camera.sync_group in reformed and key not in changed
+    )
+    bystanders = sorted({after[key].sync_group for key in restarted}, key=str)
+    reasons = (*plan.engine_reasons, *(f"sync_group {group} re-forms" for group in bystanders))
+    return replace(
+        plan, reformed=tuple(reformed), restarted=restarted, disruptive_reasons=tuple(reasons)
+    )

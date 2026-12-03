@@ -1,11 +1,11 @@
 # Camera model (v2)
 
-> **Status: phase 1 shipped, the rest proposed.** The engine serves
-> `version: 2` files, including cameras with several sensors and streams, camera
-> clocks and pre-encoded renditions. `vcam config migrate` converts v1 files.
-> `/api/v2` reads and changes cameras and scenes, with plans, admission reason
-> codes and events, and starts, stops or restarts one clock without touching
-> the rest of the engine (see [Phases](#phases)). Everything else here is the
+> **Status: phase 1 and scoped apply (2a) shipped, the rest proposed.** The
+> engine serves `version: 2` files, including cameras with several sensors and
+> streams, camera clocks and pre-encoded renditions. `vcam config migrate`
+> converts v1 files. `/api/v2` reads and changes cameras and scenes, with plans,
+> admission reason codes and events, starts, stops or restarts one clock, and
+> applies changes by restarting only what they affect (see [Phases](#phases)). Everything else here is the
 > target contract for the engine refactor and for clients such as the web UI. v1 configurations keep loading; see
 > [Migration from v1](#migration-from-v1).
 
@@ -428,7 +428,13 @@ scenes) accepts two query flags:
 A change is **disruptive** when it restarts anything other than the cameras it
 creates, edits or removes: another camera, a scene, a media server, or a replay.
 
-The plan reports the real footprint. Without capability `scoped-apply`, a
+The plan reports the real footprint. With capability `scoped-apply`, a changed
+camera restarts alone; a clock that a camera joins, leaves or changes on
+re-forms, restarting all its members behind one barrier on a new epoch; a
+changed replay restarts alone; and only server or ingest settings restart the
+whole engine. A held clock that re-forms stays stopped. So editing a camera
+with its own clock is not disruptive, while forming a scene, or changing one of
+its members, is: the other members restart with it. Without `scoped-apply`, a
 change that touches a clock restarts the whole engine, as in v1, and the plan
 lists every camera, server and replay.
 
@@ -658,14 +664,27 @@ remove them.
      /scenes/{id}/actions` and camera actions on cameras with their own clock
      stop, start or restart that clock alone, on a new epoch; a stopped clock
      stays stopped until started.
-2. **Shared sensor pipeline, scoped apply and rejoin.** One decode per sensor
-   and one session per distinct upstream URL, with several outputs; changes
-   restart only what they affect; per-camera actions on scene members
-   (capability `camera-rejoin`).
+2. **Scoped apply, rejoin and the shared sensor pipeline**, in three pull
+   requests:
+   - **2a. Scoped apply** (capability `scoped-apply`). A change restarts only
+     what it affects: changed cameras, the clocks they are on, and changed
+     replays. Server and ingest settings still restart the engine. v1 plans
+     report `engine_restart`, `reformed_sync_groups`, `restarted` and
+     `replays`; `reset_sync_groups` and `restart_replays` list only what
+     restarts.
+   - **2b. Rejoin.** Per-camera actions on scene members (capability
+     `camera-rejoin`): a camera leaves and rejoins its scene's running epoch at
+     the next IDR.
+   - **2c. Shared sensor pipeline.** One decode per sensor and one session per
+     distinct upstream URL, with several outputs (capability
+     `shared-pipeline`). Measure CPU and upstream sessions on a realistic
+     configuration first.
 3. **Assets and scene replays.** Media roots, listing and probe; replays on a
    shared scene timeline (capability `replay-scenes`).
 4. **Synchronized transcoding.** Transcoded renditions and effects on
    synchronized sensors.
+5. **Device features.** Per-camera credentials, ONVIF identity, network faults,
+   recordings.
 
 **Runtime findings (v0.7.0).** These back the phase split above:
 
@@ -687,8 +706,6 @@ remove them.
   current epoch and skips to the next IDR. Exposing it as a per-camera action
   needs a held state for members, which v0.7.0 has only for independent
   publishers; this does not depend on synchronized transcoding.
-5. **Device features.** Per-camera credentials, ONVIF identity, network faults,
-   recordings.
 
 ## Open questions
 

@@ -110,7 +110,9 @@ def test_status_advertises_writes_and_config_is_v2(tmp_path, monkeypatch) -> Non
     owner = _owner(tmp_path, monkeypatch, DISABLED)
     with _client(owner) as client:
         capabilities = client.get("status").json()["capabilities"]
-        assert {"v2-writes", "config-plan", "diagnostics", "scene-actions"} <= set(capabilities)
+        assert {"v2-writes", "config-plan", "diagnostics", "scene-actions", "scoped-apply"} <= set(
+            capabilities
+        )
         assert "camera-rejoin" not in capabilities
         config = client.get("config")
         assert config.headers["etag"] == f'"{owner.expected_revision}"'
@@ -243,7 +245,9 @@ def test_disruptive_change_needs_confirmation_and_dry_run_plans(
             "side": "restart",
         }
         assert all(c["reason"] == "scene lane re-forms" for c in plan["cameras"])
-        assert plan["servers"] == [{"port": 8554, "effect": "restart"}]
+        assert plan["reasons"] == ["scene lane re-forms"]
+        # Scoped apply: forming the scene restarts its members, not the server.
+        assert plan["servers"] == [{"port": 8554, "effect": "none"}]
         assert owner.config_path.read_bytes() == before
 
         dry = client.put("scenes/lane", json=body, params={"dry_run": True})
@@ -457,7 +461,7 @@ def test_replace_node_reuses_matched_nodes() -> None:
     assert isinstance(node["sensors"][0], CommentedMap)
 
 
-def test_impact_lists_engine_wide_restart_without_scoped_apply(tmp_path: Path) -> None:
+def test_impact_is_scoped_unless_the_engine_restarts(tmp_path: Path) -> None:
     def stack(extra: str) -> StackV2:
         return StackV2.model_validate(__import__("yaml").safe_load("version: 2\n" + extra))
 
@@ -470,12 +474,33 @@ def test_impact_lists_engine_wide_restart_without_scoped_apply(tmp_path: Path) -
     )
     from vcam.reconcile import ChangePlan
 
-    plan = ChangePlan(updated=((8554, "a/m"),), disruptive_reasons=("server settings changed",))
-    result = impact(stack(cameras), stack(cameras), plan, ports=(8554, 8554))
+    engine = ChangePlan(
+        updated=((8554, "a/m"),),
+        engine_reasons=("server settings changed",),
+        disruptive_reasons=("server settings changed",),
+    )
+    result = impact(stack(cameras), stack(cameras), engine, ports=(8554, 8554))
     assert {c["id"]: c["effect"] for c in result["cameras"]} == {"a": "restart", "b": "restart"}
     assert result["cameras"][1]["reason"] == "the engine restarts: server settings changed"
+    assert result["disruptive"] and result["reasons"] == ["server settings changed"]
     assert result["servers"] == [
         {"port": 8554, "effect": "restart"},
         {"port": 8600, "effect": "restart"},
     ]
+    assert result["replays"] == [{"id": "r", "effect": "restart"}]
+
+    # Without an engine change only what changed restarts: a camera's own
+    # clock re-forming restarts that camera alone, which is not disruptive.
+    scoped = ChangePlan(
+        updated=((8554, "a/m"),),
+        reformed=("a",),
+        restarted=((8554, "a/s"),),
+        disruptive_reasons=("sync_group a re-forms",),
+        replays_updated=((8700, "r"),),
+    )
+    edited = cameras.replace("source: a.mp4", "source: a2.mp4")
+    result = impact(stack(cameras), stack(edited), scoped, ports=(8554, 8554))
+    assert {c["id"]: c["effect"] for c in result["cameras"]} == {"a": "restart", "b": "none"}
+    assert not result["disruptive"] and result["reasons"] == []
+    assert {s["effect"] for s in result["servers"]} == {"none"}
     assert result["replays"] == [{"id": "r", "effect": "restart"}]

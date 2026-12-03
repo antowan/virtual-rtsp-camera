@@ -51,14 +51,34 @@ def test_disabling_a_camera_removes_it(video_file: Path) -> None:
     assert plan_changes(before, after).removed == ((8554, "cam"),)
 
 
-def test_server_and_sync_changes_are_disruptive(video_file: Path) -> None:
+def test_server_changes_restart_the_engine_and_sync_changes_a_clock(video_file: Path) -> None:
     before = CameraStack(cameras=[CameraSpec(name="cam", source=video_file)])
     server = before.model_copy(update={"server": before.server.model_copy(update={"api_port": 1})})
     assert plan_changes(before, server).disruptive_reasons == ("server settings changed",)
     pair = [CameraSpec(name=n, source=video_file, sync_group="g") for n in ("a", "b")]
     synced = CameraStack(cameras=pair)
     widened = CameraStack(cameras=[*pair, CameraSpec(name="c", source=video_file, sync_group="g")])
-    assert plan_changes(synced, widened).disruptive
+    plan = plan_changes(synced, widened)
+    # Scoped: the clock re-forms and restarts a and b, but the engine keeps running.
+    assert plan.disruptive and not plan.full and plan.reformed == ("g",)
+    assert plan.restarted == ((8554, "a"), (8554, "b"))
+    assert plan.disruptive_reasons == ("sync_group g re-forms",)
+    # A clock made only of new cameras restarts nothing else.
+    formed = plan_changes(before, CameraStack(cameras=[before.cameras[0], *pair]))
+    assert formed.reformed == ("g",) and not formed.restarted and not formed.disruptive
+
+
+def test_replay_changes_restart_only_that_replay(video_file: Path, tmp_path: Path) -> None:
+    from vcam.models import ReplaySpec
+
+    capture = tmp_path / "c.pcap"
+    replay = ReplaySpec(name="r", source=capture, port=8700)
+    before = CameraStack(cameras=[CameraSpec(name="cam", source=video_file)], replays=[replay])
+    faster = before.model_copy(update={"replays": [replay.model_copy(update={"speed": 2.0})]})
+    plan = plan_changes(before, faster)
+    assert plan.replays_updated == ((8700, "r"),) and not plan.disruptive
+    added = plan_changes(before.model_copy(update={"replays": []}), before)
+    assert added.replays_added == ((8700, "r"),) and not added.empty
 
 
 def test_unchanged_stack_plans_nothing(stack: CameraStack) -> None:

@@ -27,13 +27,14 @@ from .reconcile import CameraKey, ChangePlan, Rejection
 from .sources import display_source, is_live_source, redact_text
 
 API_VERSIONS = [1, 2]
-#: Per-clock restart (``scene-actions``) and scoped apply ship in later phases.
+#: Per-camera rejoin on scene members ships in a later phase.
 CAPABILITIES = [
     "cameras",
     "config-plan",
     "diagnostics",
     "scene-actions",
     "scenes",
+    "scoped-apply",
     "sse",
     "v2-writes",
 ]
@@ -496,10 +497,13 @@ def impact(
 ) -> dict[str, Any]:
     """The v2 footprint of ``plan``: what each camera, scene, server and replay does.
 
-    Without capability ``scoped-apply`` a disruptive plan restarts the whole
-    engine, so it lists every enabled camera, server and replay.
+    Changes are scoped (capability ``scoped-apply``): a changed camera restarts
+    alone, a clock with a changed member re-forms, and only server or ingest
+    changes restart the whole engine. The plan is disruptive when it restarts
+    anything other than the cameras it creates, edits or removes.
     """
-    touched = {*plan.added, *plan.removed, *plan.updated}
+    touched = {*plan.added, *plan.removed, *plan.updated, *plan.restarted}
+    everything = plan.full
 
     def keys(camera: CameraV2, default_port: int) -> set[CameraKey]:
         port = camera.port or default_port
@@ -515,20 +519,17 @@ def impact(
         elif now is None:
             effects[camera_id] = "remove"
         elif (keys(was, ports[0]) | keys(now, ports[1])) & touched or (
-            plan.disruptive and (was.enabled or now.enabled)
+            everything and (was.enabled or now.enabled)
         ):
             effects[camera_id] = "restart"
         elif was.model_dump() != now.model_dump():
             effects[camera_id] = "update"
         else:
             effects[camera_id] = "none"
-    changed = {i for i, effect in effects.items() if effect in {"add", "remove", "restart"}}
-    changed &= {
-        i for i in effects if (i in old and old[i].enabled) or (i in new and new[i].enabled)
-    }
 
     old_scenes = {scene.id: scene for scene in before.scenes}
     new_scenes = {scene.id: scene for scene in after.scenes}
+    reformed = set(plan.reformed)
     scenes: list[dict[str, Any]] = []
     regrouped: dict[str, str] = {}
     for scene_id in [*old_scenes, *(i for i in new_scenes if i not in old_scenes)]:
@@ -542,9 +543,7 @@ def impact(
             effect = "form"
         elif active_before and not active_after:
             effect = "dissolve"
-        elif active_before and (
-            plan.disruptive or members & changed or set(was_scene.cameras) != set(now_scene.cameras)  # type: ignore[union-attr]
-        ):
+        elif active_before and (everything or scene_id in reformed):
             effect = "reform"
         else:
             effect = "none"
@@ -553,37 +552,55 @@ def impact(
             for member in members:
                 regrouped.setdefault(member, scene_id)
 
-    reason = "the engine restarts: " + "; ".join(plan.disruptive_reasons)
+    engine = "the engine restarts: " + "; ".join(plan.engine_reasons)
     cameras: list[dict[str, Any]] = []
+    reasons: list[str] = list(plan.engine_reasons)
     for camera_id, effect in effects.items():
         entry: dict[str, Any] = {"id": camera_id, "effect": effect}
         was, now = old.get(camera_id), new.get(camera_id)
         if effect == "restart" and was is not None and now is not None and was == now:
-            entry["reason"] = (
-                f"scene {regrouped[camera_id]} re-forms" if camera_id in regrouped else reason
-            )
+            if everything:
+                entry["reason"] = engine
+            elif camera_id in regrouped:
+                entry["reason"] = f"scene {regrouped[camera_id]} re-forms"
+                if entry["reason"] not in reasons:
+                    reasons.append(entry["reason"])
+            else:
+                # Restarted with a clock that no scene names, e.g. a scene
+                # dissolving around it; still a camera the change did not edit.
+                entry["reason"] = "its clock re-forms"
+                if entry["reason"] not in reasons:
+                    reasons.append(entry["reason"])
         cameras.append(entry)
 
     server_ports = sorted(
         {camera.port or ports[0] for camera in before.cameras if camera.enabled}
         | {camera.port or ports[1] for camera in after.cameras if camera.enabled}
     )
+    replay_keys = {r.id: (r.port, r.effective_path) for r in (*before.replays, *after.replays)}
     replay_ids = [r.id for r in before.replays] + [
         r.id for r in after.replays if r.id not in {x.id for x in before.replays}
     ]
+    restarted_replays = set(plan.replays_updated)
     return {
         "plan_id": plan_id,
         "base_revision": base_revision,
-        "disruptive": plan.disruptive,
-        "reasons": list(plan.disruptive_reasons),
+        "disruptive": everything or any("reason" in camera for camera in cameras),
+        "reasons": reasons,
         "cameras": cameras,
         "scenes": scenes,
         "servers": [
-            {"port": port, "effect": "restart" if plan.disruptive else "none"}
-            for port in server_ports
+            {"port": port, "effect": "restart" if everything else "none"} for port in server_ports
         ],
         "replays": [
-            {"id": replay_id, "effect": "restart" if plan.disruptive else "none"}
+            {
+                "id": replay_id,
+                "effect": (
+                    "restart"
+                    if everything or replay_keys[replay_id] in restarted_replays
+                    else "none"
+                ),
+            }
             for replay_id in replay_ids
         ],
         "restart_required": list(plan.restart_required),
