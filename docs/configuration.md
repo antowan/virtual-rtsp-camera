@@ -165,7 +165,10 @@ B-frames and color tags; measures the copy forwarder's CPU over 15 seconds
 encoder commands; kills/restarts the source and checks waiting/recovery with
 `--max-restarts 0`; rejects anonymous/wrong-user ingest publishers; and checks
 UDP forwarding and read-timeout recovery. This is a stream-contract test,
-not a GPU benchmark.
+not a GPU benchmark. The same file also drives a version 2 file through
+`/api/v2`: it adds a camera, refuses a bad source, forms a scene only once the
+disruption is allowed, and checks that every stream still decodes and that the
+file keeps its comments.
 
 ## How `start_offset` behaves
 

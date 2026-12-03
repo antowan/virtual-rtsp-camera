@@ -603,3 +603,175 @@ def test_control_requires_confirmation_for_sync_reload_and_restores_it_after_res
                     daemon.wait(timeout=5)
                     raise
         assert not list((state / "control").glob("*.json"))
+
+
+V2_CONFIG = """\
+version: 2
+server: {{host: 127.0.0.1, rtsp_port: {rtsp}, api_port: {api}, rtp_port: {rtp}}}
+control: {{enabled: true, port: 0}}
+# edited through /api/v2 by the live check
+cameras:
+  - id: gate                       # camera clock: two sensors + a pre-encoded rendition
+    sensors:
+      - {{id: visible, source: rgb.mp4}}
+      - {{id: thermal, source: ir.mp4}}
+    streams:
+      - {{name: main, sensor: visible}}
+      - {{name: sub, sensor: visible, source: rgb-160.mp4}}
+      - {{name: ir, sensor: thermal}}
+  - id: lobby                      # no clock
+    sensors: [{{id: cam, source: lobby.mp4}}]
+    streams:
+      - {{name: main, sensor: cam}}
+"""
+
+
+def test_api_v2_writes_cameras_and_scenes_on_a_running_engine(tmp_path: Path) -> None:
+    """Phase 1b + 1c end to end: v2 cameras on camera clocks, changed through /api/v2."""
+    import random
+    import sys
+
+    from vcam.control import read_token_file
+    from vcam.control_client import ControlClient, ControlClientError
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.fail("ffmpeg and ffprobe are required for VCAM_LIVE_TESTS=1")
+    resolve_binary(allow_download=False)
+    # Scene members must share fps and frame count and be closed-GOP H.264.
+    for name, pattern, size in (
+        ("rgb", "testsrc2", "320x240"),
+        ("rgb-160", "testsrc2", "160x120"),
+        ("ir", "smptebars", "320x240"),
+        ("lobby", "testsrc", "320x240"),
+        ("door", "mandelbrot", "320x240"),
+    ):
+        subprocess.run(
+            ["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+             f"{pattern}=size={size}:rate=25", "-frames:v", "100", "-c:v", "libx264",
+             "-pix_fmt", "yuv420p", "-x264-params", "keyint=25:scenecut=0:open-gop=0:bframes=0",
+             str(tmp_path / f"{name}.mp4")],
+            check=True, timeout=60,
+        )  # fmt: skip
+    (tmp_path / "bad.mp4").write_bytes(b"not a video")
+    rtsp, api = _free_port(), _free_port()
+    config = tmp_path / "cameras.yaml"
+    config.write_text(V2_CONFIG.format(rtsp=rtsp, api=api, rtp=random.randrange(20000, 40000, 8)))
+    state = tmp_path / "state"
+    log_path = tmp_path / "run.log"
+
+    def decodes(path: str) -> dict:
+        return stream_format(f"rtsp://127.0.0.1:{rtsp}/{path}")
+
+    with log_path.open("w") as log:
+        engine = subprocess.Popen(
+            [sys.executable, "-m", "vcam", "run", "-c", str(config)],
+            env={**os.environ, "VCAM_STATE_DIR": str(state)},
+            stdout=log, stderr=subprocess.STDOUT, cwd=tmp_path,
+        )  # fmt: skip
+        try:
+            wait_until(
+                lambda: any((state / "control").glob("*.json")) or engine.poll() is not None,
+                timeout=60,
+            )
+            assert engine.poll() is None, log_path.read_text()
+            descriptor = json.loads(next((state / "control").glob("*.json")).read_text())
+            client = ControlClient(
+                descriptor["endpoint"], token=read_token_file(Path(descriptor["token_file"]))
+            )
+            client.base_url = client.base_url.removesuffix("/api/v1") + "/api/v2"
+
+            def ready() -> bool:
+                try:
+                    return bool(client.request("GET", "ready")["ready"])
+                except ControlClientError as exc:
+                    if exc.status != 503:
+                        raise
+                    return False
+
+            def write(method: str, path: str, body=None, **query: str):
+                suffix = "?" + "&".join(f"{k}={v}" for k, v in query.items()) if query else ""
+                revision = client.request("GET", "config")["revision"]
+                return client.request(method, path + suffix, body, revision=revision)
+
+            def rejected(method: str, path: str, body=None, **query: str) -> ControlClientError:
+                with pytest.raises(ControlClientError) as caught:
+                    write(method, path, body, **query)
+                return caught.value
+
+            def apply(method: str, path: str, body=None, **query: str) -> None:
+                client.wait(write(method, path, body, **query)["id"], timeout=90)
+                wait_until(ready, timeout=60)
+
+            wait_until(ready, timeout=60)
+            assert "v2-writes" in client.request("GET", "status")["capabilities"]
+
+            def camera_status(camera_id: str) -> str:
+                return client.request("GET", f"cameras/{camera_id}")["camera"]["state"]["status"]
+
+            wait_until(lambda: camera_status("gate") == "running", timeout=60)
+            assert client.request("GET", "cameras/gate")["camera"]["clock"] == "camera"
+            assert decodes("gate/sub")["width"] == 160
+
+            # A granular update leaves the file's comments in place.
+            apply("PATCH", "cameras/lobby", {"name": "Lobby"})
+            assert client.request("GET", "cameras/lobby")["camera"]["name"] == "Lobby"
+
+            door = {
+                "id": "door",
+                "sensors": [{"id": "cam", "source": "door.mp4"}],
+                "streams": [{"name": "main", "sensor": "cam"}],
+            }
+            before = config.read_text()
+            plan = write("POST", "cameras", door, dry_run="true")
+            assert not plan["disruptive"]
+            assert {"id": "door", "effect": "add"} in plan["cameras"]
+            assert config.read_text() == before
+            apply("POST", "cameras", door)
+            assert decodes("door/main")["codec_name"] == "h264"
+
+            bad = {**door, "id": "bad", "sensors": [{"id": "cam", "source": "bad.mp4"}]}
+            refused = rejected("POST", "cameras", bad)
+            assert refused.status == 422 and refused.code == "admission_failed"
+            assert {
+                (r.get("camera"), r.get("stream"), r["code"]) for r in refused.details["reasons"]
+            } == {("bad", "main", "unreadable_source")}
+
+            # Forming a scene restarts the engine, so it needs confirmation.
+            scene = {"cameras": ["gate", "door"]}
+            refused = rejected("PUT", "scenes/entrance", scene)
+            assert refused.status == 409 and refused.code == "disruption_required"
+            effects = {c["id"]: c["effect"] for c in refused.details["plan"]["cameras"]}
+            assert effects["door"] == "restart" and effects["lobby"] == "restart"
+            assert {"id": "entrance", "effect": "form"} in refused.details["plan"]["scenes"]
+            apply("PUT", "scenes/entrance", scene, allow_disruption="true")
+
+            def entrance() -> dict:
+                return client.request("GET", "scenes/entrance")["scene"]["state"]
+
+            wait_until(lambda: entrance()["status"] == "running", timeout=60)
+            formed = entrance()
+            assert len(formed["members"]) == 4
+            assert formed["fps"] == 25 and formed["frame_count"] == 100
+            for path in ("gate/main", "gate/sub", "gate/ir", "door/main", "lobby/main"):
+                assert decodes(path)["codec_name"] == "h264", path
+
+            # Scene members follow the scene's clock; free cameras act alone.
+            refused = rejected("POST", "cameras/door/actions", {"action": "restart"})
+            assert refused.status == 409 and refused.code == "scene_action_required"
+            apply("POST", "cameras/lobby/actions", {"action": "restart"})
+            assert decodes("lobby/main")["codec_name"] == "h264"
+
+            text = config.read_text()
+            assert "# edited through /api/v2 by the live check" in text
+            assert "# camera clock: two sensors" in text and "# no clock" in text
+            assert "name: Lobby" in text and "id: door" in text and "id: entrance" in text
+            assert "id: bad" not in text
+        finally:
+            engine.terminate()
+            try:
+                assert engine.wait(timeout=30) == 0, log_path.read_text()
+            except subprocess.TimeoutExpired:
+                engine.kill()
+                engine.wait(timeout=5)
+                raise
+    assert not list((state / "control").glob("*.json"))
