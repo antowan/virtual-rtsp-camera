@@ -475,11 +475,16 @@ class CameraCommand:
 
 
 @dataclass
-class StreamsCommand:
-    """One action on every publisher of a v2 camera, in order."""
+class ClockCommand:
+    """One action on whole clocks (sync groups) and on free-running streams.
 
-    keys: tuple[CameraKey, ...]
+    A clock stops, starts or restarts as a unit: a restart re-forms it on a new
+    epoch without touching anything else the engine serves.
+    """
+
+    groups: tuple[str, ...]
     action: str  # "start" | "stop" | "restart"
+    streams: tuple[CameraKey, ...] = ()
     future: Future = field(default_factory=Future)
 
 
@@ -499,7 +504,7 @@ class ApplyCommand:
     future: Future = field(default_factory=Future)
 
 
-ControlCommand = EngineCommand | CameraCommand | StreamsCommand | ApplyCommand
+ControlCommand = EngineCommand | CameraCommand | ClockCommand | ApplyCommand
 
 
 class ApplyError(SupervisorError):
@@ -547,6 +552,9 @@ class Supervisor:
         self.on_ready = on_ready
         self.allow_empty = allow_empty
         self.held_keys: set[CameraKey] = set()
+        # Clocks stopped on request; like held cameras, they stay stopped
+        # across engine restarts until started again.
+        self.held_groups: set[str] = set()
         """Cameras stopped through the control API; survives engine stop/start."""
         """Controlled mode: an empty stack is valid, cameras come later."""
         self.on_tick = on_tick
@@ -781,6 +789,9 @@ class Supervisor:
                 if not runtime.process.start() and strict:
                     raise SupervisorError(f"could not start camera {runtime.camera.name}")
         for group in self.sync_groups:
+            if group.name in self.held_groups:
+                group.held = True
+                continue
             group.start(service=self._tick_sync_groups)
 
         for replay in self.replays:
@@ -971,8 +982,11 @@ class Supervisor:
             return self._engine_action(command.action)
         if isinstance(command, CameraCommand):
             return self._camera_action(command.key, command.action)
-        if isinstance(command, StreamsCommand):
-            return {"streams": [self._camera_action(k, command.action) for k in command.keys]}
+        if isinstance(command, ClockCommand):
+            return {
+                "clocks": [self._clock_action(name, command.action) for name in command.groups],
+                "streams": [self._camera_action(k, command.action) for k in command.streams],
+            }
         if command.before_apply is not None:
             command.before_apply()
         if command.renamed and command.renamed[0] in self.held_keys:
@@ -1056,11 +1070,32 @@ class Supervisor:
                 raise SupervisorError(f"camera {key[1]!r} on port {key[0]} failed to start")
         return {"camera": {"port": key[0], "name": key[1]}, "state": self._camera_state(runtime)}
 
+    def _clock_action(self, name: str, action: str) -> dict[str, Any]:
+        """Stop, start or restart one clock; nothing else the engine serves moves."""
+        if action not in {"start", "stop", "restart"}:
+            raise ValueError(f"unknown clock action {action!r}")
+        group = next((g for g in self.sync_groups if g.name == name), None)
+        if group is None:
+            raise LookupError(f"clock {name!r} is not being served")
+        if action in {"stop", "restart"}:
+            self.held_groups.add(name)
+            group.held = True
+            group.stop()
+        if action in {"start", "restart"}:
+            self.held_groups.discard(name)
+            group.held = False
+            if not group.epoch_ns:
+                # Blocks the command queue for the start barrier, as an engine start does.
+                group.start(service=self._tick_sync_groups)
+        state = "stopped" if group.held else "running" if group.epoch_ns else "failed"
+        return {"clock": name, "state": state, "epoch_ns": group.epoch_ns or None}
+
     def _apply(
         self, stack: CameraStack, *, full: bool, admission: MediaAdmission | None = None
     ) -> dict[str, Any]:
         stack = CameraStack.model_validate(stack.model_dump())
         self.held_keys &= {camera_key(stack, c) for c in stack.enabled_cameras}
+        self.held_groups &= {c.sync_group for c in stack.enabled_cameras if c.sync_group}
         if self.engine_state == "failed":
             self.stack = stack
             self._engine_start(admission)
@@ -1215,7 +1250,7 @@ class Supervisor:
 
     def _tick_sync_groups(self) -> None:
         for group in self.sync_groups:
-            if group.epoch_ns:
+            if group.epoch_ns and not group.held:
                 group.tick(time.monotonic())
 
     def _verify_streams(self, timeout: float = 20.0) -> None:
@@ -1267,6 +1302,8 @@ class Supervisor:
         if self._stop.is_set():
             return "stopped"
         if isinstance(process, ManagedProcess) and process.held:
+            return "stopped"
+        if isinstance(process, SyncMember) and process.group.held:
             return "stopped"
         if isinstance(process, ManagedProcess) and process.suspended:
             return "suspended"

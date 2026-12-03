@@ -141,7 +141,10 @@ take `If-Match` and `Idempotency-Key` as below, plus the query flags
 (required when the plan restarts more than the change edits; otherwise
 `409 disruption_required` returns the plan). Media problems return
 `422 admission_failed` with one reason code per camera, sensor and stream. Edits
-need a `version: 2` file. v2 events (`camera`, `stream`, `scene`, plus `engine`
+need a `version: 2` file. With capability `scene-actions`, `POST
+/scenes/{id}/actions` and actions on a camera with its own clock stop, start or
+restart that clock alone; actions on a scene member return
+`409 scene_action_required`. v2 events (`camera`, `stream`, `scene`, plus `engine`
 and `config`) name cameras by ID and have their own cursors; a v1
 `Last-Event-ID` returns `409 event_cursor_wrong_instance`.
 

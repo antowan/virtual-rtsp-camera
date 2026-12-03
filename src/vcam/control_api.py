@@ -851,8 +851,14 @@ def _v2_router(controller: Controller) -> APIRouter:
         )
 
     @v2.post("/scenes/{scene_id}/actions", status_code=202, response_model=OperationResult)
-    def scene_actions(body: Action, scene_id: str = Path(pattern=ID_PATTERN)) -> JSONResponse:
-        return accepted(controller.scene_action_v2(scene_id, body.action))
+    def scene_actions(
+        body: Action,
+        scene_id: str = Path(pattern=ID_PATTERN),
+        idempotency_key: str | None = Header(default=None),
+    ) -> JSONResponse:
+        return accepted(
+            controller.scene_action_v2(scene_id, body.action, idempotency_key=idempotency_key)
+        )
 
     @v2.get("/replays")
     def replays() -> dict[str, Any]:

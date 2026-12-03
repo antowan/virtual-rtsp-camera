@@ -327,6 +327,7 @@ class SyncMember:
         self.receiver: Connection | None = None
         self.commands: Connection | None = None
         self.restarts = 0
+        self.restart_origin = 0  # restarts counted against the budget start here
         self.last_exit_code: int | None = None
         self.last_progress_ns = 0
         self.deadline_ns = 0
@@ -462,7 +463,10 @@ class SyncMember:
             self.state = "recovering"
         if now < self.retry_at or self.gave_up:
             return
-        if self.group.max_restarts is not None and self.restarts >= self.group.max_restarts:
+        if (
+            self.group.max_restarts is not None
+            and self.restarts - self.restart_origin >= self.group.max_restarts
+        ):
             self.gave_up = True
             self.state = "failed"
             logger.error("%s: exhausted synchronized publisher restart budget", self.name)
@@ -492,10 +496,19 @@ class SyncGroup:
         self.name, self.max_restarts = name, max_restarts
         self.context = mp.get_context("spawn")
         self.epoch_ns = 0
+        # Stopped on request: the supervisor neither ticks nor restarts it.
+        self.held = False
         self.lead = max(source.lead_frames for _, source, _ in sources)
         self.members = [SyncMember(name, source, url, self) for name, source, url in sources]
 
     def start(self, service: Callable[[], None] | None = None) -> None:
+        """Start every member behind one barrier and release them on a new epoch."""
+        self.epoch_ns = 0
+        for member in self.members:
+            # A deliberate start forgets earlier failures and the restart budget.
+            member.last_error, member.gave_up = None, False
+            member.failures, member.retry_at = 0, 0.0
+            member.restart_origin = member.restarts
         try:
             for member in self.members:
                 member.start()
@@ -534,5 +547,6 @@ class SyncGroup:
                 member.stop()
             except SupervisorError as exc:
                 errors.append(str(exc))
+        self.epoch_ns = 0
         if errors:
             raise SupervisorError("; ".join(errors))

@@ -84,11 +84,11 @@ from .supervisor import (
     ApplyError,
     CameraCommand,
     CameraRuntime,
+    ClockCommand,
     ControlCommand,
     EngineCommand,
     LivePublisher,
     ManagedProcess,
-    StreamsCommand,
     Supervisor,
 )
 from .synchronized import SyncMember
@@ -643,7 +643,12 @@ class Controller:
                     "generation": runtime.generation,
                     "pid": runtime.process.pid,
                     "restarts": runtime.process.restarts,
-                    "run_intent": "stopped" if (port, name) in supervisor.held_keys else "running",
+                    "run_intent": (
+                        "stopped"
+                        if (port, name) in supervisor.held_keys
+                        or (isinstance(runtime.process, SyncMember) and runtime.process.group.held)
+                        else "running"
+                    ),
                     **(
                         {
                             "manual_restarts": runtime.process.manual_restarts,
@@ -691,6 +696,7 @@ class Controller:
                     "name": group.name,
                     "members": [member.name for member in group.members],
                     "epoch_ns": group.epoch_ns or None,
+                    "held": group.held,
                     "lead_frames": group.lead,
                     "fps": float(group.members[0].source.rate) if group.members else None,
                     "frame_count": group.members[0].source.frames if group.members else None,
@@ -1833,38 +1839,61 @@ class Controller:
                 raise ControlError(404, "camera_not_found", f"no camera {camera_id!r}")
             if not camera.enabled:
                 raise ControlError(409, "camera_disabled", "enable the camera before acting on it")
-            clock = stack.clock_of(camera)
-            if clock == "scene":
+            if stack.clock_of(camera) == "scene":
                 raise ControlError(
                     409, "scene_action_required", "scene members start and stop with their scene"
                 )
-            if clock == "camera":
-                raise ControlError(
-                    501,
-                    "capability_unavailable",
-                    "acting on a camera with its own clock needs capability scene-actions",
-                )
-            if self.snapshot().get("engine") == "stopped":
-                raise ControlError(
-                    409, "engine_stopped", "start orchestration before acting on a camera"
-                )
-            port = camera.port or self.target_stack.server.rtsp_port
-            keys = tuple((port, camera.stream_path(stream)) for stream in camera.streams)
+            self._require_engine("acting on a camera")
             return self._submit(
                 self._new_operation(kind),
-                StreamsCommand(keys, action),
+                self._clock_command([camera], stack, action),
                 idempotency_key,
                 payload,
             )
 
-    def scene_action_v2(self, scene_id: str, action: str) -> dict[str, Any]:
+    def scene_action_v2(
+        self, scene_id: str, action: str, *, idempotency_key: str | None
+    ) -> dict[str, Any]:
+        """Act on a scene's clock; a dormant scene acts on its one enabled camera."""
         if action not in {"start", "stop", "restart"}:
             raise ControlError(422, "invalid_action", f"unknown scene action {action!r}")
-        if not any(scene.id == scene_id for scene in self._declared_v2().scenes):
-            raise ControlError(404, "scene_not_found", f"no scene {scene_id!r}")
-        raise ControlError(
-            501, "capability_unavailable", "scene actions need capability scene-actions"
-        )
+        kind = f"v2.scene.{action}"
+        payload = {"id": scene_id}
+        with self._mutation:
+            if (reused := self._reuse(idempotency_key, kind, payload)) is not None:
+                return reused
+            stack = self._declared_v2()
+            scene = next((s for s in stack.scenes if s.id == scene_id), None)
+            if scene is None:
+                raise ControlError(404, "scene_not_found", f"no scene {scene_id!r}")
+            members = [c for c in stack.cameras if c.id in scene.cameras and c.enabled]
+            if not members:
+                raise ControlError(
+                    409, "camera_disabled", "enable a camera of the scene before acting on it"
+                )
+            self._require_engine("acting on a scene")
+            command = (
+                ClockCommand((scene.id,), action)
+                if stack.is_active(scene)
+                else self._clock_command(members, stack, action)
+            )
+            return self._submit(self._new_operation(kind), command, idempotency_key, payload)
+
+    def _require_engine(self, doing: str) -> None:
+        if self.snapshot().get("engine") == "stopped":
+            raise ControlError(409, "engine_stopped", f"start orchestration before {doing}")
+
+    def _clock_command(self, cameras: list[CameraV2], stack: StackV2, action: str) -> ClockCommand:
+        """Cameras off any scene clock: their own clocks, else each of their streams."""
+        groups: list[str] = []
+        streams: list[tuple[int, str]] = []
+        for camera in cameras:
+            if stack.clock_of(camera) == "camera":
+                groups.append(camera.id)
+                continue
+            port = camera.port or self.target_stack.server.rtsp_port
+            streams.extend((port, camera.stream_path(stream)) for stream in camera.streams)
+        return ClockCommand(tuple(groups), action, tuple(streams))
 
 
 # -- helpers ----------------------------------------------------------------------
@@ -1973,6 +2002,8 @@ def _camera_state(runtime: CameraRuntime, ready: set[str] | None) -> str:
             return "stopped"
         if process.suspended:
             return "suspended"
+    if isinstance(process, SyncMember) and process.group.held:
+        return "stopped"
     if isinstance(process, LivePublisher) and not process.running:
         return process.state
     if process.running:

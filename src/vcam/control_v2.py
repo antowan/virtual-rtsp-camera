@@ -28,7 +28,15 @@ from .sources import display_source, is_live_source, redact_text
 
 API_VERSIONS = [1, 2]
 #: Per-clock restart (``scene-actions``) and scoped apply ship in later phases.
-CAPABILITIES = ["cameras", "config-plan", "diagnostics", "scenes", "sse", "v2-writes"]
+CAPABILITIES = [
+    "cameras",
+    "config-plan",
+    "diagnostics",
+    "scene-actions",
+    "scenes",
+    "sse",
+    "v2-writes",
+]
 
 STREAM_STATUSES = frozenset(
     {

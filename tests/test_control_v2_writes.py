@@ -15,7 +15,7 @@ from vcam.control_v2 import camera_document, impact, merge_patch, replace_node
 from vcam.model_v2 import StackV2
 from vcam.probe import MediaInfo
 from vcam.reconcile import AdmissionFailed, plan_changes, preflight
-from vcam.supervisor import StreamsCommand, Supervisor
+from vcam.supervisor import ClockCommand, Supervisor
 from vcam.synchronized import CopySource
 
 pytest.importorskip("fastapi")
@@ -110,8 +110,8 @@ def test_status_advertises_writes_and_config_is_v2(tmp_path, monkeypatch) -> Non
     owner = _owner(tmp_path, monkeypatch, DISABLED)
     with _client(owner) as client:
         capabilities = client.get("status").json()["capabilities"]
-        assert {"v2-writes", "config-plan", "diagnostics"} <= set(capabilities)
-        assert "scene-actions" not in capabilities
+        assert {"v2-writes", "config-plan", "diagnostics", "scene-actions"} <= set(capabilities)
+        assert "camera-rejoin" not in capabilities
         config = client.get("config")
         assert config.headers["etag"] == f'"{owner.expected_revision}"'
         body = config.json()
@@ -318,7 +318,12 @@ def test_camera_and_scene_actions_follow_clocks(tmp_path, monkeypatch) -> None:
         "    streams: [{name: main, sensor: c}]\n"
         "  - id: spare\n    enabled: false\n"
         "    sensors: [{id: c, source: spare.mp4}]\n    streams: [{name: main, sensor: c}]\n"
-        "scenes: [{id: lane, cameras: [m1, m2]}]\n"
+        "  - id: loner\n    sensors: [{id: c, source: loner.mp4}]\n"
+        "    streams: [{name: main, sensor: c}]\n"
+        "  - id: idle\n    enabled: false\n"
+        "    sensors: [{id: c, source: idle.mp4}]\n    streams: [{name: main, sensor: c}]\n"
+        "scenes:\n  - {id: lane, cameras: [m1, m2]}\n"
+        "  - {id: duo, cameras: [loner, spare]}\n  - {id: off_air, cameras: [idle]}\n"
     )
     owner = _owner(tmp_path, monkeypatch, text)
     with _client(owner) as client:
@@ -330,18 +335,54 @@ def test_camera_and_scene_actions_follow_clocks(tmp_path, monkeypatch) -> None:
         assert code("cameras/nope/actions") == (404, "camera_not_found")
         assert code("cameras/spare/actions") == (409, "camera_disabled")
         assert code("cameras/m1/actions") == (409, "scene_action_required")
-        assert code("cameras/pair/actions") == (501, "capability_unavailable")
-        assert code("cameras/solo/actions") == (409, "engine_stopped")
-        assert code("scenes/lane/actions") == (501, "capability_unavailable")
+        assert code("cameras/pair/actions") == (409, "engine_stopped")
+        assert code("scenes/lane/actions") == (409, "engine_stopped")
         assert code("scenes/nope/actions") == (404, "scene_not_found")
+        assert code("scenes/off_air/actions") == (409, "camera_disabled")
 
-    calls = []
-    monkeypatch.setattr(
-        owner.supervisor, "_camera_action", lambda key, action: calls.append((key, action)) or {}
-    )
-    command = StreamsCommand(((8554, "solo/main"), (8554, "solo/sub")), "stop")
-    assert owner.supervisor._execute(command) == {"streams": [{}, {}]}
-    assert calls == [((8554, "solo/main"), "stop"), ((8554, "solo/sub"), "stop")]
+        calls: list[tuple[str, object, str]] = []
+        supervisor = owner.supervisor
+        monkeypatch.setattr(
+            supervisor,
+            "_clock_action",
+            lambda name, action: calls.append(("clock", name, action)) or {"clock": name},
+        )
+        monkeypatch.setattr(
+            supervisor,
+            "_camera_action",
+            lambda key, action: calls.append(("stream", key, action)) or {"stream": key[1]},
+        )
+        supervisor.engine_state = "running"
+        owner.tick(supervisor)
+
+        def act(path: str, action: str) -> dict:
+            calls.clear()
+            response = client.post(path, json={"action": action}, headers={"If-Match": ""})
+            return _applied(owner, client, response)["result"]
+
+        # A camera clock restarts alone; a free camera acts on each stream.
+        assert act("cameras/pair/actions", "restart") == {
+            "clocks": [{"clock": "pair"}],
+            "streams": [],
+        }
+        assert calls == [("clock", "pair", "restart")]
+        act("cameras/solo/actions", "stop")
+        assert calls == [
+            ("stream", (8554, "solo/main"), "stop"),
+            ("stream", (8554, "solo/sub"), "stop"),
+        ]
+        # An active scene is one clock; a dormant one acts on its enabled camera.
+        act("scenes/lane/actions", "stop")
+        assert calls == [("clock", "lane", "stop")]
+        act("scenes/duo/actions", "start")
+        assert calls == [("stream", (8554, "loner/main"), "start")]
+
+    command = ClockCommand(("lane",), "restart", ((8554, "solo/main"),))
+    calls.clear()
+    assert supervisor._execute(command) == {
+        "clocks": [{"clock": "lane"}],
+        "streams": [{"stream": "solo/main"}],
+    }
 
 
 def test_preflight_reports_every_rejected_source(tmp_path: Path) -> None:
