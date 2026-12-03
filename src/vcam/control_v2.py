@@ -27,8 +27,8 @@ from .reconcile import CameraKey, ChangePlan, Rejection
 from .sources import display_source, is_live_source, redact_text
 
 API_VERSIONS = [1, 2]
-#: Per-camera rejoin on scene members ships in a later phase.
 CAPABILITIES = [
+    "camera-rejoin",
     "cameras",
     "config-plan",
     "diagnostics",
@@ -196,7 +196,8 @@ class V2Views:
             status = "stopped"
         elif not epoch:
             status = "forming"
-        elif all(s == "running" for s in statuses):
+        elif all(s in {"running", "stopped"} for s in statuses):
+            # Members stopped on request leave the rest of the scene running.
             status = "running"
         else:
             status = "rejoining"

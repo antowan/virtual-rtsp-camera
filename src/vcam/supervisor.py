@@ -668,11 +668,14 @@ class Supervisor:
                 return admission.synchronized[path]
             return admit_source(path)
 
-        return SyncGroup(
+        group = SyncGroup(
             name,
             [(c.name, source(c), self.stack.publish_url(c)) for c in members],
             self.max_restarts,
         )
+        for camera, member in zip(members, group.members, strict=True):
+            member.held = camera_key(self.stack, camera) in self.held_keys
+        return group
 
     def _server_process(self, instance: ServerInstance) -> ManagedProcess:
         def write_config() -> None:
@@ -1052,9 +1055,7 @@ class Supervisor:
             raise LookupError(f"camera {key[1]!r} on port {key[0]} is not being served")
         process = runtime.process
         if isinstance(process, SyncMember):
-            raise SupervisorError(
-                "synchronized cameras start and stop with their group; use an engine action"
-            )
+            return self._member_action(key, runtime, process, action)
         if action in {"stop", "restart"}:
             process.held = True
             self.held_keys.add(key)
@@ -1073,6 +1074,26 @@ class Supervisor:
                 process.state = "waiting-for-source"
             if not process.start():
                 raise SupervisorError(f"camera {key[1]!r} on port {key[0]} failed to start")
+        return {"camera": {"port": key[0], "name": key[1]}, "state": self._camera_state(runtime)}
+
+    def _member_action(
+        self, key: CameraKey, runtime: CameraRuntime, member: SyncMember, action: str
+    ) -> dict[str, Any]:
+        """Stop one member of a running clock, or rejoin it on the clock's epoch.
+
+        The rest of the clock keeps playing. A member started while its clock
+        is stopped starts with the clock.
+        """
+        if action in {"stop", "restart"}:
+            member.held = True
+            self.held_keys.add(key)
+            member.stop()
+        if action in {"start", "restart"}:
+            member.held = False
+            self.held_keys.discard(key)
+            group = member.group
+            if group.epoch_ns and not group.held and not member.running:
+                member.rejoin()
         return {"camera": {"port": key[0], "name": key[1]}, "state": self._camera_state(runtime)}
 
     def _clock_action(self, name: str, action: str) -> dict[str, Any]:
@@ -1389,7 +1410,7 @@ class Supervisor:
             return "stopped"
         if isinstance(process, ManagedProcess) and process.held:
             return "stopped"
-        if isinstance(process, SyncMember) and process.group.held:
+        if isinstance(process, SyncMember) and (process.held or process.group.held):
             return "stopped"
         if isinstance(process, ManagedProcess) and process.suspended:
             return "suspended"

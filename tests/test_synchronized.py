@@ -380,12 +380,12 @@ def test_clock_actions_restart_one_clock_and_hold_it(
     assert supervisor.held_groups == set()
 
 
-def test_scoped_apply_reforms_only_the_changed_clock(
-    clip: Path, tmp_path: Path, monkeypatch
-) -> None:
+def _fake_engine(tmp_path: Path, monkeypatch) -> tuple[list[str], list[tuple[str, str]], Path]:
+    """Fake publishers and MediaMTX: returns the start/stop log, path calls and a binary.
+
+    A member runs from its start until its stop; the watchdog never fires.
+    """
     from vcam import supervisor as supervisor_module
-    from vcam.models import ReplaySpec
-    from vcam.reconcile import plan_changes
 
     log: list[str] = []
     paths: list[tuple[str, str]] = []
@@ -404,6 +404,10 @@ def test_scoped_apply_reforms_only_the_changed_clock(
         log.append(member.name)
         member.ready = True
 
+    def stop(member: SyncMember, timeout: float = 1.0) -> None:
+        log.append(f"-{member.name}")
+        member.ready = False
+
     def managed_start(process: ManagedProcess) -> bool:
         if process.before_start is not None:
             process.before_start()
@@ -411,15 +415,28 @@ def test_scoped_apply_reforms_only_the_changed_clock(
         return True
 
     monkeypatch.setattr(SyncMember, "start", start)
-    monkeypatch.setattr(SyncMember, "stop", lambda m: log.append(f"-{m.name}"))
+    monkeypatch.setattr(SyncMember, "stop", stop)
     monkeypatch.setattr(SyncMember, "release", lambda m: None)
     monkeypatch.setattr(SyncMember, "drain", lambda m: None)
-    monkeypatch.setattr(SyncMember, "running", property(lambda self: True))
+    monkeypatch.setattr(SyncMember, "running", property(lambda self: self.ready))
     monkeypatch.setattr(SyncMember, "tick", lambda m, now: None)  # fakes make no progress
     monkeypatch.setattr(ManagedProcess, "start", managed_start)
     monkeypatch.setattr(ManagedProcess, "stop", lambda p, timeout=5.0: log.append(f"-{p.name}"))
     monkeypatch.setattr(supervisor_module, "MediaMTXClient", Paths)
     monkeypatch.setattr(supervisor_module, "_wait_for_port", lambda *a, **k: True)
+    binary = tmp_path / "mediamtx"
+    binary.write_text("#!/bin/sh\n")
+    binary.chmod(0o755)
+    return log, paths, binary
+
+
+def test_scoped_apply_reforms_only_the_changed_clock(
+    clip: Path, tmp_path: Path, monkeypatch
+) -> None:
+    from vcam.models import ReplaySpec
+    from vcam.reconcile import plan_changes
+
+    log, paths, binary = _fake_engine(tmp_path, monkeypatch)
     capture = tmp_path / "capture.pcap"
     capture.write_bytes(b"")
     other = tmp_path / "other.mp4"
@@ -433,9 +450,6 @@ def test_scoped_apply_reforms_only_the_changed_clock(
         replays = [ReplaySpec(name="r", source=capture, port=8700, speed=speed)]
         return CameraStack(cameras=cameras, replays=replays)
 
-    binary = tmp_path / "mediamtx"
-    binary.write_text("#!/bin/sh\n")
-    binary.chmod(0o755)
     supervisor = Supervisor(stack(["a", "b"]), binary, work_dir=tmp_path / "w", verify=False)
     supervisor.prepare()
     assert supervisor._start_engine()
@@ -492,6 +506,60 @@ def test_scoped_apply_reforms_only_the_changed_clock(
     with pytest.raises(SupervisorError, match="full apply"):
         supervisor._apply(moved, full=False)
     assert supervisor._apply(moved, full=True)["mode"] == "full"
+    supervisor._engine_stop()
+
+
+def test_member_actions_leave_and_rejoin_the_running_epoch(
+    clip: Path, tmp_path: Path, monkeypatch
+) -> None:
+    real_tick = SyncMember.tick
+    log, _, binary = _fake_engine(tmp_path, monkeypatch)
+    supervisor = Supervisor(sync_stack(clip), binary, work_dir=tmp_path / "w", verify=False)
+    supervisor.prepare()
+    assert supervisor._start_engine()
+    scene = supervisor.sync_groups[0]
+    epoch = scene.epoch_ns
+    a, b = scene.members
+    key = (8554, "a")
+
+    # Stopping a member leaves the scene playing on its epoch; the watchdog
+    # leaves the held member alone.
+    log.clear()
+    stopped = supervisor._camera_action(key, "stop")
+    assert stopped["state"] == "stopped" and log == ["-a"]
+    assert a.held and key in supervisor.held_keys and scene.epoch_ns == epoch
+    real_tick(a, time.monotonic())
+    assert log == ["-a"]
+
+    # Starting it rejoins the same epoch as a new generation, which targets
+    # the next IDR on the running timeline instead of frame 0.
+    log.clear()
+    generation = a.restarts
+    supervisor._camera_action(key, "start")
+    assert log == ["a"] and not a.held and key not in supervisor.held_keys
+    assert a.restarts == generation + 1 == a.restart_origin and scene.epoch_ns == epoch
+    log.clear()
+    supervisor._camera_action(key, "start")
+    assert log == []  # already playing
+
+    # A held member stays stopped when its clock or the engine restarts.
+    supervisor._camera_action(key, "stop")
+    log.clear()
+    supervisor._clock_action("scene", "restart")
+    assert log == ["-a", "-b", "b"] and scene.epoch_ns != epoch
+    supervisor._engine_action("restart")
+    restarted = supervisor.sync_groups[0]
+    assert restarted.members[0].held and not restarted.members[1].held
+    assert supervisor._camera_state(supervisor.runtime_for(key)) == "stopped"
+
+    # Starting a member of a stopped clock marks it to start with the clock.
+    supervisor._clock_action("scene", "stop")
+    log.clear()
+    assert supervisor._camera_action(key, "start")["state"] == "stopped"
+    assert log == [] and not restarted.members[0].held
+    supervisor._clock_action("scene", "start")
+    assert log == ["a", "b"]
+    assert b is not restarted.members[1]
     supervisor._engine_stop()
 
 

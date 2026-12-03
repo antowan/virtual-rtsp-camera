@@ -340,6 +340,9 @@ class SyncMember:
         self.last_error: str | None = None
         self.global_frame: int | None = None
         self.skips = 0
+        # Stopped on request: neither restarted by the watchdog nor started
+        # with its clock until started again.
+        self.held = False
 
     @property
     def running(self) -> bool:
@@ -441,7 +444,23 @@ class SyncMember:
             self.commands = None
         self.state = "stopped"
 
+    def rejoin(self) -> None:
+        """Start again on the clock's running epoch, from its next IDR.
+
+        A non-zero generation makes the publisher target a future access
+        point instead of frame 0. A deliberate start forgets earlier failures
+        and the restart budget.
+        """
+        self.held = False
+        self.last_error, self.gave_up = None, False
+        self.failures, self.retry_at = 0, 0.0
+        self.restarts += 1
+        self.restart_origin = self.restarts
+        self.start()
+
     def tick(self, now: float) -> None:
+        if self.held:
+            return
         self.drain()
         now_ns = time.monotonic_ns()
         if self.running:
@@ -485,6 +504,7 @@ class SyncMember:
             "last_error": self.last_error,
             "gop_skips": self.skips,
             "gave_up": self.gave_up,
+            "held": self.held,
         }
 
 
@@ -502,36 +522,40 @@ class SyncGroup:
         self.members = [SyncMember(name, source, url, self) for name, source, url in sources]
 
     def start(self, service: Callable[[], None] | None = None) -> None:
-        """Start every member behind one barrier and release them on a new epoch."""
+        """Start every member behind one barrier and release them on a new epoch.
+
+        Held members stay stopped; they rejoin the epoch when started.
+        """
         self.epoch_ns = 0
-        for member in self.members:
+        active = [member for member in self.members if not member.held]
+        for member in active:
             # A deliberate start forgets earlier failures and the restart budget.
             member.last_error, member.gave_up = None, False
             member.failures, member.retry_at = 0, 0.0
             member.restart_origin = member.restarts
         try:
-            for member in self.members:
+            for member in active:
                 member.start()
             deadline = time.monotonic() + 15
             while True:
                 if service is not None:
                     service()
-                for member in self.members:
+                for member in active:
                     member.drain()
                     if not member.running or member.last_error is not None:
                         raise SupervisorError(
                             f"sync_group {self.name}: {member.name} failed startup: "
                             f"{member.last_error or 'publisher exited'}"
                         )
-                if all(member.ready for member in self.members):
+                if all(member.ready for member in active):
                     break
                 if time.monotonic() > deadline:
                     raise SupervisorError(f"sync_group {self.name}: publisher barrier timed out")
                 time.sleep(0.01)
             self.epoch_ns = time.monotonic_ns() + 1_000_000_000
-            for member in self.members:
+            for member in active:
                 member.release()
-            logger.info("sync_group %s: started %s publishers", self.name, len(self.members))
+            logger.info("sync_group %s: started %s publishers", self.name, len(active))
         except BaseException:
             self.stop()
             raise
