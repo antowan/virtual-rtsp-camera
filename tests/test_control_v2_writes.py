@@ -113,7 +113,7 @@ def test_status_advertises_writes_and_config_is_v2(tmp_path, monkeypatch) -> Non
         assert {"v2-writes", "config-plan", "diagnostics", "scene-actions", "scoped-apply"} <= set(
             capabilities
         )
-        assert "camera-rejoin" not in capabilities
+        assert "camera-rejoin" in capabilities
         config = client.get("config")
         assert config.headers["etag"] == f'"{owner.expected_revision}"'
         body = config.json()
@@ -338,7 +338,7 @@ def test_camera_and_scene_actions_follow_clocks(tmp_path, monkeypatch) -> None:
 
         assert code("cameras/nope/actions") == (404, "camera_not_found")
         assert code("cameras/spare/actions") == (409, "camera_disabled")
-        assert code("cameras/m1/actions") == (409, "scene_action_required")
+        assert code("cameras/m1/actions") == (409, "engine_stopped")
         assert code("cameras/pair/actions") == (409, "engine_stopped")
         assert code("scenes/lane/actions") == (409, "engine_stopped")
         assert code("scenes/nope/actions") == (404, "scene_not_found")
@@ -375,6 +375,9 @@ def test_camera_and_scene_actions_follow_clocks(tmp_path, monkeypatch) -> None:
             ("stream", (8554, "solo/main"), "stop"),
             ("stream", (8554, "solo/sub"), "stop"),
         ]
+        # A scene member acts on its own streams, which rejoin the scene's epoch.
+        act("cameras/m1/actions", "restart")
+        assert calls == [("stream", (8554, "m1/main"), "restart")]
         # An active scene is one clock; a dormant one acts on its enabled camera.
         act("scenes/lane/actions", "stop")
         assert calls == [("clock", "lane", "stop")]

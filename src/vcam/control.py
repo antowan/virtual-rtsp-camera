@@ -652,7 +652,10 @@ class Controller:
                     "run_intent": (
                         "stopped"
                         if (port, name) in supervisor.held_keys
-                        or (isinstance(runtime.process, SyncMember) and runtime.process.group.held)
+                        or (
+                            isinstance(runtime.process, SyncMember)
+                            and (runtime.process.held or runtime.process.group.held)
+                        )
                         else "running"
                     ),
                     **(
@@ -1838,10 +1841,7 @@ class Controller:
                 raise ControlError(404, "camera_not_found", f"no camera {camera_id!r}")
             if not camera.enabled:
                 raise ControlError(409, "camera_disabled", "enable the camera before acting on it")
-            if stack.clock_of(camera) == "scene":
-                raise ControlError(
-                    409, "scene_action_required", "scene members start and stop with their scene"
-                )
+            # A scene member acts on its own streams; the scene keeps its epoch.
             self._require_engine("acting on a camera")
             return self._submit(
                 self._new_operation(kind),
@@ -1883,7 +1883,10 @@ class Controller:
             raise ControlError(409, "engine_stopped", f"start orchestration before {doing}")
 
     def _clock_command(self, cameras: list[CameraV2], stack: StackV2, action: str) -> ClockCommand:
-        """Cameras off any scene clock: their own clocks, else each of their streams."""
+        """A camera with its own clock acts on that clock; others act on each stream.
+
+        Streams of a scene member leave and rejoin the scene's running epoch.
+        """
         groups: list[str] = []
         streams: list[tuple[int, str]] = []
         for camera in cameras:
@@ -2001,7 +2004,7 @@ def _camera_state(runtime: CameraRuntime, ready: set[str] | None) -> str:
             return "stopped"
         if process.suspended:
             return "suspended"
-    if isinstance(process, SyncMember) and process.group.held:
+    if isinstance(process, SyncMember) and (process.held or process.group.held):
         return "stopped"
     if isinstance(process, LivePublisher) and not process.running:
         return process.state

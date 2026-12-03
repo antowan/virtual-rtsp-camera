@@ -1,11 +1,12 @@
 # Camera model (v2)
 
-> **Status: phase 1 and scoped apply (2a) shipped, the rest proposed.** The
+> **Status: phase 1, scoped apply (2a) and rejoin (2b) shipped, the rest proposed.** The
 > engine serves `version: 2` files, including cameras with several sensors and
 > streams, camera clocks and pre-encoded renditions. `vcam config migrate`
 > converts v1 files. `/api/v2` reads and changes cameras and scenes, with plans,
-> admission reason codes and events, starts, stops or restarts one clock, and
-> applies changes by restarting only what they affect (see [Phases](#phases)). Everything else here is the
+> admission reason codes and events, starts, stops or restarts one clock or one
+> scene member, and applies changes by restarting only what they affect (see
+> [Phases](#phases)). Everything else here is the
 > target contract for the engine refactor and for clients such as the web UI. v1 configurations keep loading; see
 > [Migration from v1](#migration-from-v1).
 
@@ -208,16 +209,20 @@ transcoding.
 source or pre-encoded renditions. Transcoded renditions and image effects on
 synchronized sensors need the synchronized transcoding worker (phase 4).
 
-**Actions and recovery (target).** Starting, stopping or restarting one camera
-in a scene keeps the scene epoch, and the camera rejoins at its next IDR.
-Changing a scene's membership or a member's media re-forms the scene: every
-member restarts with a new epoch. Until per-camera rejoin ships, a camera action
-on a scene member returns `409 scene_action_required` and clients act on the scene.
+**Actions and recovery.** With capability `camera-rejoin`, starting, stopping or
+restarting one camera in a scene keeps the scene epoch: the rest of the scene
+keeps playing, and the camera rejoins the running timeline at its next IDR. A
+stopped member stays stopped, across scene and engine restarts and
+configuration changes that keep it, until it is started again; starting a
+member of a stopped scene marks it to start with the scene. Changing a scene's
+membership or a member's media re-forms the scene: every member restarts with
+a new epoch. Without `camera-rejoin`, a camera action on a scene member returns
+`409 scene_action_required` and clients act on the scene.
 
 Scene actions, and camera actions on a camera with its own clock, act on that
 one clock; every other camera, scene and server keeps playing. `stop` stops
 every stream on the clock. `start` starts them behind one barrier and releases
-them on a new epoch, and `restart` does both. A start or restart holds other
+them on a new epoch, except members stopped on request, and `restart` does both. A start or restart holds other
 control requests until the clock's streams line up (up to about 16 s). A
 stopped clock stays stopped, across engine restarts and configuration changes
 that keep it, until it is started again; changing its membership does not
@@ -549,8 +554,8 @@ A replay member is reported as `{"replay": id, "status": …}`.
 
 Scene `status`, first match wins: `dormant` (fewer than two enabled members),
 `failed` (any member failed), `stopped` (every member stopped or suspended),
-`forming` (no epoch yet), `running` (every member running), otherwise
-`rejoining`.
+`forming` (no epoch yet), `running` (every member running or stopped on
+request), otherwise `rejoining`.
 
 ### Errors
 
@@ -558,7 +563,7 @@ Scene `status`, first match wins: `dormant` (fewer than two enabled members),
 | --- | --- | --- |
 | 404 | `camera_not_found`, `scene_not_found`, `replay_not_found` | Unknown ID |
 | 409 | `disruption_required` | Disruptive plan without `allow_disruption=true` |
-| 409 | `scene_action_required` | Per-camera action on a scene member before rejoin ships |
+| 409 | `scene_action_required` | Per-camera action on a scene member, on an engine without `camera-rejoin` |
 | 409 | `path_in_use`, `listener_unavailable`, `id_in_use` | Address or ID conflict |
 | 409 | `config_version_mismatch` | v1 `/config/plan` given a v1 document while the file is v2 |
 | 412 / 428 | `revision_mismatch` / `precondition_required` | Stale or missing `If-Match` |
@@ -672,9 +677,10 @@ remove them.
      report `engine_restart`, `reformed_sync_groups`, `restarted` and
      `replays`; `reset_sync_groups` and `restart_replays` list only what
      restarts.
-   - **2b. Rejoin.** Per-camera actions on scene members (capability
-     `camera-rejoin`): a camera leaves and rejoins its scene's running epoch at
-     the next IDR.
+   - **2b. Rejoin** (capability `camera-rejoin`). Camera actions on scene
+     members stop that camera alone or rejoin it on the scene's running epoch
+     at its next IDR; a stopped member stays stopped until started. A scene
+     with members stopped on request reports `running`.
    - **2c. Shared sensor pipeline.** One decode per sensor and one session per
      distinct upstream URL, with several outputs (capability
      `shared-pipeline`). Measure CPU and upstream sessions on a realistic

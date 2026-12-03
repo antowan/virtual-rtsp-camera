@@ -747,7 +747,9 @@ def test_api_v2_writes_cameras_and_scenes_on_a_running_engine(tmp_path: Path) ->
 
             wait_until(ready, timeout=60)
             capabilities = client.request("GET", "status")["capabilities"]
-            assert {"v2-writes", "scene-actions", "scoped-apply"} <= set(capabilities)
+            assert {"v2-writes", "scene-actions", "scoped-apply", "camera-rejoin"} <= set(
+                capabilities
+            )
 
             def camera_status(camera_id: str) -> str:
                 return client.request("GET", f"cameras/{camera_id}")["camera"]["state"]["status"]
@@ -813,15 +815,25 @@ def test_api_v2_writes_cameras_and_scenes_on_a_running_engine(tmp_path: Path) ->
             for path in ("gate/main", "gate/sub", "gate/ir", "door/main", "lobby/main"):
                 assert decodes(path)["codec_name"] == "h264", path
 
-            # Scene members follow the scene's clock, which acts without the
-            # rest of the engine; free cameras act alone.
-            refused = rejected("POST", "cameras/door/actions", {"action": "restart"})
-            assert refused.status == 409 and refused.code == "scene_action_required"
+            # A scene member leaves and rejoins the running scene alone: gate
+            # keeps playing and the scene keeps its epoch.
+            def door_action(action: str) -> Callable[[], None]:
+                return lambda: apply("POST", "cameras/door/actions", {"action": action})
 
+            epoch = formed["epoch_ns"]
+            keeps_playing("gate/main", door_action("stop"))
+            wait_until(lambda: camera_status("door") == "stopped", timeout=30)
+            assert entrance()["status"] == "running" and entrance()["epoch_ns"] == epoch
+            keeps_playing("gate/main", door_action("start"))
+            wait_until(lambda: camera_status("door") == "running", timeout=60)
+            assert entrance()["status"] == "running" and entrance()["epoch_ns"] == epoch
+            assert decodes("door/main")["codec_name"] == "h264"
+
+            # The scene's clock acts without the rest of the engine; free
+            # cameras act alone.
             def scene_action(action: str) -> Callable[[], None]:
                 return lambda: apply("POST", "scenes/entrance/actions", {"action": action})
 
-            epoch = formed["epoch_ns"]
             keeps_playing("lobby/main", scene_action("stop"))
             assert entrance()["status"] == "stopped"
             assert camera_status("gate") == camera_status("door") == "stopped"
