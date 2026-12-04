@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from .errors import ProbeError, SupervisorError
-from .ffmpeg import build_publish_command, effective_mode
+from .ffmpeg import build_sensor_command, effective_mode
 from .mediamtx import (
     UDP_BLOCK_SIZE,
     MediaMTXAPIError,
@@ -223,10 +223,14 @@ class LivePublisher(ManagedProcess):
         ffprobe: str,
         log_level: str,
         max_restarts: int | None,
+        outputs: list[tuple[CameraSpec, str]] | None = None,
+        name: str | None = None,
     ) -> None:
-        super().__init__(name=camera.name, command=[], kind="publisher")
+        super().__init__(name=name or camera.name, command=[], kind="publisher")
         self.camera = camera
         self.target_url = target_url
+        #: Every stream this upstream session publishes; one unless a sensor is shared.
+        self.outputs = outputs or [(camera, target_url)]
         self.ffmpeg = ffmpeg
         self.ffprobe = ffprobe
         self.log_level = log_level
@@ -321,9 +325,8 @@ class LivePublisher(ManagedProcess):
                     self.restarts += 1
                 if not outage and not planned:
                     self.failed_restarts += 1
-            self.command = build_publish_command(
-                self.camera,
-                self.target_url,
+            self.command = build_sensor_command(
+                self.outputs,
                 info=self.info,
                 ffmpeg=self.ffmpeg,
                 log_level=self.log_level,
@@ -635,9 +638,12 @@ class Supervisor:
             self.sync_groups.append(group)
             sync_members.update({member.name: member for member in group.members})
 
+        shared: dict[str, ManagedProcess] = {}
         for instance in self.instances:
             for camera in instance.cameras:
-                self.runtimes.append(self._build_runtime(camera, instance, sync_members, admission))
+                self.runtimes.append(
+                    self._build_runtime(camera, instance, sync_members, admission, shared)
+                )
 
         self.replays = [self._build_replay(replay) for replay in replays]
 
@@ -699,39 +705,34 @@ class Supervisor:
         instance: ServerInstance,
         sync_members: dict[str, SyncMember],
         admission: MediaAdmission | None = None,
+        shared: dict[str, ManagedProcess] | None = None,
     ) -> CameraRuntime:
+        """Build one camera's runtime.
+
+        The cameras of a shared sensor reuse the publisher ``shared`` holds for
+        it, which is built for all of the sensor's enabled cameras on first use.
+        """
         info = None
         if not camera.is_live:
             info = admission.media.get(Path(camera.source)) if admission else None
             if info is None:
                 info = try_probe(camera.source, ffprobe=self.ffprobe)
+        reused = False
         if camera.sync_group is not None:
             mode = StreamMode.COPY
             publisher: ManagedProcess | SyncMember = sync_members[camera.name]
         else:
             mode = effective_mode(camera, info)
-            publisher = (
-                LivePublisher(
-                    camera,
-                    self.stack.publish_url(camera),
-                    ffmpeg=self.ffmpeg,
-                    ffprobe=self.ffprobe,
-                    log_level=self.ffmpeg_log_level,
-                    max_restarts=self.max_restarts,
-                )
-                if camera.is_live
-                else ManagedProcess(
-                    name=camera.name,
-                    kind="publisher",
-                    command=build_publish_command(
-                        camera,
-                        self.stack.publish_url(camera),
-                        info=info,
-                        ffmpeg=self.ffmpeg,
-                        log_level=self.ffmpeg_log_level,
-                    ),
-                )
-            )
+            cache = shared if shared is not None else {}
+            if camera.sensor is not None and camera.sensor in cache:
+                publisher, reused = cache[camera.sensor], True
+            else:
+                members = [camera]
+                if camera.sensor is not None:
+                    members = [c for c in self.stack.enabled_cameras if c.sensor == camera.sensor]
+                    cache[camera.sensor] = publisher = self._publisher(members, info)
+                else:
+                    publisher = self._publisher(members, info)
         runtime = CameraRuntime(
             camera=camera,
             instance=instance,
@@ -741,9 +742,33 @@ class Supervisor:
             read_url_with_credentials=self.stack.read_url(camera),
             process=publisher,
         )
-        if camera.simulation.mode is SimulationMode.FLAKY:
+        if camera.simulation.mode is SimulationMode.FLAKY and not reused:
             runtime.scheduler = SimulationScheduler(runtime, camera.simulation, time.monotonic())
         return runtime
+
+    def _publisher(self, cameras: list[CameraSpec], info: MediaInfo | None) -> ManagedProcess:
+        """One ffmpeg publishing ``cameras``: one camera, or every stream of a sensor."""
+        outputs = [(camera, self.stack.publish_url(camera)) for camera in cameras]
+        first = cameras[0]
+        name = first.name if len(cameras) == 1 else f"sensor {first.sensor}"
+        if first.is_live:
+            return LivePublisher(
+                first,
+                outputs[0][1],
+                ffmpeg=self.ffmpeg,
+                ffprobe=self.ffprobe,
+                log_level=self.ffmpeg_log_level,
+                max_restarts=self.max_restarts,
+                outputs=outputs,
+                name=name,
+            )
+        return ManagedProcess(
+            name=name,
+            kind="publisher",
+            command=build_sensor_command(
+                outputs, info=info, ffmpeg=self.ffmpeg, log_level=self.ffmpeg_log_level
+            ),
+        )
 
     def run(self) -> int:
         """Start everything and block until interrupted. Returns an exit code."""
@@ -789,13 +814,12 @@ class Supervisor:
 
         if self._stop.is_set():
             return False
-        for runtime in self.runtimes:
-            if isinstance(runtime.process, ManagedProcess):
-                if camera_key(self.stack, runtime.camera) in self.held_keys:
-                    runtime.process.held = True
-                    continue
-                if not runtime.process.start() and strict:
-                    raise SupervisorError(f"could not start camera {runtime.camera.name}")
+        for process, runtimes in self._publishers():
+            if any(camera_key(self.stack, r.camera) in self.held_keys for r in runtimes):
+                process.held = True
+                continue
+            if not process.start() and strict:
+                raise SupervisorError(f"could not start camera {runtimes[0].camera.name}")
         for group in self.sync_groups:
             if group.name in self.held_groups:
                 group.held = True
@@ -898,13 +922,18 @@ class Supervisor:
     def _all_processes(self) -> list[ManagedProcess]:
         return [
             *self.servers,
-            *(
-                runtime.process
-                for runtime in self.runtimes
-                if isinstance(runtime.process, ManagedProcess)
-            ),
+            *(process for process, _ in self._publishers()),
             *(replay.process for replay in self.replays),
         ]
+
+    def _publishers(self) -> list[tuple[ManagedProcess, list[CameraRuntime]]]:
+        """Each ffmpeg publisher once, with the runtimes it publishes (several for a sensor)."""
+        publishers: dict[int, tuple[ManagedProcess, list[CameraRuntime]]] = {}
+        for runtime in self.runtimes:
+            if isinstance(runtime.process, ManagedProcess):
+                entry = publishers.setdefault(id(runtime.process), (runtime.process, []))
+                entry[1].append(runtime)
+        return list(publishers.values())
 
     def shutdown(self) -> None:
         """Stop every owned child for good: the daemon is exiting."""
@@ -920,11 +949,7 @@ class Supervisor:
     def _stop_all(self) -> None:
         actions = [
             *(replay.process.stop for replay in self.replays),
-            *(
-                runtime.process.stop
-                for runtime in self.runtimes
-                if isinstance(runtime.process, ManagedProcess)
-            ),
+            *(process.stop for process, _ in self._publishers()),
             *(group.stop for group in self.sync_groups),
             *(server.stop for server in self.servers),
         ]
@@ -991,10 +1016,20 @@ class Supervisor:
         if isinstance(command, CameraCommand):
             return self._camera_action(command.key, command.action)
         if isinstance(command, ClockCommand):
-            return {
-                "clocks": [self._clock_action(name, command.action) for name in command.groups],
-                "streams": [self._camera_action(k, command.action) for k in command.streams],
-            }
+            clocks = [self._clock_action(name, command.action) for name in command.groups]
+            streams: list[dict[str, Any]] = []
+            acted: set[int] = set()
+            for key in command.streams:
+                runtime = self.runtime_for(key)
+                if runtime is not None and id(runtime.process) in acted:
+                    # The stream's shared sensor was already acted on, with it.
+                    state = self._camera_state(runtime)
+                    streams.append({"camera": {"port": key[0], "name": key[1]}, "state": state})
+                    continue
+                streams.append(self._camera_action(key, command.action))
+                if (runtime := self.runtime_for(key)) is not None:
+                    acted.add(id(runtime.process))
+            return {"clocks": clocks, "streams": streams}
         if command.before_apply is not None:
             command.before_apply()
         if command.renamed and command.renamed[0] in self.held_keys:
@@ -1049,20 +1084,27 @@ class Supervisor:
                 if new_instance:
                     planned = plan_instances(self.stack, existing=self.instances)
                     self._start_instance(next(i for i in planned if i.rtsp_port == key[0]))
-                self._add_camera(camera, key, declare_path=not new_instance)
+                if camera.sensor is None:
+                    self._add_camera(camera, key, declare_path=not new_instance)
+                else:
+                    self._add_sensor(camera.sensor, declare=lambda _: not new_instance)
                 runtime = self.runtime_for(key)
         if runtime is None:
             raise LookupError(f"camera {key[1]!r} on port {key[0]} is not being served")
         process = runtime.process
         if isinstance(process, SyncMember):
             return self._member_action(key, runtime, process, action)
+        # A shared sensor's streams come from one ffmpeg: they stop and start together.
+        keys = {
+            (r.instance.rtsp_port, r.camera.name) for r in self.runtimes if r.process is process
+        }
         if action in {"stop", "restart"}:
             process.held = True
-            self.held_keys.add(key)
+            self.held_keys |= keys
             process.stop()
         if action in {"start", "restart"}:
             process.held = False
-            self.held_keys.discard(key)
+            self.held_keys -= keys
             process.gave_up = False
             process.restart_budget_origin = process.restarts
             if action == "restart":
@@ -1191,9 +1233,12 @@ class Supervisor:
                     self._remove_camera(key, keep_path=key in desired)
                 except (MediaMTXAPIError, OSError, SupervisorError) as exc:
                     failures[f"{key[1]}@{key[0]}"] = str(exc)
-        for key in (*plan.removed, *plan.updated):
+        # Streams restarting with their shared sensor keep their paths.
+        siblings = tuple(key for key in plan.restarted if current[key].sync_group is None)
+        kept.update(siblings)
+        for key in (*plan.removed, *plan.updated, *siblings):
             try:
-                self._remove_camera(key, keep_path=key in plan.updated)
+                self._remove_camera(key, keep_path=key in kept)
             except (MediaMTXAPIError, OSError, SupervisorError) as exc:
                 failures[f"{key[1]}@{key[0]}"] = str(exc)
         replaced = {*plan.replays_removed, *plan.replays_updated}
@@ -1212,18 +1257,38 @@ class Supervisor:
             except (OSError, SupervisorError) as exc:
                 for camera in instance.cameras:
                     failures[f"{camera.name}@{instance.rtsp_port}"] = str(exc)
-        for key in (*plan.updated, *plan.added):
+
+        def declare(key: CameraKey) -> bool:
+            # Retained paths and paths of a freshly started server (written
+            # into its config) already exist; only new paths on a running
+            # server are declared through the API.
+            return key not in kept and key[0] not in new_ports
+
+        sensors: set[str] = set()
+        for key in (*plan.updated, *plan.added, *siblings):
             label = f"{key[1]}@{key[0]}"
             if label in failures or current[key].sync_group is not None:
                 continue  # A synchronized camera joins with its clock below.
+            if (sensor := current[key].sensor) is not None:
+                sensors.add(sensor)
+                continue  # A shared sensor starts once, with all its streams, below.
             try:
-                # Retained paths and paths of a freshly started server (written
-                # into its config) already exist; only new paths on a running
-                # server are declared through the API.
-                declare = key not in kept and key[0] not in new_ports
-                self._add_camera(current[key], key, declare_path=declare, admission=admission)
+                self._add_camera(current[key], key, declare_path=declare(key), admission=admission)
             except (MediaMTXAPIError, OSError, SupervisorError) as exc:
                 failures[label] = str(exc)
+        for sensor in sorted(sensors):
+            labels = [
+                f"{c.name}@{stack.effective_port(c)}"
+                for c in stack.enabled_cameras
+                if c.sensor == sensor
+            ]
+            if any(label in failures for label in labels):
+                continue
+            try:
+                self._add_sensor(sensor, declare=declare, admission=admission)
+            except (MediaMTXAPIError, OSError, SupervisorError) as exc:
+                for label in labels:
+                    failures[label] = str(exc)
         for name in plan.reformed:
             members = [c for c in stack.enabled_cameras if c.sync_group == name]
             labels = [f"{c.name}@{stack.effective_port(c)}" for c in members]
@@ -1335,6 +1400,56 @@ class Supervisor:
                 raise SupervisorError(f"camera {key[1]!r} on port {key[0]} failed to start")
         instance.cameras.append(camera)
         self.runtimes.append(runtime)
+
+    def _add_sensor(
+        self,
+        sensor: str,
+        *,
+        declare: Callable[[CameraKey], bool],
+        admission: MediaAdmission | None = None,
+    ) -> None:
+        """Serve every enabled stream of a shared sensor from one new ffmpeg.
+
+        ``declare`` says which paths are new on a running server. Streams of
+        the sensor still served by an older ffmpeg move to the new one.
+        """
+        cameras = [c for c in self.stack.enabled_cameras if c.sensor == sensor]
+        keys = [camera_key(self.stack, c) for c in cameras]
+        port = keys[0][0]
+        instance = self._instance_for(port)
+        if instance is None:
+            raise SupervisorError(f"no MediaMTX instance serves port {port}")
+        moved = {key for key in keys if self.runtime_for(key) is not None}
+        for key in moved:
+            self._remove_camera(key, keep_path=True)
+        shared: dict[str, ManagedProcess] = {}
+        runtimes = [self._build_runtime(c, instance, {}, admission, shared) for c in cameras]
+        client = MediaMTXClient(instance.api_url)
+        for camera, key in zip(cameras, keys, strict=True):
+            if key not in moved and declare(key):
+                client.add_path(camera.path_suffix())
+        process = runtimes[0].process
+        assert isinstance(process, ManagedProcess)
+        if any(key in self.held_keys for key in keys):
+            self.held_keys.update(keys)
+            process.held = True
+        elif not process.start():
+            process.stop()
+            if (
+                not instance.cameras
+                and not instance.ingest
+                and not any(
+                    c.sensor != sensor and self.stack.effective_port(c) == port
+                    for c in self.stack.enabled_cameras
+                )
+            ):
+                self._stop_instance(instance)
+            else:
+                for camera in cameras:
+                    client.delete_path(camera.path_suffix())
+            raise SupervisorError(f"sensor {sensor!r} on port {port} failed to start")
+        instance.cameras.extend(cameras)
+        self.runtimes.extend(runtimes)
 
     def _remove_camera(self, key: CameraKey, *, keep_path: bool) -> None:
         runtime = self.runtime_for(key)

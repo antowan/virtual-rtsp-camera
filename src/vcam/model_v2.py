@@ -501,11 +501,13 @@ def _sync_group(stack: StackV2, camera: CameraV2) -> str | None:
 
 
 def to_v1(stack: StackV2) -> CameraStack:
-    """Build the stack the engine serves: one publisher per stream.
+    """Build the stack the engine serves: one entry per stream.
 
     Each stream publishes at its path; a camera clock or an active scene is one
-    sync group, named after the camera or scene. The result is a valid v1
-    document only for single-stream cameras with one-segment paths.
+    sync group, named after the camera or scene. Outside a clock, the streams
+    of one sensor name it as ``sensor`` (``camera/sensor``) and share one ffmpeg
+    that reads the source once. The result is a valid v1 document only for
+    single-stream cameras with one-segment paths.
     """
     problems = _unservable(stack)
     if problems:
@@ -515,8 +517,13 @@ def to_v1(stack: StackV2) -> CameraStack:
     cameras: list[CameraSpec] = []
     for camera in stack.cameras:
         group = _sync_group(stack, camera)
+        readers: dict[str, int] = {}
+        for stream in camera.streams:
+            if stream.source is None:
+                readers[stream.sensor] = readers.get(stream.sensor, 0) + 1
         for stream in camera.streams:
             sensor = camera.sensor(stream.sensor)
+            shared = group is None and stream.source is None and readers[stream.sensor] > 1
             cameras.append(
                 CameraSpec(
                     name=camera.stream_path(stream),
@@ -533,6 +540,7 @@ def to_v1(stack: StackV2) -> CameraStack:
                     video=stream.video or VideoSettings(),
                     simulation=sensor.simulation,
                     sync_group=group,
+                    sensor=f"{camera.id}/{sensor.id}" if shared else None,
                 )
             )
     replays = [

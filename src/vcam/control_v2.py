@@ -35,6 +35,7 @@ CAPABILITIES = [
     "scene-actions",
     "scenes",
     "scoped-apply",
+    "shared-pipeline",
     "sse",
     "v2-writes",
 ]

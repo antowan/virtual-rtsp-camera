@@ -113,7 +113,7 @@ def test_status_advertises_writes_and_config_is_v2(tmp_path, monkeypatch) -> Non
         assert {"v2-writes", "config-plan", "diagnostics", "scene-actions", "scoped-apply"} <= set(
             capabilities
         )
-        assert "camera-rejoin" in capabilities
+        assert {"camera-rejoin", "shared-pipeline"} <= set(capabilities)
         config = client.get("config")
         assert config.headers["etag"] == f'"{owner.expected_revision}"'
         body = config.json()

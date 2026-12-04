@@ -146,7 +146,9 @@ need a `version: 2` file. With capability `scene-actions`, `POST
 restart that clock alone. With capability `camera-rejoin`, actions on a scene
 member stop it alone or rejoin it on the scene's running epoch (without it they
 return `409 scene_action_required`). With capability `scoped-apply`, changes restart
-only the cameras, clocks and replays they affect. v2 events (`camera`, `stream`, `scene`, plus `engine`
+only the cameras, clocks and replays they affect. With capability
+`shared-pipeline`, the streams of a sensor outside a clock share one ffmpeg, so
+they start, stop and restart together. v2 events (`camera`, `stream`, `scene`, plus `engine`
 and `config`) name cameras by ID and have their own cursors; a v1
 `Last-Event-ID` returns `409 event_cursor_wrong_instance`.
 

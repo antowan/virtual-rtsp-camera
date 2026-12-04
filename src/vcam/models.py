@@ -187,11 +187,23 @@ class CameraSpec(BaseModel):
     sync_group: str | None = Field(
         default=None, description="Opt-in shared scene clock for compatible H.264 copy cameras."
     )
+    sensor: str | None = Field(
+        default=None,
+        description=(
+            "Cameras naming the same sensor share one ffmpeg reading their source once. "
+            "Set by version 2 configurations; version 1 files cannot use it."
+        ),
+    )
 
     @model_validator(mode="after")
     def _check_sync_settings(self) -> CameraSpec:
         if self.is_live and self.start_offset:
             raise ValueError("start_offset is only supported for file sources")
+        if self.sensor is not None:
+            if not PATH_RE.fullmatch(self.sensor):
+                raise ValueError("sensor must be ID segments joined by '/'")
+            if self.sync_group is not None:
+                raise ValueError("a camera on a clock (sync_group) cannot share a sensor")
         if self.sync_group is None:
             return self
         if self.is_live:
@@ -439,6 +451,10 @@ class ControlSpec(BaseModel):
         return "https" if self.tls_cert is not None else "http"
 
 
+#: What the cameras of one sensor share: one ffmpeg reads the source once for all.
+SENSOR_FIELDS = ("source", "source_timeout", "loop", "realtime", "start_offset", "simulation")
+
+
 class CameraStack(BaseModel):
     """Top-level configuration: one server definition, its cameras and replays."""
 
@@ -462,6 +478,20 @@ class CameraStack(BaseModel):
             for member in members:
                 if sum(camera.name == member.name for camera in self.enabled_cameras) != 1:
                     raise ValueError("synchronized camera names must be unique across all ports")
+        sensors: dict[str, list[CameraSpec]] = {}
+        for camera in self.enabled_cameras:
+            if camera.sensor is not None:
+                sensors.setdefault(camera.sensor, []).append(camera)
+        for name, members in sensors.items():
+            first = members[0]
+            for member in members[1:]:
+                if self.effective_port(member) != self.effective_port(first) or any(
+                    getattr(member, field) != getattr(first, field) for field in SENSOR_FIELDS
+                ):
+                    raise ValueError(
+                        f"cameras sharing sensor {name!r} must agree on port, "
+                        + ", ".join(SENSOR_FIELDS)
+                    )
         seen: set[tuple[int, str]] = set()
         for camera in self.cameras:
             key = (camera.port or self.server.rtsp_port, camera.name)
