@@ -15,9 +15,10 @@ scenes) takes the same two flags as the API:
   ``details["plan"]`` says what would restart.
 
 A change is made against a config revision (``If-Match``). Pass the revision
-you read to fail with ``revision_mismatch`` if someone changed the config in
-between; without one, the client reads the current revision just before
-writing.
+you read (reads that report one also leave it in :attr:`ControlClientV2.seen_revision`)
+to fail with ``revision_mismatch`` if someone changed the config in between.
+Without one, the client reads the current revision just before writing, so the
+change wins over any edit made since you last looked: last writer wins.
 
 Example::
 
@@ -66,7 +67,12 @@ def _list(value: Any, key: str) -> list[dict[str, Any]]:
 
 
 def _path(path: str, **query: Any) -> str:
-    flags = {k: ("true" if v is True else v) for k, v in query.items() if v not in (None, False)}
+    # `v not in (None, False)` would also drop 0, since 0 == False.
+    flags = {
+        k: ("true" if v is True else v)
+        for k, v in query.items()
+        if v is not None and v is not False
+    }
     return f"{path}?{urlencode(flags)}" if flags else path
 
 
@@ -86,7 +92,7 @@ def served_versions(status: Any) -> list[int]:
 
 
 class ControlClientV2:
-    """Typed access to ``/api/v2`` of one engine."""
+    """Access to ``/api/v2`` of one engine; responses are the engine's JSON."""
 
     def __init__(
         self,
@@ -96,21 +102,29 @@ class ControlClientV2:
         ssl_context: ssl.SSLContext | None = None,
         timeout: float = 5,
     ) -> None:
-        self.http = ControlClient(
-            endpoint,
-            token=token,
-            ssl_context=ssl_context,
-            timeout=timeout,
-            api_version=API_VERSION,
+        self._bind(
+            ControlClient(
+                endpoint,
+                token=token,
+                ssl_context=ssl_context,
+                timeout=timeout,
+                api_version=API_VERSION,
+            )
         )
+
+    def _bind(self, http: ControlClient) -> None:
+        self.http = http
         self._status: dict[str, Any] | None = None
+        #: The config revision the last revision-carrying read reported
+        #: (:meth:`config`, :meth:`cameras`, :meth:`camera`). Pass it as
+        #: ``revision=`` to change exactly what you read.
+        self.seen_revision: str | None = None
 
     @classmethod
     def from_client(cls, client: ControlClient) -> ControlClientV2:
         """Reuse the endpoint and credentials of an existing (v1) client."""
         self = cls.__new__(cls)
-        self.http = client.for_version(API_VERSION)
-        self._status = None
+        self._bind(client.for_version(API_VERSION))
         return self
 
     @classmethod
@@ -176,7 +190,7 @@ class ControlClientV2:
 
     def config(self) -> dict[str, Any]:
         """The declared document in the v2 shape (secrets redacted), with ``version``."""
-        return _object(self.http.request("GET", "config"), "config")
+        return self._seen(_object(self.http.request("GET", "config"), "config"))
 
     def revision(self) -> str:
         """The config revision to send as ``If-Match``."""
@@ -190,27 +204,73 @@ class ControlClientV2:
     # -- cameras --------------------------------------------------------------------
 
     def cameras(self) -> list[dict[str, Any]]:
-        return _list(self.http.request("GET", "cameras"), "cameras")
+        data = self._seen(_object(self.http.request("GET", "cameras"), "cameras"))
+        return _list(data, "cameras")
 
     def camera(self, camera_id: str) -> dict[str, Any]:
         data = _object(self.http.request("GET", f"cameras/{_id(camera_id)}"), "camera")
-        return _object(data.get("camera"), "camera")
+        return _object(self._seen(data).get("camera"), "camera")
 
-    def create_camera(self, camera: dict[str, Any], **change: Any) -> dict[str, Any]:
-        return self._change("POST", "cameras", camera, **change)
+    def create_camera(
+        self,
+        camera: dict[str, Any],
+        *,
+        revision: str | None = None,
+        dry_run: bool = False,
+        allow_disruption: bool = False,
+        wait: bool = True,
+        timeout: float = 120,
+    ) -> dict[str, Any]:
+        return self._change(
+            "POST", "cameras", camera, revision, dry_run, allow_disruption, wait, timeout
+        )
 
     def replace_camera(
-        self, camera_id: str, camera: dict[str, Any], **change: Any
+        self,
+        camera_id: str,
+        camera: dict[str, Any],
+        *,
+        revision: str | None = None,
+        dry_run: bool = False,
+        allow_disruption: bool = False,
+        wait: bool = True,
+        timeout: float = 120,
     ) -> dict[str, Any]:
-        return self._change("PUT", f"cameras/{_id(camera_id)}", camera, **change)
+        path = f"cameras/{_id(camera_id)}"
+        return self._change("PUT", path, camera, revision, dry_run, allow_disruption, wait, timeout)
 
-    def patch_camera(self, camera_id: str, patch: dict[str, Any], **change: Any) -> dict[str, Any]:
+    def patch_camera(
+        self,
+        camera_id: str,
+        patch: dict[str, Any],
+        *,
+        revision: str | None = None,
+        dry_run: bool = False,
+        allow_disruption: bool = False,
+        wait: bool = True,
+        timeout: float = 120,
+    ) -> dict[str, Any]:
         """RFC 7396 merge patch: ``None`` resets a field; arrays replace whole."""
-        return self._change("PATCH", f"cameras/{_id(camera_id)}", patch, **change)
+        path = f"cameras/{_id(camera_id)}"
+        return self._change(
+            "PATCH", path, patch, revision, dry_run, allow_disruption, wait, timeout
+        )
 
-    def delete_camera(self, camera_id: str, **change: Any) -> dict[str, Any]:
+    def delete_camera(
+        self,
+        camera_id: str,
+        *,
+        revision: str | None = None,
+        dry_run: bool = False,
+        allow_disruption: bool = False,
+        wait: bool = True,
+        timeout: float = 120,
+    ) -> dict[str, Any]:
         """Remove a camera; it also leaves its scene."""
-        return self._change("DELETE", f"cameras/{_id(camera_id)}", None, **change)
+        path = f"cameras/{_id(camera_id)}"
+        return self._change(
+            "DELETE", path, None, revision, dry_run, allow_disruption, wait, timeout
+        )
 
     def camera_action(
         self, camera_id: str, action: Action, *, wait: bool = True, timeout: float = 120
@@ -227,13 +287,36 @@ class ControlClientV2:
         data = _object(self.http.request("GET", f"scenes/{_id(scene_id)}"), "scene")
         return _object(data.get("scene"), "scene")
 
-    def put_scene(self, scene_id: str, scene: dict[str, Any], **change: Any) -> dict[str, Any]:
+    def put_scene(
+        self,
+        scene_id: str,
+        scene: dict[str, Any],
+        *,
+        revision: str | None = None,
+        dry_run: bool = False,
+        allow_disruption: bool = False,
+        wait: bool = True,
+        timeout: float = 120,
+    ) -> dict[str, Any]:
         """Create a scene or replace its membership (``cameras``, ``replays``)."""
-        return self._change("PUT", f"scenes/{_id(scene_id)}", scene, **change)
+        path = f"scenes/{_id(scene_id)}"
+        return self._change("PUT", path, scene, revision, dry_run, allow_disruption, wait, timeout)
 
-    def delete_scene(self, scene_id: str, **change: Any) -> dict[str, Any]:
+    def delete_scene(
+        self,
+        scene_id: str,
+        *,
+        revision: str | None = None,
+        dry_run: bool = False,
+        allow_disruption: bool = False,
+        wait: bool = True,
+        timeout: float = 120,
+    ) -> dict[str, Any]:
         """Dissolve a scene; its cameras keep running on their own clocks."""
-        return self._change("DELETE", f"scenes/{_id(scene_id)}", None, **change)
+        path = f"scenes/{_id(scene_id)}"
+        return self._change(
+            "DELETE", path, None, revision, dry_run, allow_disruption, wait, timeout
+        )
 
     def scene_action(
         self, scene_id: str, action: Action, *, wait: bool = True, timeout: float = 120
@@ -250,7 +333,9 @@ class ControlClientV2:
         data = _object(self.http.request("GET", f"replays/{_id(replay_id)}"), "replay")
         return _object(data.get("replay"), "replay")
 
-    def urls(self, host: str | None = None, *, include_disabled: bool = False) -> list[dict]:
+    def urls(
+        self, host: str | None = None, *, include_disabled: bool = False
+    ) -> list[dict[str, Any]]:
         """``[{camera, stream, kind, url}]``; URLs never carry credentials."""
         path = _path("urls", host=host, include_disabled=include_disabled)
         return _list(self.http.request("GET", path), "urls")
@@ -289,11 +374,15 @@ class ControlClientV2:
         timeout: float = 120,
     ) -> dict[str, Any]:
         """Apply a plan from :meth:`plan`, :meth:`reload_plan`, a dry run or a refusal."""
+        plan_id = plan.get("plan_id") if isinstance(plan, dict) else None
+        base = plan.get("base_revision") if isinstance(plan, dict) else None
+        if not isinstance(plan_id, str) or not isinstance(base, str):
+            raise ValueError("expected a plan with a plan_id and a base_revision")
         op = self.http.request(
             "POST",
             "config/apply",
-            {"plan_id": plan["plan_id"], "allow_disruption": allow_disruption},
-            revision=plan["base_revision"],
+            {"plan_id": plan_id, "allow_disruption": allow_disruption},
+            revision=base,
             idempotency_key=uuid.uuid4().hex,
         )
         return self._settle(op, wait, timeout)
@@ -340,17 +429,22 @@ class ControlClientV2:
 
     # -- internals ------------------------------------------------------------------
 
+    def _seen(self, data: dict[str, Any]) -> dict[str, Any]:
+        revision = data.get("revision")
+        if isinstance(revision, str) and revision:
+            self.seen_revision = revision
+        return data
+
     def _change(
         self,
         method: str,
         path: str,
         body: dict[str, Any] | None,
-        *,
-        revision: str | None = None,
-        dry_run: bool = False,
-        allow_disruption: bool = False,
-        wait: bool = True,
-        timeout: float = 120,
+        revision: str | None,
+        dry_run: bool,
+        allow_disruption: bool,
+        wait: bool,
+        timeout: float,
     ) -> dict[str, Any]:
         """A camera or scene change: the plan for a dry run, else the operation."""
         payload = self.http.request(

@@ -24,7 +24,7 @@ import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 from urllib.parse import quote
 
 import typer
@@ -35,7 +35,7 @@ from rich.table import Table
 
 from .config import find_default_config
 from .control_client import ControlClient, ControlClientError
-from .control_client_v2 import ControlClientV2, served_versions
+from .control_client_v2 import Action, ControlClientV2, served_versions
 from .errors import SupervisorError
 from .sources import display_source, parse_source
 
@@ -425,6 +425,8 @@ def _client_failure(exc: ControlClientError) -> typer.Exit:
         return _fail(f"{exc}; preview with --dry-run, then rerun with --allow-disruption", 2)
     if exc.code == "config_version_mismatch":
         return _fail(f"{exc}; migrate the config with `vcam config migrate`", 2)
+    if exc.code == "revision_mismatch":
+        return _fail(f"{exc}; the config changed while this command ran; run it again", 2)
     if exc.code in {"disruption_not_acknowledged", "full_apply_required"}:
         hint = (
             "rerun with --allow-disruption"
@@ -1013,7 +1015,11 @@ def camera_add(
         _merge(camera, build_patch(sets or [], []))
         with _handled():
             result = remote.v2.create_camera(
-                camera, dry_run=dry_run, allow_disruption=allow_disruption, wait=wait
+                camera,
+                revision=remote.v2.seen_revision,
+                dry_run=dry_run,
+                allow_disruption=allow_disruption,
+                wait=wait,
             )
         if as_json or dry_run:
             _report_change(remote, result, f"added {name}", dry_run=dry_run, as_json=as_json)
@@ -1091,7 +1097,12 @@ def camera_edit(
         camera_id = str(_find_camera_v2(remote, name, port)["id"])
         with _handled():
             result = remote.v2.patch_camera(
-                camera_id, patch, dry_run=dry_run, allow_disruption=allow_disruption, wait=wait
+                camera_id,
+                patch,
+                revision=remote.v2.seen_revision,
+                dry_run=dry_run,
+                allow_disruption=allow_disruption,
+                wait=wait,
             )
         _report_change(remote, result, f"updated {camera_id}", dry_run=dry_run, as_json=as_json)
         return
@@ -1122,7 +1133,11 @@ def camera_remove(
         camera_id = str(_find_camera_v2(remote, name, port)["id"])
         with _handled():
             result = remote.v2.delete_camera(
-                camera_id, dry_run=dry_run, allow_disruption=allow_disruption, wait=wait
+                camera_id,
+                revision=remote.v2.seen_revision,
+                dry_run=dry_run,
+                allow_disruption=allow_disruption,
+                wait=wait,
             )
         _report_change(remote, result, f"removed {camera_id}", dry_run=dry_run, as_json=as_json)
         return
@@ -1157,6 +1172,7 @@ def _camera_action_command(action: str, summary: str) -> None:
                     result = remote.v2.patch_camera(
                         camera_id,
                         {"enabled": action == "enable"},
+                        revision=remote.v2.seen_revision,
                         dry_run=dry_run,
                         allow_disruption=allow_disruption,
                         wait=wait,
@@ -1164,7 +1180,7 @@ def _camera_action_command(action: str, summary: str) -> None:
                 else:
                     if dry_run:
                         raise _fail("actions have no dry run; they affect only this camera", 2)
-                    result = remote.v2.camera_action(camera_id, action, wait=wait)  # type: ignore[arg-type]
+                    result = remote.v2.camera_action(camera_id, cast(Action, action), wait=wait)
             verb = f"{action} {camera_id}"
             _report_change(remote, result, verb, dry_run=dry_run, as_json=as_json)
             return
@@ -1271,7 +1287,12 @@ def scene_set(
         body["replays"] = list(replays)
     with _handled():
         result = v2.put_scene(
-            scene_id, body, dry_run=dry_run, allow_disruption=allow_disruption, wait=wait
+            scene_id,
+            body,
+            revision=v2.seen_revision,
+            dry_run=dry_run,
+            allow_disruption=allow_disruption,
+            wait=wait,
         )
     _report_change(remote, result, f"set scene {scene_id}", dry_run=dry_run, as_json=as_json)
 
@@ -1293,7 +1314,11 @@ def scene_remove(
     v2 = remote.require_v2("scenes")
     with _handled():
         result = v2.delete_scene(
-            scene_id, dry_run=dry_run, allow_disruption=allow_disruption, wait=wait
+            scene_id,
+            revision=v2.seen_revision,
+            dry_run=dry_run,
+            allow_disruption=allow_disruption,
+            wait=wait,
         )
     _report_change(remote, result, f"removed scene {scene_id}", dry_run=dry_run, as_json=as_json)
 
@@ -1312,7 +1337,7 @@ def _scene_action_command(action: str, summary: str) -> None:
         v2 = remote.require_v2("scene actions")
         with _handled():
             v2.require("scene-actions")
-            op = v2.scene_action(scene_id, action, wait=wait)  # type: ignore[arg-type]
+            op = v2.scene_action(scene_id, cast(Action, action), wait=wait)
         _emit(op) if as_json else _print_operation(remote, op, f"{action} scene {scene_id}")
 
     command.__doc__ = summary

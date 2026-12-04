@@ -31,12 +31,20 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `ControlClientV2` (`vcam.control_client_v2`): a Python client for control API
   v2 with one method per resource and action, version discovery, dry runs, and
-  disruption plans in errors.
+  disruption plans in errors. Reads record the config revision they saw
+  (`seen_revision`) so a change can be made against exactly what was read.
+- The `vcam` package ships `py.typed`, so type checkers see its annotations.
 - On an engine that serves v2 and owns a `version: 2` config, `vcam camera` and
   `vcam config` use `/api/v2`: cameras by ID, `--dry-run` and
   `--allow-disruption` on changes. A new `vcam scene` group lists, sets,
   removes, starts, stops and restarts scenes. `vcam status` shows the API
-  versions the engine serves.
+  versions the engine serves. A v2 change is sent against the revision the
+  command read, so a concurrent edit fails instead of being overwritten.
+
+### Changed
+
+- Waiting for an operation polls every 0.2 s at first, then backs off to once a
+  second, instead of polling every 0.2 s until it settles.
 
 ## [0.7.0] - 2026-11-25
 

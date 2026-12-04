@@ -195,9 +195,11 @@ For [camera model v2](camera-model.md#control-api-v2), `ControlClientV2` wraps
 plan, changes nothing) and `allow_disruption`; without it, a change that
 restarts anything else fails with `disruption_required` and the plan in
 `details["plan"]`. Pass the `revision` you read to make the change fail with
-`revision_mismatch` if the config changed since; without it, the client reads
-the current revision just before writing. Changes wait for their operation
-unless `wait=False`.
+`revision_mismatch` if the config changed since; `config()`, `cameras()` and
+`camera()` leave the revision they read in `client.seen_revision`. Without a
+revision, the client reads the current one just before writing, so the last
+writer wins. Changes wait for their operation unless `wait=False`. The package
+ships `py.typed`, so type checkers see the client's annotations.
 
 ```python
 from vcam.control_client_v2 import ControlClientV2
@@ -225,6 +227,9 @@ When the engine serves v2 and its config declares `version: 2`, `vcam camera`,
 its `api` line. On a v1 config they use v1, as before.
 
 - Cameras are named by ID, or by display name when exactly one camera has it.
+- A change is sent against the config revision the command read, so a change
+  made by someone else in between fails with `revision_mismatch` (exit 2)
+  instead of being overwritten; run the command again.
 - `vcam camera add SOURCE --name ID` creates one sensor (`cam`) and one stream
   (`main`). `--set` keys are camera fields, and `vcam camera edit --set` is a
   merge patch: `sensors` and `streams` are lists and are replaced whole.

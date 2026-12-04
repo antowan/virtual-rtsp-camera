@@ -17,7 +17,7 @@ from vcam.config import parse_stack_text
 from vcam.config_store import ConfigStore
 from vcam.control import Controller
 from vcam.control_client import ControlClient, ControlClientError
-from vcam.control_client_v2 import ControlClientV2, served_versions
+from vcam.control_client_v2 import ControlClientV2, _path, served_versions
 from vcam.probe import MediaInfo
 from vcam.supervisor import Supervisor
 from vcam.synchronized import CopySource
@@ -187,6 +187,36 @@ def test_version_specific_clients_share_credentials_and_validate_endpoints() -> 
         ControlClient("http://localhost:8080", token="t", api_version=3)
 
 
+def test_query_flags_keep_zero_and_drop_only_none_and_false() -> None:
+    assert (
+        _path("logs", limit=0, since=None, level=False, follow=True) == "logs?limit=0&follow=true"
+    )
+    assert _path("cameras", dry_run=False, allow_disruption=None) == "cameras"
+
+
+def test_waiting_backs_off_to_one_poll_a_second(monkeypatch) -> None:
+    states = iter(["running"] * 8 + ["succeeded"])
+    naps: list[float] = []
+    monkeypatch.setattr(
+        ControlClient, "request", lambda *a, **k: {"id": "op", "status": next(states)}
+    )
+    monkeypatch.setattr("vcam.control_client.time.sleep", naps.append)
+    assert ControlClient("http://127.0.0.1:9", token="t").wait("op")["status"] == "succeeded"
+    assert naps[0] == pytest.approx(0.2) and naps[-1] == pytest.approx(1.0)
+    assert naps == sorted(naps)
+
+
+def test_local_argument_checks_send_nothing(monkeypatch) -> None:
+    monkeypatch.setattr(ControlClient, "request", lambda *a, **k: pytest.fail("sent a request"))
+    client = ControlClientV2("http://127.0.0.1:9", token="t")
+    with pytest.raises(ValueError):
+        client.apply({"plan_id": "p"})  # no base_revision
+    with pytest.raises(ValueError):
+        client.probe("a.mp4", camera="gate", sensor="cam")
+    with pytest.raises(ValueError):
+        client.probe(camera="gate")
+
+
 # -- the client ----------------------------------------------------------------------------
 
 
@@ -231,6 +261,25 @@ def test_client_change_against_a_stale_revision_is_refused(engine: Engine) -> No
         client.patch_camera("door", {"name": "Door"}, revision=stale)
     assert (failure.value.status, failure.value.code) == (412, "revision_mismatch")
     assert "Door" not in _yaml(engine)
+
+
+def test_reads_record_the_revision_a_change_can_be_made_against(engine: Engine) -> None:
+    client = engine.client()
+    assert client.seen_revision is None
+    client.cameras()
+    read = client.seen_revision
+    assert read == client.revision()
+    client.patch_camera("gate", {"name": "Gate"}, revision=read)
+    client.camera("gate")
+    assert client.seen_revision not in (None, read)
+
+
+def test_client_can_return_before_an_operation_settles(engine: Engine) -> None:
+    client = engine.client()
+    op = client.patch_camera("gate", {"name": "Gate"}, wait=False)
+    assert op["status"] in {"queued", "running", "succeeded"}
+    assert client.wait(op["id"])["status"] == "succeeded"
+    assert client.camera("gate")["name"] == "Gate"
 
 
 def test_client_reports_the_plan_of_a_disruptive_change(running: Engine) -> None:
@@ -291,6 +340,47 @@ def test_cli_manages_cameras_by_id_on_a_v2_config(engine: Engine) -> None:
 
     missing = engine.cli("camera", "get", "nope")
     assert missing.exit_code == 1 and "no camera with ID or name 'nope'" in missing.stderr
+
+
+def test_cli_change_reads_the_config_once_and_writes_what_it_read(
+    engine: Engine, monkeypatch
+) -> None:
+    sent: list[tuple[str, str]] = []
+    real = ControlClient._open
+
+    def counted(self, request, timeout):
+        sent.append((request.get_method(), request.full_url.split("/api/", 1)[1]))
+        return real(self, request, timeout)
+
+    monkeypatch.setattr(ControlClient, "_open", counted)
+    edited = engine.cli("camera", "edit", "gate", "--set", "name=Gate")
+    assert edited.exit_code == 0, edited.stderr
+    calls = [c for c in sent if not c[1].startswith("v2/operations/")]
+    assert calls == [
+        ("GET", "v1/status"),
+        ("GET", "v2/status"),
+        ("GET", "v2/config"),
+        ("GET", "v2/cameras"),
+        ("PATCH", "v2/cameras/gate"),
+    ]
+
+
+def test_cli_change_fails_when_the_config_changes_after_it_was_read(
+    engine: Engine, monkeypatch
+) -> None:
+    other = engine.client()
+    real = ControlClientV2.cameras
+
+    def then_someone_edits(self):
+        cameras = real(self)
+        if self is not other:
+            other.patch_camera("door", {"name": "Door"})
+        return cameras
+
+    monkeypatch.setattr(ControlClientV2, "cameras", then_someone_edits)
+    refused = engine.cli("camera", "edit", "gate", "--set", "name=Gate")
+    assert refused.exit_code == 2 and "run it again" in refused.stderr
+    assert "Gate" not in _yaml(engine) and "Door" in _yaml(engine)
 
 
 def test_cli_scene_commands_form_list_and_dissolve(engine: Engine) -> None:

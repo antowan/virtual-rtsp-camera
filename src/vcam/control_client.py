@@ -214,6 +214,7 @@ class ControlClient:
     def wait(self, operation_id: str, *, timeout: float = 60) -> dict[str, Any]:
         """Wait for a definitive result; expiry does not cancel the operation."""
         deadline = time.monotonic() + timeout
+        delay = 0.2
         while (remaining := deadline - time.monotonic()) > 0:
             op = self.request(
                 "GET",
@@ -233,7 +234,10 @@ class ControlClient:
                 raise failure
             if state not in ("queued", "running"):
                 raise ControlClientError("unrecognized operation state", code="invalid_response")
-            time.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
+            time.sleep(min(delay, max(0.0, deadline - time.monotonic())))
+            # Most operations settle within a poll or two; long ones should not
+            # cost a request every 200 ms for minutes.
+            delay = min(delay * 1.5, 1.0)
         raise ControlClientError(
             "timed out waiting for operation; poll its ID to check the outcome",
             code="wait_timeout",
