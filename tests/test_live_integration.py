@@ -1186,3 +1186,40 @@ def test_scoped_apply_rejoin_and_shared_sensor_in_one_engine(tmp_path: Path) -> 
                 engine.wait(timeout=5)
                 raise
     assert not list((state / "control").glob("*.json"))
+
+
+def test_assets_probe_real_files_for_scene_eligibility(tmp_path: Path) -> None:
+    """Phase 3a: a closed-GOP H.264 clip can play on a clock; an MPEG-4 clip cannot."""
+    from vcam import assets
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.fail("ffmpeg and ffprobe are required for VCAM_LIVE_TESTS=1")
+    pytest.importorskip("av")
+    media = tmp_path / "media"
+    media.mkdir()
+    for name, codec in (
+        ("closed.mp4", ["libx264", "-x264-params", "keyint=25:scenecut=0:open-gop=0:bframes=0"]),
+        ("legacy.mp4", ["mpeg4"]),
+    ):
+        subprocess.run(
+            ["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+             "testsrc2=size=320x240:rate=25", "-frames:v", "100", "-pix_fmt", "yuv420p",
+             "-c:v", *codec, str(media / name)],
+            check=True, timeout=60,
+        )  # fmt: skip
+    roots = assets.media_roots(["media"], tmp_path)
+    assert [e["name"] for e in assets.list_directory(roots, "media")["entries"]] == [
+        "closed.mp4",
+        "legacy.mp4",
+    ]
+    closed = assets.probe_asset(roots, "media", "closed.mp4", "ffprobe")
+    assert closed["source"] == "media/closed.mp4"
+    assert closed["media"]["codec"] == "h264" and closed["media"]["width"] == 320
+    assert closed["scene"] == {"eligible": True, "fps": 25.0, "frame_count": 100}
+    legacy = assets.probe_asset(roots, "media", "legacy.mp4", "ffprobe")
+    assert legacy["media"]["codec"] == "mpeg4"
+    assert legacy["scene"] == {
+        "eligible": False,
+        "code": "not_h264",
+        "reason": "H.264 video is required",
+    }

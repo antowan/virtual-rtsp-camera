@@ -28,6 +28,7 @@ from .sources import display_source, is_live_source, redact_text
 
 API_VERSIONS = [1, 2]
 CAPABILITIES = [
+    "assets",
     "camera-rejoin",
     "cameras",
     "config-plan",
