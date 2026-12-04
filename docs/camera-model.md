@@ -765,6 +765,9 @@ remove them.
      Roots apply without a restart. Captures are listed, not probed.
    - **3b. Scene replays** (capability `replay-scenes`). Replays on a shared
      scene timeline that late readers join at a keyframe, and capture probes.
+     The shared timeline itself ships first, as `vcam replay
+     --shared-timeline`; scene membership, the loop-length check and capture
+     probes follow.
 4. **Synchronized transcoding.** Transcoded renditions and effects on
    synchronized sensors.
 5. **Device features.** Per-camera credentials, ONVIF identity, network faults,
