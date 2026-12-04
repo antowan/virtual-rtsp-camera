@@ -6,6 +6,12 @@ same process (instance id and config path) before sending anything. An
 explicit ``--endpoint`` (or ``VCAM_ENDPOINT``) never falls back to editing YAML
 offline or running a diagnostic locally, and is never combined with a local
 config file.
+
+Against an engine that serves control API v2 and owns a ``version: 2`` config,
+camera, scene and config commands go through ``/api/v2``
+(:mod:`vcam.control_client_v2`): cameras are addressed by ID, and changes can be
+previewed (``--dry-run``) and must acknowledge restarts of anything else
+(``--allow-disruption``). Otherwise they use v1, as before.
 """
 
 from __future__ import annotations
@@ -18,7 +24,7 @@ import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 from urllib.parse import quote
 
 import typer
@@ -29,13 +35,15 @@ from rich.table import Table
 
 from .config import find_default_config
 from .control_client import ControlClient, ControlClientError
+from .control_client_v2 import Action, ControlClientV2, served_versions
 from .errors import SupervisorError
 from .sources import display_source, parse_source
 
 console = Console()
 error_console = Console(stderr=True)
 
-# The only control API major this client speaks (`api_version` in GET /status).
+# The control API major used to verify an engine (`api_version` in GET /status).
+# Engines that also serve v2 say so in `api_versions` there; see Remote.v2.
 SUPPORTED_API_VERSION = 1
 TOKEN_FILE_ENV = "VCAM_CONTROL_TOKEN_FILE"
 # The first of these that is set and non-empty names an explicit endpoint.
@@ -104,6 +112,18 @@ DisruptionOption = Annotated[
         help="Acknowledge that every stream restarts or stops.",
     ),
 ]
+ChangeDisruptionOption = Annotated[
+    bool,
+    typer.Option(
+        "--allow-disruption",
+        "--yes",
+        help="Acknowledge restarting other cameras, scenes or servers (v2 config).",
+    ),
+]
+DryRunOption = Annotated[
+    bool,
+    typer.Option("--dry-run", help="Show what would change and restart; change nothing (v2)."),
+]
 
 
 # ---------------------------------------------------------------------------
@@ -115,13 +135,45 @@ class Remote:
     """A verified connection to one controlled vcam instance."""
 
     def __init__(
-        self, client: ControlClient, status: dict[str, Any], *, explicit: bool = False
+        self,
+        client: ControlClient,
+        status: dict[str, Any],
+        *,
+        explicit: bool = False,
+        v2: ControlClientV2 | None = None,
     ) -> None:
         self.client = client
         self.status = status
         # The caller named this endpoint, so it may be another host: local paths
         # and files mean nothing there and must reach it exactly as typed.
         self.explicit = explicit
+        # Set when the same, verified instance also serves /api/v2.
+        self.v2 = v2
+        self._v2_config: bool | None = None
+
+    @property
+    def v2_config(self) -> bool:
+        """Change this engine through /api/v2: it accepts v2 writes and owns a v2 config.
+
+        On a v1 config the v2 write endpoints answer ``409 config_version_mismatch``
+        and the v1 ones keep working, so v1 stays the route there.
+        """
+        if self._v2_config is None:
+            self._v2_config = False
+            if self.v2 is not None and "v2-writes" in self.v2.capabilities:
+                with _handled():
+                    self._v2_config = self.v2.config().get("version") == 2
+        return self._v2_config
+
+    def require_v2(self, what: str) -> ControlClientV2:
+        """The v2 client, or a clear failure for a command that only exists in v2."""
+        if self.v2 is None:
+            raise _fail(f"{what} needs an engine that serves control API v2; upgrade vcam there", 2)
+        if not self.v2_config:
+            raise _fail(
+                f"{what} needs a version 2 config; migrate it with `vcam config migrate`", 2
+            )
+        return self.v2
 
     @property
     def ephemeral(self) -> bool:
@@ -234,7 +286,22 @@ def discover(config: Path | None, *, required: bool) -> Remote | None:
         config_status.get("path") if isinstance(config_status, dict) else None, path
     ):
         raise _fail(f"{where} is not the instance that owns it; refusing to send commands")
-    return Remote(client, status)
+    return Remote(client, status, v2=_attach_v2(client, status, where))
+
+
+def _attach_v2(client: ControlClient, status: dict[str, Any], where: str) -> ControlClientV2 | None:
+    """The v2 client for a verified v1 instance that also serves v2, else None.
+
+    Its v2 status must name the same instance: a command must never reach an
+    engine other than the one that was verified.
+    """
+    if 2 not in served_versions(status):
+        return None
+    v2 = ControlClientV2.from_client(client)
+    answer = _call(v2.status)
+    if answer.get("instance_id") != status["instance_id"]:
+        raise _fail(f"{where} answered as another instance on /api/v2; refusing to send commands")
+    return v2
 
 
 def _client(endpoint: str, token: str, ca_file: Path | str | None) -> ControlClient:
@@ -279,10 +346,9 @@ def _connect_endpoint(endpoint: str, token_file: Path | None, ca_file: Path | No
     if token_file is None:
         raise _fail(f"an explicit endpoint needs --token-file (or ${TOKEN_FILE_ENV})", 2)
     client = _client(endpoint, _read_token(token_file), ca_file)
-    status = _verified_status(
-        _call(lambda: client.request("GET", "status")), f"the endpoint {client.base_url}"
-    )
-    return Remote(client, status, explicit=True)
+    where = f"the endpoint {client.base_url}"
+    status = _verified_status(_call(lambda: client.request("GET", "status")), where)
+    return Remote(client, status, explicit=True, v2=_attach_v2(client, status, where))
 
 
 def target(
@@ -352,6 +418,15 @@ def _call(fn: Any) -> Any:
 
 
 def _client_failure(exc: ControlClientError) -> typer.Exit:
+    if exc.code == "disruption_required":
+        plan = exc.details.get("plan")
+        if isinstance(plan, dict):
+            print_plan(plan, out=error_console)
+        return _fail(f"{exc}; preview with --dry-run, then rerun with --allow-disruption", 2)
+    if exc.code == "config_version_mismatch":
+        return _fail(f"{exc}; migrate the config with `vcam config migrate`", 2)
+    if exc.code == "revision_mismatch":
+        return _fail(f"{exc}; the config changed while this command ran; run it again", 2)
     if exc.code in {"disruption_not_acknowledged", "full_apply_required"}:
         hint = (
             "rerun with --allow-disruption"
@@ -457,18 +532,96 @@ def print_added(name: str, op: dict[str, Any]) -> None:
         )
 
 
-def print_plan(plan: dict[str, Any]) -> None:
+def print_plan(plan: dict[str, Any], out: Console | None = None) -> None:
+    out = out or console
     changes = plan.get("plan") or plan
+    if isinstance(changes.get("cameras"), list):
+        _print_plan_v2(changes, out)
+        return
     for label, key in (("add", "added"), ("remove", "removed"), ("update", "updated")):
         for item in changes.get(key) or []:
-            console.print(f"  {label:<7} {item.get('name')} (port {item.get('port')})")
+            out.print(f"  {label:<7} {_cell(item.get('name'))} (port {_cell(item.get('port'))})")
     for item in changes.get("restart_required") or []:
-        console.print(f"  restart {item}")
+        out.print(f"  restart {_cell(item)}")
     if not any(changes.get(k) for k in ("added", "removed", "updated", "restart_required")):
-        console.print("  no changes")
+        out.print("  no changes")
     if changes.get("disruptive"):
         reasons = ", ".join(changes.get("disruptive_reasons") or []) or "full restart"
-        console.print(f"[yellow]disruptive:[/] {reasons}")
+        out.print(f"[yellow]disruptive:[/] {_cell(reasons)}")
+
+
+def _print_plan_v2(plan: dict[str, Any], out: Console) -> None:
+    """A v2 plan: the effect on every camera, scene, server and replay that changes."""
+    changed = 0
+    for kind, key, label in (
+        ("camera", "cameras", "id"),
+        ("scene", "scenes", "id"),
+        ("server", "servers", "port"),
+        ("replay", "replays", "id"),
+    ):
+        for item in plan.get(key) or []:
+            if not isinstance(item, dict) or item.get("effect") in (None, "none"):
+                continue
+            changed += 1
+            reason = f" ({_cell(item['reason'])})" if item.get("reason") else ""
+            out.print(f"  {_cell(item['effect']):<8} {kind} {_cell(item.get(label))}{reason}")
+    for item in plan.get("restart_required") or []:
+        changed += 1
+        out.print(f"  restart  engine ({_cell(item)})")
+    if not changed:
+        out.print("  no changes")
+    if plan.get("disruptive"):
+        reasons = "; ".join(str(r) for r in plan.get("reasons") or []) or "other streams restart"
+        out.print(f"[yellow]disruptive:[/] {_cell(reasons)}")
+
+
+def _mapping(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _rows(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else []
+
+
+def _stream_urls(camera: dict[str, Any]) -> str:
+    state = _mapping(camera.get("state"))
+    streams = _rows(state.get("streams"))
+    return " ".join(str(s["url"]) for s in streams if isinstance(s, dict) and s.get("url"))
+
+
+def print_cameras_v2(cameras: list[dict[str, Any]]) -> None:
+    table = Table(title="Cameras", title_justify="left")
+    for column in ("id", "name", "enabled", "status", "scene", "streams", "urls"):
+        table.add_column(column, overflow="fold")
+    for camera in cameras:
+        state = _mapping(camera.get("state"))
+        streams = _rows(camera.get("streams"))
+        table.add_row(
+            _cell(camera.get("id")),
+            _cell(camera.get("name")),
+            "yes" if camera.get("enabled", True) else "no",
+            _cell(state.get("status")),
+            _cell(camera.get("scene")),
+            _cell(", ".join(str(s.get("name")) for s in streams if isinstance(s, dict))),
+            _cell(_stream_urls(camera)),
+        )
+    console.print(table)
+
+
+def print_scenes(scenes: list[dict[str, Any]]) -> None:
+    table = Table(title="Scenes", title_justify="left")
+    for column in ("scene", "status", "cameras", "replays", "fps"):
+        table.add_column(column, overflow="fold")
+    for scene in scenes:
+        state = _mapping(scene.get("state"))
+        table.add_row(
+            _cell(scene.get("id")),
+            _cell(state.get("status")),
+            _cell(", ".join(str(c) for c in scene.get("cameras") or [])),
+            _cell(", ".join(str(r) for r in scene.get("replays") or [])),
+            _cell(state.get("fps")),
+        )
+    console.print(table)
 
 
 # ---------------------------------------------------------------------------
@@ -677,6 +830,55 @@ def build_patch(sets: list[str], unsets: list[str]) -> dict[str, Any]:
     return patch
 
 
+def _merge(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
+    for key, value in patch.items():
+        if isinstance(value, dict) and isinstance(base.get(key), dict):
+            _merge(base[key], value)
+        else:
+            base[key] = value
+    return base
+
+
+def _find_camera_v2(remote: Remote, ref: str, port: int | None) -> dict[str, Any]:
+    """A v2 camera by ID, or by display name when exactly one camera has it."""
+    assert remote.v2 is not None
+    with _handled():
+        cameras = remote.v2.cameras()
+    if port is not None:
+        cameras = [c for c in cameras if c.get("port") == port]
+    for camera in cameras:
+        if camera.get("id") == ref:
+            return camera
+    named = [c for c in cameras if c.get("name") == ref]
+    if len(named) == 1:
+        return named[0]
+    if named:
+        ids = ", ".join(str(c.get("id")) for c in named)
+        raise _fail(f"several cameras are named {ref!r} ({ids}); pass the camera ID")
+    where = f" on port {port}" if port is not None else ""
+    raise _fail(f"no camera with ID or name {ref!r}{where}")
+
+
+def _report_change(
+    remote: Remote, result: dict[str, Any], verb: str, *, dry_run: bool, as_json: bool
+) -> None:
+    """Print a v2 change: its plan for a dry run, else its operation."""
+    if as_json:
+        _emit(result)
+    elif dry_run:
+        print_plan(result)
+        console.print(
+            f"[dim]dry run: nothing changed (plan {escape(str(result.get('plan_id')))})[/]"
+        )
+    else:
+        _print_operation(remote, result, verb)
+
+
+def _no_dry_run_in_v1(dry_run: bool) -> None:
+    if dry_run:
+        raise _fail("--dry-run needs a version 2 config on an engine that serves control API v2", 2)
+
+
 # ---------------------------------------------------------------------------
 # status
 # ---------------------------------------------------------------------------
@@ -711,6 +913,9 @@ def status(
     for server in data.get("servers") or []:
         state = "running" if server.get("running") else "down"
         console.print(f"server    :{server.get('port')} {state}")
+    versions = ", ".join(f"v{v}" for v in served_versions(data)) or "v1"
+    route = " (this CLI changes it through v2)" if remote.v2_config else ""
+    console.print(f"api       {versions}{route}")
 
 
 # ---------------------------------------------------------------------------
@@ -732,6 +937,12 @@ def camera_list(
 ) -> None:
     """List cameras with their live state."""
     remote = connect(config, endpoint, token_file, ca_file)
+    if remote.v2_config:
+        assert remote.v2 is not None
+        with _handled():
+            cameras = remote.v2.cameras()
+        _emit({"cameras": cameras}) if as_json else print_cameras_v2(cameras)
+        return
     with _handled():
         data = remote.get("cameras")
     if as_json:
@@ -742,7 +953,7 @@ def camera_list(
 
 @camera_app.command("get")
 def camera_get(
-    name: Annotated[str, typer.Argument(help="Camera name.")],
+    name: Annotated[str, typer.Argument(help="Camera name (v2: camera ID or name).")],
     port: PortOption = None,
     config: ConfigOption = None,
     endpoint: EndpointOption = None,
@@ -751,6 +962,9 @@ def camera_get(
 ) -> None:
     """Print one camera as JSON (spec and runtime)."""
     remote = connect(config, endpoint, token_file, ca_file)
+    if remote.v2_config:
+        _emit(_find_camera_v2(remote, name, port))
+        return
     camera, _ = _find_camera(remote, name, port)
     with _handled():
         _emit(remote.get(_camera_path(camera)))
@@ -759,13 +973,21 @@ def camera_get(
 @camera_app.command("add")
 def camera_add(
     source: Annotated[str, typer.Argument(help="Video file or live URL.")],
-    name: Annotated[str, typer.Option("--name", "-n", help="Camera name.")],
+    name: Annotated[str, typer.Option("--name", "-n", help="Camera name (v2: the camera ID).")],
     port: Annotated[int | None, typer.Option("--port", "-p", help="Dedicated RTSP port.")] = None,
     sets: Annotated[
         list[str] | None,
-        typer.Option("--set", help="Extra field as KEY=VALUE, e.g. video.fps=10 (repeatable)."),
+        typer.Option(
+            "--set",
+            help=(
+                "Extra field as KEY=VALUE, e.g. video.fps=10 (repeatable). On a v2 config "
+                "the keys are camera fields, e.g. name=Gate or sync_sensors=false."
+            ),
+        ),
     ] = None,
     disabled: Annotated[bool, typer.Option("--disabled", help="Add without starting.")] = False,
+    dry_run: DryRunOption = False,
+    allow_disruption: ChangeDisruptionOption = False,
     config: ConfigOption = None,
     endpoint: EndpointOption = None,
     token_file: TokenFileOption = None,
@@ -773,8 +995,38 @@ def camera_add(
     wait: WaitOption = True,
     as_json: JsonOption = False,
 ) -> None:
-    """Add a camera to the YAML and start it without touching other streams."""
+    """Add a camera to the YAML and start it without touching other streams.
+
+    On a v2 config the camera gets one sensor (`cam`) reading SOURCE and one
+    stream (`main`) at rtsp://HOST:PORT/ID/main.
+    """
     remote = connect(config, endpoint, token_file, ca_file)
+    if remote.v2_config:
+        assert remote.v2 is not None
+        camera: dict[str, Any] = {
+            "id": name,
+            "sensors": [{"id": "cam", "source": engine_source(remote, source)}],
+            "streams": [{"name": "main", "sensor": "cam"}],
+        }
+        if port is not None:
+            camera["port"] = port
+        if disabled:
+            camera["enabled"] = False
+        _merge(camera, build_patch(sets or [], []))
+        with _handled():
+            result = remote.v2.create_camera(
+                camera,
+                revision=remote.v2.seen_revision,
+                dry_run=dry_run,
+                allow_disruption=allow_disruption,
+                wait=wait,
+            )
+        if as_json or dry_run:
+            _report_change(remote, result, f"added {name}", dry_run=dry_run, as_json=as_json)
+        else:
+            print_added(name, result)
+        return
+    _no_dry_run_in_v1(dry_run)
     body = build_patch(sets or [], [])
     body.update({"name": name, "source": engine_source(remote, source)})
     if port is not None:
@@ -813,7 +1065,7 @@ def engine_source(remote: Remote, source: str) -> str:
 
 @camera_app.command("edit")
 def camera_edit(
-    name: Annotated[str, typer.Argument(help="Camera name.")],
+    name: Annotated[str, typer.Argument(help="Camera name (v2: camera ID or name).")],
     sets: Annotated[
         list[str] | None,
         typer.Option("--set", help="Field to change as KEY=VALUE (repeatable)."),
@@ -822,6 +1074,8 @@ def camera_edit(
         list[str] | None, typer.Option("--unset", help="Field to reset to its default.")
     ] = None,
     port: PortOption = None,
+    dry_run: DryRunOption = False,
+    allow_disruption: ChangeDisruptionOption = False,
     config: ConfigOption = None,
     endpoint: EndpointOption = None,
     token_file: TokenFileOption = None,
@@ -829,11 +1083,30 @@ def camera_edit(
     wait: WaitOption = True,
     as_json: JsonOption = False,
 ) -> None:
-    """Change camera fields; only that camera restarts."""
+    """Change camera fields; only that camera restarts.
+
+    On a v2 config this is a merge patch of the camera: `sensors` and `streams`
+    are lists, replaced whole (pass them as YAML, e.g. --set 'streams=[...]').
+    """
     patch = build_patch(sets or [], unsets or [])
     if not patch:
         raise _fail("nothing to change; pass --set or --unset")
     remote = connect(config, endpoint, token_file, ca_file)
+    if remote.v2_config:
+        assert remote.v2 is not None
+        camera_id = str(_find_camera_v2(remote, name, port)["id"])
+        with _handled():
+            result = remote.v2.patch_camera(
+                camera_id,
+                patch,
+                revision=remote.v2.seen_revision,
+                dry_run=dry_run,
+                allow_disruption=allow_disruption,
+                wait=wait,
+            )
+        _report_change(remote, result, f"updated {camera_id}", dry_run=dry_run, as_json=as_json)
+        return
+    _no_dry_run_in_v1(dry_run)
     camera, revision = _find_camera(remote, name, port)
     with _handled():
         op = remote.write("PATCH", _camera_path(camera), patch, revision=revision, wait=wait)
@@ -842,8 +1115,10 @@ def camera_edit(
 
 @camera_app.command("remove")
 def camera_remove(
-    name: Annotated[str, typer.Argument(help="Camera name.")],
+    name: Annotated[str, typer.Argument(help="Camera name (v2: camera ID or name).")],
     port: PortOption = None,
+    dry_run: DryRunOption = False,
+    allow_disruption: ChangeDisruptionOption = False,
     config: ConfigOption = None,
     endpoint: EndpointOption = None,
     token_file: TokenFileOption = None,
@@ -851,8 +1126,22 @@ def camera_remove(
     wait: WaitOption = True,
     as_json: JsonOption = False,
 ) -> None:
-    """Remove a camera from the YAML and stop only its stream."""
+    """Remove a camera from the YAML and stop only its stream (v2: and its scene)."""
     remote = connect(config, endpoint, token_file, ca_file)
+    if remote.v2_config:
+        assert remote.v2 is not None
+        camera_id = str(_find_camera_v2(remote, name, port)["id"])
+        with _handled():
+            result = remote.v2.delete_camera(
+                camera_id,
+                revision=remote.v2.seen_revision,
+                dry_run=dry_run,
+                allow_disruption=allow_disruption,
+                wait=wait,
+            )
+        _report_change(remote, result, f"removed {camera_id}", dry_run=dry_run, as_json=as_json)
+        return
+    _no_dry_run_in_v1(dry_run)
     camera, revision = _find_camera(remote, name, port)
     with _handled():
         op = remote.write("DELETE", _camera_path(camera), revision=revision, wait=wait)
@@ -860,9 +1149,13 @@ def camera_remove(
 
 
 def _camera_action_command(action: str, summary: str) -> None:
+    toggle = action in {"enable", "disable"}
+
     def command(
-        name: Annotated[str, typer.Argument(help="Camera name.")],
+        name: Annotated[str, typer.Argument(help="Camera name (v2: camera ID or name).")],
         port: PortOption = None,
+        dry_run: DryRunOption = False,
+        allow_disruption: ChangeDisruptionOption = False,
         config: ConfigOption = None,
         endpoint: EndpointOption = None,
         token_file: TokenFileOption = None,
@@ -871,9 +1164,30 @@ def _camera_action_command(action: str, summary: str) -> None:
         as_json: JsonOption = False,
     ) -> None:
         remote = connect(config, endpoint, token_file, ca_file)
+        if remote.v2_config:
+            assert remote.v2 is not None
+            camera_id = str(_find_camera_v2(remote, name, port)["id"])
+            with _handled():
+                if toggle:
+                    result = remote.v2.patch_camera(
+                        camera_id,
+                        {"enabled": action == "enable"},
+                        revision=remote.v2.seen_revision,
+                        dry_run=dry_run,
+                        allow_disruption=allow_disruption,
+                        wait=wait,
+                    )
+                else:
+                    if dry_run:
+                        raise _fail("actions have no dry run; they affect only this camera", 2)
+                    result = remote.v2.camera_action(camera_id, cast(Action, action), wait=wait)
+            verb = f"{action} {camera_id}"
+            _report_change(remote, result, verb, dry_run=dry_run, as_json=as_json)
+            return
+        _no_dry_run_in_v1(dry_run)
         camera, revision = _find_camera(remote, name, port)
         with _handled():
-            if action in {"enable", "disable"}:
+            if toggle:
                 op = remote.write(
                     "PATCH",
                     _camera_path(camera),
@@ -896,6 +1210,143 @@ _camera_action_command("disable", "Disable a camera in the YAML and stop it.")
 _camera_action_command("start", "Start a stopped camera (runtime only; YAML unchanged).")
 _camera_action_command("stop", "Stop a camera until started again (runtime only).")
 _camera_action_command("restart", "Restart one camera's publisher.")
+
+
+# ---------------------------------------------------------------------------
+# scene (control API v2)
+# ---------------------------------------------------------------------------
+
+scene_app = typer.Typer(
+    no_args_is_help=True,
+    help=(
+        "Manage scenes on a running instance with a version 2 config: cameras and "
+        "replays that publish on one shared clock."
+    ),
+)
+SceneArgument = Annotated[str, typer.Argument(help="Scene ID.")]
+
+
+@scene_app.command("list")
+def scene_list(
+    config: ConfigOption = None,
+    endpoint: EndpointOption = None,
+    token_file: TokenFileOption = None,
+    ca_file: CaFileOption = None,
+    as_json: JsonOption = False,
+) -> None:
+    """List scenes with their members and clock state."""
+    v2 = connect(config, endpoint, token_file, ca_file).require_v2("scenes")
+    with _handled():
+        scenes = v2.scenes()
+    _emit({"scenes": scenes}) if as_json else print_scenes(scenes)
+
+
+@scene_app.command("get")
+def scene_get(
+    scene_id: SceneArgument,
+    config: ConfigOption = None,
+    endpoint: EndpointOption = None,
+    token_file: TokenFileOption = None,
+    ca_file: CaFileOption = None,
+) -> None:
+    """Print one scene as JSON (membership and clock state)."""
+    v2 = connect(config, endpoint, token_file, ca_file).require_v2("scenes")
+    with _handled():
+        _emit(v2.scene(scene_id))
+
+
+@scene_app.command("set")
+def scene_set(
+    scene_id: SceneArgument,
+    cameras: Annotated[
+        list[str] | None, typer.Option("--camera", help="Member camera ID (repeatable).")
+    ] = None,
+    replays: Annotated[
+        list[str] | None, typer.Option("--replay", help="Member capture replay ID (repeatable).")
+    ] = None,
+    dry_run: DryRunOption = False,
+    allow_disruption: ChangeDisruptionOption = False,
+    config: ConfigOption = None,
+    endpoint: EndpointOption = None,
+    token_file: TokenFileOption = None,
+    ca_file: CaFileOption = None,
+    wait: WaitOption = True,
+    as_json: JsonOption = False,
+) -> None:
+    """Create a scene or replace its members.
+
+    Members restart together on one clock, so forming or changing a running
+    scene usually needs --allow-disruption; preview it with --dry-run.
+    """
+    if not cameras and not replays:
+        raise _fail("a scene needs members; pass --camera or --replay", 2)
+    remote = connect(config, endpoint, token_file, ca_file)
+    v2 = remote.require_v2("scenes")
+    body: dict[str, Any] = {"cameras": list(cameras or [])}
+    if replays:
+        body["replays"] = list(replays)
+    with _handled():
+        result = v2.put_scene(
+            scene_id,
+            body,
+            revision=v2.seen_revision,
+            dry_run=dry_run,
+            allow_disruption=allow_disruption,
+            wait=wait,
+        )
+    _report_change(remote, result, f"set scene {scene_id}", dry_run=dry_run, as_json=as_json)
+
+
+@scene_app.command("remove")
+def scene_remove(
+    scene_id: SceneArgument,
+    dry_run: DryRunOption = False,
+    allow_disruption: ChangeDisruptionOption = False,
+    config: ConfigOption = None,
+    endpoint: EndpointOption = None,
+    token_file: TokenFileOption = None,
+    ca_file: CaFileOption = None,
+    wait: WaitOption = True,
+    as_json: JsonOption = False,
+) -> None:
+    """Dissolve a scene; its cameras stay, each on its own clock."""
+    remote = connect(config, endpoint, token_file, ca_file)
+    v2 = remote.require_v2("scenes")
+    with _handled():
+        result = v2.delete_scene(
+            scene_id,
+            revision=v2.seen_revision,
+            dry_run=dry_run,
+            allow_disruption=allow_disruption,
+            wait=wait,
+        )
+    _report_change(remote, result, f"removed scene {scene_id}", dry_run=dry_run, as_json=as_json)
+
+
+def _scene_action_command(action: str, summary: str) -> None:
+    def command(
+        scene_id: SceneArgument,
+        config: ConfigOption = None,
+        endpoint: EndpointOption = None,
+        token_file: TokenFileOption = None,
+        ca_file: CaFileOption = None,
+        wait: WaitOption = True,
+        as_json: JsonOption = False,
+    ) -> None:
+        remote = connect(config, endpoint, token_file, ca_file)
+        v2 = remote.require_v2("scene actions")
+        with _handled():
+            v2.require("scene-actions")
+            op = v2.scene_action(scene_id, cast(Action, action), wait=wait)
+        _emit(op) if as_json else _print_operation(remote, op, f"{action} scene {scene_id}")
+
+    command.__doc__ = summary
+    scene_app.command(action)(command)
+
+
+_scene_action_command("start", "Start every member of a scene together (runtime only).")
+_scene_action_command("stop", "Stop every member of a scene (runtime only).")
+_scene_action_command("restart", "Restart a scene's members on a new shared clock.")
 
 
 # ---------------------------------------------------------------------------
@@ -959,6 +1410,17 @@ def config_show(
 ) -> None:
     """Print the effective configuration (secrets redacted)."""
     remote = connect(config, endpoint, token_file, ca_file)
+    if remote.v2_config:
+        assert remote.v2 is not None
+        with _handled():
+            data = remote.v2.config()
+        if as_json:
+            _emit(data)
+            return
+        console.print(yaml.safe_dump(data["declared"], sort_keys=False).rstrip(), markup=False)
+        if data.get("pending_reload"):
+            error_console.print("[yellow]the file changed on disk; run `vcam config reload`[/]")
+        return
     with _handled():
         data = remote.get("config")
     if as_json:
@@ -1000,21 +1462,36 @@ def config_plan(
 
 
 def _make_plan(remote: Remote, file: Path | None) -> dict[str, Any]:
-    with _handled():
-        if file is None:
-            return remote.client.request("POST", "config/plan", {})
+    text = None
+    if file is not None:
         try:
             text = file.read_text(encoding="utf-8")
         except OSError as exc:
             raise _fail(f"cannot read {file}: {exc.strerror or exc}") from exc
+    with _handled():
+        # A v2 document, or any plan against a v2 config, is planned through /api/v2.
+        if remote.v2 is not None and (remote.v2_config or _declares_v2(text)):
+            return remote.v2.plan(text)
+        if text is None:
+            return remote.client.request("POST", "config/plan", {})
         revision = remote.get("config")["revision"]
         return remote.client.request("POST", "config/plan", {"text": text}, revision=revision)
+
+
+def _declares_v2(text: str | None) -> bool:
+    if text is None:
+        return False
+    from .config import text_version
+
+    return text_version(text) == 2
 
 
 def _apply_plan(
     remote: Remote, plan: dict[str, Any], allow_disruption: bool, wait: bool
 ) -> dict[str, Any]:
     with _handled():
+        if remote.v2 is not None and isinstance(plan.get("cameras"), list):
+            return remote.v2.apply(plan, allow_disruption=allow_disruption, wait=wait)
         return remote.write(
             "POST",
             "config/apply",
@@ -1063,7 +1540,11 @@ def config_reload(
     """Preview converging to the YAML on disk; --apply makes it so."""
     remote = connect(config, endpoint, token_file, ca_file)
     with _handled():
-        plan = remote.client.request("POST", "config/reload", {"preview": True})
+        if remote.v2_config:
+            assert remote.v2 is not None
+            plan = remote.v2.reload_plan()
+        else:
+            plan = remote.client.request("POST", "config/reload", {"preview": True})
     if not apply:
         _emit(plan) if as_json else print_plan(plan)
         return
@@ -1135,5 +1616,6 @@ def register(app: typer.Typer) -> None:
     app.command("events")(events)
     app.command("logs")(logs)
     app.add_typer(camera_app, name="camera")
+    app.add_typer(scene_app, name="scene")
     app.add_typer(engine_app, name="engine")
     app.add_typer(config_app, name="config")
