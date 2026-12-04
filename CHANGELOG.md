@@ -27,6 +27,49 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-04
+
+### Added
+
+- **Camera model v2 (preview).** A `version: 2` configuration file describes
+  cameras with several sensors and streams, scenes and replays. See
+  [docs/camera-model.md](docs/camera-model.md). Version 1 files keep working
+  unchanged.
+  - A camera can have several sensors, such as visible and thermal, and several
+    streams, such as main and sub. Each stream is published at its own path,
+    `<camera>/<stream>` by default.
+  - The streams of a file camera with more than one source share one clock and
+    stay frame-locked. A scene puts several cameras on one clock.
+    `sync_sensors: false` runs every stream independently.
+  - `vcam config migrate [--dry-run]` rewrites a version 1 file as version 2.
+    It keeps every RTSP URL, keeps the original as `<file>.v1.bak`, and refuses
+    to write unless the result serves exactly the same cameras.
+- **Control API v2** at `/api/v2`, next to v1. `GET /api/v1/status` lists the
+  versions in `api_versions`, and `GET /api/v2/status` lists the capabilities
+  the engine supports.
+  - Read cameras, scenes, replays and stream URLs, and follow their changes on
+    `/api/v2/events`.
+  - Create, edit and delete cameras and scenes. Edits keep the file's comments.
+    Every change can be previewed with `dry_run=true`. A change that restarts
+    more than it edits needs `allow_disruption=true`.
+  - A rejected media file returns `422 admission_failed` with one reason code
+    for each camera, sensor and stream that failed.
+  - Start, stop or restart one camera's clock, a whole scene, or a single
+    camera inside a running scene, while everything else keeps playing. A
+    stopped clock or scene member stays stopped across engine restarts until
+    it is started again.
+
+### Changed
+
+- Applying a configuration change restarts only what it affects. Editing a
+  camera with its own clock restarts that camera; changing a scene re-forms
+  that scene on a new epoch; changing a replay restarts that replay. Only
+  server and ingest settings still restart the whole engine. Plans from v1 and
+  v2 report the scoped footprint.
+- Version 1 camera writes, `vcam add` and v1 config plans return
+  `409 config_version_mismatch` on a version 2 file instead of rewriting it in
+  version 1 format.
+
 ## [0.7.0] - 2026-11-25
 
 ### Added
@@ -324,7 +367,8 @@ separate qualification; these results are not a universal synchronization SLA.
 ---
 
 <!-- version diff links ────────────────────────────────────────────────────── -->
-[Unreleased]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.4.1...v0.5.0
