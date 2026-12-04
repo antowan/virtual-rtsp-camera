@@ -234,7 +234,10 @@ def plan_changes(current: CameraStack, target: CameraStack) -> ChangePlan:
         restart.append("clock configuration takes effect on the next `vcam run`")
     if _dump(current.ingest) != _dump(target.ingest):
         engine.append("ingest settings changed")
-    if _dump(current.control) != _dump(target.control):
+    # Media roots are read on each /assets request; they need no restart.
+    if current.control.model_dump(mode="json", exclude={"media_roots"}) != (
+        target.control.model_dump(mode="json", exclude={"media_roots"})
+    ):
         restart.append("control settings take effect on the next `vcam run`")
 
     before = enabled_by_key(current)

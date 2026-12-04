@@ -98,6 +98,8 @@ control:
   tls_key: certs/control.key
   # Only if a separate browser origin should be able to call the API:
   allowed_origins: [https://console.example]
+  # Directories clients may browse for sources through /api/v2/assets:
+  media_roots: [media]
 ```
 
 Add any client-facing Host name used with a wildcard bind to `allowed_hosts`;
@@ -148,7 +150,9 @@ member stop it alone or rejoin it on the scene's running epoch (without it they
 return `409 scene_action_required`). With capability `scoped-apply`, changes restart
 only the cameras, clocks and replays they affect. With capability
 `shared-pipeline`, the streams of a sensor outside a clock share one ffmpeg, so
-they start, stop and restart together. v2 events (`camera`, `stream`, `scene`, plus `engine`
+they start, stop and restart together. With capability `assets`, `GET /assets`
+lists the media files under `control.media_roots` and `POST /assets/probe`
+describes one of them; see [Assets](camera-model.md#assets). v2 events (`camera`, `stream`, `scene`, plus `engine`
 and `config`) name cameras by ID and have their own cursors; a v1
 `Last-Event-ID` returns `409 event_cursor_wrong_instance`.
 

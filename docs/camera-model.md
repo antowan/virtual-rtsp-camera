@@ -1,13 +1,14 @@
 # Camera model (v2)
 
-> **Status: phases 1 and 2 shipped (scoped apply, rejoin, shared sensor
-> pipeline), the rest proposed.** The engine serves `version: 2` files,
+> **Status: phases 1, 2 and 3a shipped (scoped apply, rejoin, shared sensor
+> pipeline, assets), the rest proposed.** The engine serves `version: 2` files,
 > including cameras with several sensors and streams, camera clocks and
 > pre-encoded renditions. `vcam config migrate` converts v1 files. `/api/v2`
 > reads and changes cameras and scenes, with plans, admission reason codes and
 > events, starts, stops or restarts one clock or one scene member, and applies
 > changes by restarting only what they affect. The streams of a sensor outside
-> a clock share one ffmpeg (see [Phases](#phases)). Everything else here is the
+> a clock share one ffmpeg, and clients can list and probe media files under
+> configured roots (see [Phases](#phases)). Everything else here is the
 > target contract for the engine refactor and for clients such as the web UI.
 > v1 configurations keep loading; see [Migration from v1](#migration-from-v1).
 
@@ -427,6 +428,50 @@ Everything not listed here behaves as in v1.
 | `422 media_preflight_failed`, one generic message | `422 admission_failed`, with per-source reason codes |
 | Capabilities `camera-crud`, `camera-actions` | `cameras` |
 
+### Assets
+
+Assets are the media files a client can pick as a source without typing a
+path (capability `assets`). They live under media roots, a list of
+directories in the `control` section:
+
+```yaml
+control:
+  enabled: true
+  media_roots: [media, /srv/vcam/clips]   # relative roots resolve next to the config file
+```
+
+A root is named by its entry exactly as written (`media`, `/srv/vcam/clips`).
+Roots take effect on the next request, without restarting anything. With no
+roots, `GET /assets` returns an empty list.
+
+- `GET /assets` lists the roots: `{"roots": [{"root": "media", "available": true}]}`.
+  `available` is false when the directory is missing.
+- `GET /assets?root=media&path=day1` lists one directory, without recursing:
+  `{"root", "path", "entries": [...], "truncated"}`. `path` defaults to the
+  root itself. Entries are sorted by name, at most 1000 per directory.
+  - A directory: `{"name", "kind": "directory", "path"}`.
+  - A media file: `{"name", "kind", "path", "size", "modified", "source"}`,
+    where `kind` is `video` (`.mp4`, `.m4v`, `.mov`, `.mkv`, `.ts`, `.mts`,
+    `.avi`, `.webm`, `.h264`, `.264`) or `capture` (`.pcap`, `.pcapng`),
+    `modified` is RFC 3339 UTC and `source` is the value to put in a sensor,
+    stream or replay `source`: the root as written joined with `path`.
+  - Other files and hidden entries (names starting with `.`) are left out.
+- `POST /assets/probe` with `{"root": "media", "path": "day1/gate.mp4"}`
+  describes one video file: `{"root", "path", "source", "kind", "media",
+  "scene"}`.
+  - `media`: `codec`, `width`, `height`, `fps`, `duration`, `bitrate`,
+    `pix_fmt`, `has_audio`, as `/diagnostics/probe` reports them.
+  - `scene`: whether the file can play on a clock (a camera clock or a scene),
+    by the same admission rules: `{"eligible": true, "fps", "frame_count"}` or
+    `{"eligible": false, "code", "reason"}` with an admission reason code, or
+    `null` when the engine has no synchronized playback (PyAV) installed.
+    Scene members must also agree with each other on `fps` and `frame_count`.
+
+`path` is relative to the root, uses `/` and must not contain `..`, empty or
+hidden segments. A path that resolves outside its root, including through a
+symbolic link, is reported as not found, and listings leave such links out.
+Captures are listed but not probed until scene replays (phase 3b).
+
 ### Impact and confirmation
 
 Every configuration change (`POST`, `PUT`, `PATCH`, `DELETE` on cameras and
@@ -573,6 +618,9 @@ request), otherwise `rejoining`.
 | HTTP | Code | When |
 | --- | --- | --- |
 | 404 | `camera_not_found`, `scene_not_found`, `replay_not_found` | Unknown ID |
+| 404 | `asset_root_not_found`, `asset_not_found` | Unknown media root; missing asset, or one outside its root |
+| 422 | `invalid_asset_path`, `unsupported_asset` | Malformed asset path; probing anything but a video file |
+| 422 / 429 | `probe_failed` / `diagnostics_busy` | The file cannot be probed; all probe workers are busy |
 | 409 | `disruption_required` | Disruptive plan without `allow_disruption=true` |
 | 409 | `scene_action_required` | Per-camera action on a scene member, on an engine without `camera-rejoin` |
 | 409 | `path_in_use`, `listener_unavailable`, `id_in_use` | Address or ID conflict |
@@ -709,8 +757,14 @@ remove them.
    epoch, a scene member leaving and rejoining leaves the shared ffmpeg
    running, and re-forming the scene leaves the shared camera playing; each
    plan names only what it restarts.
-3. **Assets and scene replays.** Media roots, listing and probe; replays on a
-   shared scene timeline (capability `replay-scenes`).
+3. **Assets and scene replays**, in two pull requests:
+   - **3a. Assets** (capability `assets`). `control.media_roots`, `GET /assets`
+     to list roots and one directory at a time, and `POST /assets/probe` for
+     one video file, including whether it can play on a clock. Each listed
+     file carries the `source` value to use, so cameras keep plain paths.
+     Roots apply without a restart. Captures are listed, not probed.
+   - **3b. Scene replays** (capability `replay-scenes`). Replays on a shared
+     scene timeline that late readers join at a keyframe, and capture probes.
 4. **Synchronized transcoding.** Transcoded renditions and effects on
    synchronized sensors.
 5. **Device features.** Per-camera credentials, ONVIF identity, network faults,

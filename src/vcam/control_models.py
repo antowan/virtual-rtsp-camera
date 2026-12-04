@@ -107,6 +107,13 @@ class ProbeSensor(RequestBody):
     sensor: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
 
+class AssetRef(RequestBody):
+    """``/api/v2/assets/probe``: one file under one media root."""
+
+    root: str = Field(min_length=1, max_length=1024)
+    path: str = Field(min_length=1, max_length=1024)
+
+
 class ErrorDetails(BaseModel):
     code: str
     message: str
