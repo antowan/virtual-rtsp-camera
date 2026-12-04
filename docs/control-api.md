@@ -188,6 +188,53 @@ op = client.request(
 result = client.wait(op["id"])
 ```
 
+For [camera model v2](camera-model.md#control-api-v2), `ControlClientV2` wraps
+`/api/v2` with one method per resource and action. `connect` reads
+`api_versions` from `GET /api/v1/status` and refuses an engine without v2
+(`unsupported_api`). Camera and scene changes take `dry_run` (returns the
+plan, changes nothing) and `allow_disruption`; without it, a change that
+restarts anything else fails with `disruption_required` and the plan in
+`details["plan"]`. Pass the `revision` you read to make the change fail with
+`revision_mismatch` if the config changed since; without it, the client reads
+the current revision just before writing. Changes wait for their operation
+unless `wait=False`.
+
+```python
+from vcam.control_client_v2 import ControlClientV2
+
+token = read_token_file(Path(descriptor["token_file"]))
+client = ControlClientV2.connect(descriptor["endpoint"], token=token)
+client.create_camera(
+    {
+        "id": "door",
+        "sensors": [{"id": "cam", "source": "door.mp4"}],
+        "streams": [{"name": "main", "sensor": "cam"}],
+    }
+)
+plan = client.put_scene("entrance", {"cameras": ["gate", "door"]}, dry_run=True)
+if plan["disruptive"]:
+    print("restarts:", [c["id"] for c in plan["cameras"] if c["effect"] != "none"])
+client.put_scene("entrance", {"cameras": ["gate", "door"]}, allow_disruption=True)
+client.scene_action("entrance", "restart")
+```
+
+### The CLI on a v2 config
+
+When the engine serves v2 and its config declares `version: 2`, `vcam camera`,
+`vcam config` and the `vcam scene` group use `/api/v2`; `vcam status` says so on
+its `api` line. On a v1 config they use v1, as before.
+
+- Cameras are named by ID, or by display name when exactly one camera has it.
+- `vcam camera add SOURCE --name ID` creates one sensor (`cam`) and one stream
+  (`main`). `--set` keys are camera fields, and `vcam camera edit --set` is a
+  merge patch: `sensors` and `streams` are lists and are replaced whole.
+- `add`, `edit`, `remove`, `enable` and `disable` accept `--dry-run` to print the
+  plan, and `--allow-disruption` to accept restarting other cameras or scenes.
+  A refused change prints the plan and exits with status 2.
+- `vcam scene list|get`, `vcam scene set ID --camera A --camera B [--replay R]`,
+  `vcam scene remove ID` and `vcam scene start|stop|restart ID`.
+- `vcam config plan|apply FILE` plans a `version: 2` document through v2.
+
 Errors have the shape `{"error":{"code":"…","message":"…","request_id":"…","details":{}}}`.
 Check the operation's `config_persisted`, `applied` and error details:
 atomic replacement of the YAML and changing child processes are different

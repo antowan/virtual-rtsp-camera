@@ -24,6 +24,8 @@ from .errors import VcamError
 
 MAX_RESPONSE = 16 * 1024 * 1024
 MAX_EVENT = 64 * 1024
+# Control API majors a client can address (`/api/v1`, `/api/v2`).
+API_VERSIONS = (1, 2)
 
 
 class ControlClientError(VcamError):
@@ -54,7 +56,9 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def _base_url(endpoint: str) -> str:
+def _base_url(endpoint: str, api_version: int = 1) -> str:
+    if api_version not in API_VERSIONS:
+        raise ValueError(f"unsupported control API version {api_version}")
     parsed = urlsplit(endpoint)
     host = parsed.hostname
     if (
@@ -63,7 +67,7 @@ def _base_url(endpoint: str) -> str:
         or parsed.username is not None
         or parsed.password is not None
         or parsed.port == 0
-        or parsed.path.rstrip("/") not in {"", "/api/v1"}
+        or parsed.path.rstrip("/") not in {"", *(f"/api/v{v}" for v in API_VERSIONS)}
         or parsed.query
         or parsed.fragment
     ):
@@ -76,7 +80,7 @@ def _base_url(endpoint: str) -> str:
         local = host == "localhost"
     if not local and parsed.scheme != "https":
         raise ValueError("remote control endpoints require HTTPS")
-    return f"{parsed.scheme}://{parsed.netloc}/api/v1"
+    return f"{parsed.scheme}://{parsed.netloc}/api/v{api_version}"
 
 
 def _header_value(value: str) -> str:
@@ -124,8 +128,10 @@ class ControlClient:
         token: str,
         ssl_context: ssl.SSLContext | None = None,
         timeout: float = 5,
+        api_version: int = 1,
     ) -> None:
-        self.base_url = _base_url(endpoint)
+        self.base_url = _base_url(endpoint, api_version)
+        self.api_version = api_version
         if timeout <= 0:
             raise ValueError("control timeout must be positive")
         if ssl_context is not None and (
@@ -133,13 +139,27 @@ class ControlClient:
         ):
             raise ValueError("HTTPS must verify the certificate and hostname")
         self.timeout = timeout
+        self._token = token
+        self._ssl_context = ssl_context
         self._authorization = "Bearer " + _header_value(token)
         self._opener = build_opener(
             ProxyHandler({}), _NoRedirect(), HTTPSHandler(context=ssl_context)
         )
 
+    def for_version(self, api_version: int) -> ControlClient:
+        """A client for another API major of the same endpoint, with the same credentials."""
+        if api_version == self.api_version:
+            return self
+        return ControlClient(
+            self.base_url,
+            token=self._token,
+            ssl_context=self._ssl_context,
+            timeout=self.timeout,
+            api_version=api_version,
+        )
+
     def _url(self, path: str) -> str:
-        relative = path.removeprefix("/api/v1/").removeprefix("/")
+        relative = path.removeprefix(f"/api/v{self.api_version}/").removeprefix("/")
         parsed = urlsplit(relative)
         if (
             parsed.scheme

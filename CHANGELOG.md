@@ -27,6 +27,17 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `ControlClientV2` (`vcam.control_client_v2`): a Python client for control API
+  v2 with one method per resource and action, version discovery, dry runs, and
+  disruption plans in errors.
+- On an engine that serves v2 and owns a `version: 2` config, `vcam camera` and
+  `vcam config` use `/api/v2`: cameras by ID, `--dry-run` and
+  `--allow-disruption` on changes. A new `vcam scene` group lists, sets,
+  removes, starts, stops and restarts scenes. `vcam status` shows the API
+  versions the engine serves.
+
 ## [0.7.0] - 2026-11-25
 
 ### Added
