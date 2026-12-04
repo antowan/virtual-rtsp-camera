@@ -1,14 +1,15 @@
 # Camera model (v2)
 
-> **Status: phases 1 and 2 shipped (scoped apply, rejoin, shared sensor pipeline), the rest proposed.** The
-> engine serves `version: 2` files, including cameras with several sensors and
-> streams, camera clocks and pre-encoded renditions. `vcam config migrate`
-> converts v1 files. `/api/v2` reads and changes cameras and scenes, with plans,
-> admission reason codes and events, starts, stops or restarts one clock or one
-> scene member, and applies changes by restarting only what they affect. The
-> streams of a sensor outside a clock share one ffmpeg (see [Phases](#phases)). Everything else here is the
-> target contract for the engine refactor and for clients such as the web UI. v1 configurations keep loading; see
-> [Migration from v1](#migration-from-v1).
+> **Status: phases 1 and 2 shipped (scoped apply, rejoin, shared sensor
+> pipeline), the rest proposed.** The engine serves `version: 2` files,
+> including cameras with several sensors and streams, camera clocks and
+> pre-encoded renditions. `vcam config migrate` converts v1 files. `/api/v2`
+> reads and changes cameras and scenes, with plans, admission reason codes and
+> events, starts, stops or restarts one clock or one scene member, and applies
+> changes by restarting only what they affect. The streams of a sensor outside
+> a clock share one ffmpeg (see [Phases](#phases)). Everything else here is the
+> target contract for the engine refactor and for clients such as the web UI.
+> v1 configurations keep loading; see [Migration from v1](#migration-from-v1).
 
 ## Why a new model
 
@@ -702,6 +703,12 @@ remove them.
      Clocked streams already cost little (about 0.5 % of a core each) and stay
      as they are. A malformed key in the YAML file is reported as invalid
      YAML instead of a traceback.
+
+   A live test runs 2a, 2b and 2c in one engine: a scene and a camera with a
+   shared sensor. Editing or stopping the shared camera leaves the scene on its
+   epoch, a scene member leaving and rejoining leaves the shared ffmpeg
+   running, and re-forming the scene leaves the shared camera playing; each
+   plan names only what it restarts.
 3. **Assets and scene replays.** Media roots, listing and probe; replays on a
    shared scene timeline (capability `replay-scenes`).
 4. **Synchronized transcoding.** Transcoded renditions and effects on
