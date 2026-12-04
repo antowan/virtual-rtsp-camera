@@ -678,18 +678,78 @@ def test_slow_readiness_does_not_block_commands_or_mark_replaced_publisher_ready
     old = ("http://127.0.0.1:9997", 12, (("old", 34),))
     new = (old[0], 12, (("new", 56),))
     try:
-        assert reader.sample({8554: old}) == {8554: None}
+        assert reader.sample({8554: old}) == {8554: {}}
         assert entered.wait(2)
         op = owner.engine_action("start", allow_disruption=False, idempotency_key=None)
         owner.supervisor._drain_commands()
         assert owner.operation(op["id"])["applied"]
         release.set()
         reader.pending[old].result(timeout=2)
-        assert reader.sample({8554: new}) == {8554: None}
+        assert reader.sample({8554: new}) == {8554: {}}
         reader.pending[new].result(timeout=2)
-        assert reader.sample({8554: new}) == {8554: {"cam"}}
+        assert reader.sample({8554: new}) == {8554: {("new", 56): {"cam"}}}
     finally:
         release.set()
+        reader.close()
+
+
+def test_one_publisher_restarting_leaves_its_neighbours_known(monkeypatch) -> None:
+    from vcam.control import _PathReadiness
+
+    ready = {"gate": {"ready": True}, "lobby": {"ready": True}}
+    reads = []
+
+    def paths(_self):
+        reads.append(dict(ready))
+        return dict(ready)
+
+    monkeypatch.setattr("vcam.control.MediaMTXClient.list_paths", paths)
+    reader = _PathReadiness()
+    gate, lobby, again = ("gate-1", 10), ("lobby-1", 11), ("lobby-2", 12)
+    before = ("http://127.0.0.1:9997", 5, (gate, lobby))
+    after = (before[0], 5, (gate, again))
+    try:
+        reader.sample({8554: before})
+        reader.pending[before].result(timeout=2)
+        both = {"gate", "lobby"}
+        assert reader.sample({8554: before}) == {8554: {gate: both, lobby: both}}
+
+        # lobby restarts: what was read still stands for gate, and says nothing
+        # about the new lobby publisher, even though its path was ready before.
+        ready["lobby"] = {"ready": False}
+        assert reader.sample({8554: after}) == {8554: {gate: both}}
+        # The listener is asked again at once, not after the usual pause.
+        reader.pending[after].result(timeout=2)
+        assert len(reads) == 2
+        assert reader.sample({8554: after}) == {8554: {gate: {"gate"}, again: {"gate"}}}
+
+        # A new listener (the server restarted) starts from nothing.
+        moved = (before[0], 6, (gate, again))
+        assert reader.sample({8554: moved}) == {8554: {}}
+    finally:
+        reader.close()
+
+
+def test_a_listener_that_does_not_answer_is_not_asked_on_every_tick(monkeypatch) -> None:
+    from vcam.control import _PathReadiness
+    from vcam.mediamtx import MediaMTXAPIError
+
+    calls = []
+
+    def refused(_self):
+        calls.append(1)
+        raise MediaMTXAPIError("connection refused")
+
+    monkeypatch.setattr("vcam.control.MediaMTXClient.list_paths", refused)
+    reader = _PathReadiness()
+    target = ("http://127.0.0.1:9997", 5, (("cam-1", 10),))
+    try:
+        reader.sample({8554: target})
+        reader.pending[target].result(timeout=2)
+        for _ in range(5):
+            assert reader.sample({8554: target}) == {8554: {}}
+        assert len(calls) == 1
+    finally:
         reader.close()
 
 

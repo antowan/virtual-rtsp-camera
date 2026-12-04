@@ -451,16 +451,24 @@ class _Plan:
         return self.plan.disruptive if self.v2_disruptive is None else self.v2_disruptive
 
 
-_PathTarget = tuple[str, int | None, tuple[tuple[str, int | None], ...]]
+_Publisher = tuple[str, int | None]
+_Listener = tuple[str, int | None]
+_PathTarget = tuple[str, int | None, tuple[_Publisher, ...]]
 
 
 class _PathReadiness:
-    """Only accept observations for the same listener and publisher generations."""
+    """Which paths are ready on each listener, for the publishers a read can speak for.
+
+    A read says nothing about a publisher that started after it, so a replaced
+    publisher is unknown until the next read lands. The publishers that were
+    there before keep what was last read for them: one camera restarting does
+    not make its neighbours on the same listener unknown.
+    """
 
     def __init__(self) -> None:
         self.pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="vcam-path-status")
         self.pending: dict[_PathTarget, Future[set[str] | None]] = {}
-        self.observed: dict[_PathTarget, tuple[float, set[str] | None]] = {}
+        self.observed: dict[_Listener, tuple[float, dict[_Publisher, set[str]]]] = {}
 
     @staticmethod
     def _read(url: str) -> set[str] | None:
@@ -470,21 +478,41 @@ class _PathReadiness:
             return None
         return {name for name, path in paths.items() if path.get("ready")}
 
-    def sample(self, targets: dict[int, _PathTarget]) -> dict[int, set[str] | None]:
+    def sample(self, targets: dict[int, _PathTarget]) -> dict[int, dict[_Publisher, set[str]]]:
+        """The ready paths of each port, by the publishers they were read for.
+
+        A publisher missing from a port's mapping has not been observed yet.
+        """
         now = time.monotonic()
         active = set(targets.values())
-        self.observed = {key: result for key, result in self.observed.items() if key in active}
+        listeners = {key[:2] for key in active}
+        self.observed = {k: seen for k, seen in self.observed.items() if k in listeners}
         for key, future in list(self.pending.items()):
             if future.done():
                 del self.pending[key]
                 if key in active:
-                    self.observed[key] = now, future.result()
-        for key in sorted(targets.values(), key=lambda k: self.observed.get(k, (0, None))[0]):
+                    ready = future.result()
+                    self.observed[key[:2]] = (
+                        now,
+                        {} if ready is None else dict.fromkeys(key[2], ready),
+                    )
+
+        def seen(key: _PathTarget) -> tuple[float, dict[_Publisher, set[str]]]:
+            return self.observed.get(key[:2], (0.0, {}))
+
+        for key in sorted(active, key=lambda k: seen(k)[0]):
             if len(self.pending) >= 2:
                 break
-            if key not in self.pending and now - self.observed.get(key, (0, None))[0] >= 0.5:
+            at, known = seen(key)
+            # A listener that answered is read again at once for a publisher it
+            # has not seen; one that did not answer is left alone for a while.
+            overdue = now - at >= 0.5 or (bool(known) and not known.keys() >= set(key[2]))
+            if key not in self.pending and overdue:
                 self.pending[key] = self.pool.submit(self._read, key[0])
-        return {port: self.observed.get(key, (0, None))[1] for port, key in targets.items()}
+        return {
+            port: {p: paths for p, paths in seen(key)[1].items() if p in key[2]}
+            for port, key in targets.items()
+        }
 
     def close(self) -> None:
         self.pool.shutdown(wait=True, cancel_futures=True)
@@ -643,7 +671,10 @@ class Controller:
                 {
                     "port": port,
                     "name": name,
-                    "state": _camera_state(runtime, ready.get(port)),
+                    "state": _camera_state(
+                        runtime,
+                        ready.get(port, {}).get((runtime.generation, runtime.process.pid)),
+                    ),
                     "mode": runtime.mode.value,
                     "running": runtime.process.running,
                     "generation": runtime.generation,
