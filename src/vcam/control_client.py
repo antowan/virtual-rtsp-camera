@@ -24,6 +24,9 @@ from .errors import VcamError
 
 MAX_RESPONSE = 16 * 1024 * 1024
 MAX_EVENT = 64 * 1024
+# A change can probe media before the engine answers (ffprobe allows 20 s per
+# file), so a write gets longer than a read before the client gives up on it.
+WRITE_TIMEOUT = 60.0
 # Control API majors a client can address (`/api/v1`, `/api/v2`).
 API_VERSIONS = (1, 2)
 
@@ -41,6 +44,31 @@ class ControlClientError(VcamError):
         self.status = status
         self.details = details or {}
         super().__init__(message)
+
+
+class OperationFailed(ControlClientError):
+    """The engine accepted the request, then the operation failed or was cancelled.
+
+    ``details`` carries the operation ``id`` and, for config changes,
+    ``config_persisted`` and ``applied``: a change that was saved but not
+    applied must be fixed, not blindly retried.
+    """
+
+
+def _timed_out(exc: BaseException) -> bool:
+    return isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError)
+
+
+def _no_answer(method: str, timeout: float, exc: BaseException) -> ControlClientError:
+    if method != "GET" and _timed_out(exc):
+        # The request reached the engine, or may have: say so instead of
+        # "cannot reach", which invites a retry that can fail or repeat.
+        return ControlClientError(
+            f"no answer within {timeout:g} s; the change may still have been made, "
+            "so check before retrying",
+            code="outcome_unknown",
+        )
+    return ControlClientError("cannot reach control endpoint", code="unavailable")
 
 
 @dataclass(frozen=True)
@@ -183,7 +211,7 @@ class ControlClient:
                     payload = None
             raise _error_from(payload, "http_error", exc.code) from exc
         except (URLError, HTTPException, OSError) as exc:
-            raise ControlClientError("cannot reach control endpoint", code="unavailable") from exc
+            raise _no_answer(request.get_method(), timeout, exc) from exc
 
     def request(
         self,
@@ -205,10 +233,14 @@ class ControlClient:
             headers["Content-Type"] = "application/json"
             body = json.dumps(payload, allow_nan=False).encode()
         request = Request(self._url(path), body, headers, method=method)
+        if timeout is None:
+            timeout = self.timeout if method == "GET" else max(self.timeout, WRITE_TIMEOUT)
         try:
-            with self._open(request, self.timeout if timeout is None else timeout) as response:
+            with self._open(request, timeout) as response:
                 return _json(response)
         except (HTTPException, OSError) as exc:
+            if method != "GET" and _timed_out(exc):
+                raise _no_answer(method, timeout, exc) from exc
             raise ControlClientError("interrupted control response", code="unavailable") from exc
 
     def wait(self, operation_id: str, *, timeout: float = 60) -> dict[str, Any]:
@@ -227,11 +259,10 @@ class ControlClient:
             if state == "succeeded":
                 return op
             if state in ("failed", "cancelled"):
-                failure = _error_from(op, "operation_" + state)
-                failure.details.update(
-                    {k: op[k] for k in ("config_persisted", "applied", "id") if k in op}
-                )
-                raise failure
+                cause = _error_from(op, "operation_" + state)
+                details = dict(cause.details)
+                details.update({k: op[k] for k in ("config_persisted", "applied", "id") if k in op})
+                raise OperationFailed(str(cause), code=cause.code, details=details)
             if state not in ("queued", "running"):
                 raise ControlClientError("unrecognized operation state", code="invalid_response")
             time.sleep(min(delay, max(0.0, deadline - time.monotonic())))

@@ -27,6 +27,32 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- `ControlClientV2`:
+  - Writes wait up to 60 s for an answer, since a change can probe media
+    first. Before, a write that took more than 5 s was reported as
+    "cannot reach control endpoint" although the engine went on to make it.
+    Now a write with no answer fails with `outcome_unknown`.
+  - Every change and action takes `idempotency_key=`, so a resent change
+    returns the original operation instead of being made twice.
+  - A change the client waited for records its new revision in
+    `seen_revision`, so changes can be chained. The revision read just before
+    a change sent without one is no longer recorded.
+  - A failed or cancelled operation raises `OperationFailed`, a subclass of
+    `ControlClientError`.
+  - `probe()` refuses a source together with a camera, and `plan()` refuses a
+    revision without a document.
+- The `vcam` CLI:
+  - keeps working on a config file that is broken on disk, with a warning,
+    instead of failing every command;
+  - counts v2 cameras in `vcam status`, and their streams separately;
+  - refuses `vcam scene set --replay` up front, since this engine cannot put
+    replays in scenes.
+- Control API v2: when a scene needs PyAV and it is not installed, a change
+  fails with `501 capability_unavailable` naming `vcam[sync]`, instead of
+  `422 admission_failed` with "cannot read media".
+
 ### Added
 
 - `ControlClientV2` (`vcam.control_client_v2`): a Python client for control API

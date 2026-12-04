@@ -91,7 +91,7 @@ from .supervisor import (
     ManagedProcess,
     Supervisor,
 )
-from .synchronized import SyncMember
+from .synchronized import MediaBackendUnavailable, SyncMember
 
 logger = logging.getLogger("vcam")
 
@@ -1217,6 +1217,10 @@ class Controller:
             except SupervisorError as exc:
                 raise ControlError(409, "listener_unavailable", str(exc)) from exc
             return preflight(target, plan, self.supervisor.ffprobe)
+        except MediaBackendUnavailable as exc:
+            # A missing optional dependency, not bad media: say which, so the
+            # operator installs it instead of re-checking their files.
+            raise ControlError(501, "capability_unavailable", str(exc)) from exc
         except AdmissionFailed as exc:
             if v2 is None:
                 raise ControlError(422, "media_preflight_failed", MEDIA_PREFLIGHT_FAILED) from exc

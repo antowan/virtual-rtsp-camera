@@ -161,8 +161,15 @@ class Remote:
         if self._v2_config is None:
             self._v2_config = False
             if self.v2 is not None and "v2-writes" in self.v2.capabilities:
-                with _handled():
+                try:
                     self._v2_config = self.v2.config().get("version") == 2
+                except ControlClientError as exc:
+                    # A config file broken on disk must not take down the
+                    # commands needed to look around while fixing it. v1 is
+                    # safe here: its writes refuse a version 2 file.
+                    error_console.print(
+                        f"warning: cannot read the config through v2 ({exc} [{exc.code}]); using v1"
+                    )
         return self._v2_config
 
     def require_v2(self, what: str) -> ControlClientV2:
@@ -422,7 +429,13 @@ def _client_failure(exc: ControlClientError) -> typer.Exit:
         plan = exc.details.get("plan")
         if isinstance(plan, dict):
             print_plan(plan, out=error_console)
-        return _fail(f"{exc}; preview with --dry-run, then rerun with --allow-disruption", 2)
+        # The engine's message speaks to API callers (allow_disruption=true);
+        # say it in the CLI's own terms.
+        return _fail(
+            "this change restarts more than it edits (plan above); "
+            "preview with --dry-run, then rerun with --allow-disruption",
+            2,
+        )
     if exc.code == "config_version_mismatch":
         return _fail(f"{exc}; migrate the config with `vcam config migrate`", 2)
     if exc.code == "revision_mismatch":
@@ -905,17 +918,39 @@ def status(
     console.print(f"revision  {str(cfg.get('revision'))[:12]}")
     if cfg.get("pending_reload"):
         console.print("[yellow]the config file changed on disk; run `vcam config reload`[/]")
-    console.print(
-        f"cameras   {counts.get('running', 0)} running of {counts.get('enabled', 0)} enabled "
-        f"({counts.get('cameras', 0)} declared), "
-        f"{counts.get('replays', 0)} replays"
-    )
+    v2_cameras = _v2_cameras_or_none(remote)
+    if v2_cameras is None:
+        console.print(
+            f"cameras   {counts.get('running', 0)} running of {counts.get('enabled', 0)} enabled "
+            f"({counts.get('cameras', 0)} declared), "
+            f"{counts.get('replays', 0)} replays"
+        )
+    else:
+        # The engine counts what it publishes (one entry per stream); on a
+        # version 2 config a camera can publish several streams.
+        enabled = [c for c in v2_cameras if c.get("enabled", True)]
+        running = [c for c in enabled if _mapping(c.get("state")).get("status") == "running"]
+        console.print(
+            f"cameras   {len(running)} running of {len(enabled)} enabled "
+            f"({len(v2_cameras)} declared), "
+            f"{counts.get('running', 0)} streams running, "
+            f"{counts.get('replays', 0)} replays"
+        )
     for server in data.get("servers") or []:
         state = "running" if server.get("running") else "down"
         console.print(f"server    :{server.get('port')} {state}")
     versions = ", ".join(f"v{v}" for v in served_versions(data)) or "v1"
     route = " (this CLI changes it through v2)" if remote.v2_config else ""
     console.print(f"api       {versions}{route}")
+
+
+def _v2_cameras_or_none(remote: Remote) -> list[dict[str, Any]] | None:
+    if not remote.v2_config or remote.v2 is None:
+        return None
+    try:
+        return remote.v2.cameras()
+    except ControlClientError:
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -1284,6 +1319,12 @@ def scene_set(
     v2 = remote.require_v2("scenes")
     body: dict[str, Any] = {"cameras": list(cameras or [])}
     if replays:
+        if "replay-scenes" not in v2.capabilities:
+            raise _fail(
+                "replays in scenes need an engine with capability replay-scenes; "
+                "this engine does not offer it",
+                2,
+            )
         body["replays"] = list(replays)
     with _handled():
         result = v2.put_scene(
@@ -1478,6 +1519,12 @@ def _make_plan(remote: Remote, file: Path | None) -> dict[str, Any]:
         return remote.client.request("POST", "config/plan", {"text": text}, revision=revision)
 
 
+def _disruption_summary(plan: dict[str, Any]) -> str:
+    if isinstance(plan.get("cameras"), list):  # a v2 plan
+        return "this change restarts more than it edits"
+    return "this change restarts every stream"
+
+
 def _declares_v2(text: str | None) -> bool:
     if text is None:
         return False
@@ -1521,7 +1568,7 @@ def config_apply(
     if not as_json:
         print_plan(plan)
     if (plan.get("plan") or plan).get("disruptive") and not allow_disruption:
-        raise _fail("this change restarts every stream; rerun with --allow-disruption", 2)
+        raise _fail(f"{_disruption_summary(plan)}; rerun with --allow-disruption", 2)
     op = _apply_plan(remote, plan, allow_disruption, wait)
     _emit(op) if as_json else _print_operation(remote, op, "applied")
 
@@ -1551,7 +1598,7 @@ def config_reload(
     if not as_json:
         print_plan(plan)
     if (plan.get("plan") or plan).get("disruptive") and not allow_disruption:
-        raise _fail("this change restarts every stream; rerun with --allow-disruption", 2)
+        raise _fail(f"{_disruption_summary(plan)}; rerun with --allow-disruption", 2)
     op = _apply_plan(remote, plan, allow_disruption, wait)
     _emit(op) if as_json else _print_operation(remote, op, "reloaded")
 
