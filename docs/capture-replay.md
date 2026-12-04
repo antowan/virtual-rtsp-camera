@@ -54,6 +54,7 @@ independently of how the capture was made.
 | `--rewrite-on-loop` | keep sequence numbers and RTP timestamps monotonic across loops (default) |
 | `--speed` | playback multiplier; `2.0` replays twice as fast |
 | `--sdp` | session description to use when the capture has no `DESCRIBE` |
+| `--shared-timeline` | play one looping timeline for every reader instead of one per reader (see below) |
 | `--username` / `--password` | require basic auth from readers (or set the secret in `$VCAM_REPLAY_PASSWORD`, which is how `vcam run` passes it so it never reaches the process list) |
 | `--list-tracks` | describe the capture and exit without serving |
 
@@ -63,6 +64,18 @@ increasing dts*). By default each loop is offset past the previous one, so the s
 indefinitely while the *packets themselves* stay byte-identical. Real loss gaps inside the
 capture are preserved. Use `--no-rewrite-on-loop` when the rewind is the thing you want to
 reproduce.
+
+**Each reader gets its own copy by default.** A reader that connects starts at
+packet 0, so two readers that connect a second apart see footage a second apart.
+With `--shared-timeline` every reader shares one looping timeline that starts
+when the replay starts. A reader that connects mid-loop joins at the next
+keyframe: the first packet of an access unit holding an H.264 IDR or H.265 IRAP
+picture, parameter sets included, so its decoder starts cleanly. The `PLAY`
+response's `RTP-Info` gives the sequence number and timestamp of that packet.
+Every reader sees the same bytes, headers included, for the same moment.
+Captures with no H.264 or H.265 track, or with no keyframe, are joined at the
+start of the next loop. A shared timeline requires `--loop` and
+`--rewrite-on-loop`.
 
 > **Captures contain credentials.** RTSP `Authorization` headers and `rtsp://user:pass@host`
 > URIs are recorded in plain text. `vcam replay --list-tracks` warns when it finds them.

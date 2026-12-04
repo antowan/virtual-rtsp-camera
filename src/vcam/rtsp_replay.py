@@ -4,6 +4,9 @@ Everything a general-purpose media server does — depacketising, transcoding,
 re-packetising — is exactly what would destroy the value of a capture, so this
 server does none of it. It negotiates a session, then hands the reader the
 recorded packets unchanged, at the intervals they were recorded with.
+
+By default every reader gets its own copy of the capture from packet 0. With
+an epoch, readers share one timeline instead (see :mod:`vcam.replay_timeline`).
 """
 
 from __future__ import annotations
@@ -19,6 +22,7 @@ import time
 
 from . import rtp
 from .replay_source import ReplaySource, ReplayTrack, TimelineEntry
+from .replay_timeline import Join, SharedTimeline
 from .rtp_sender import Pacer, RtpSender, bind_rtp_pair
 from .rtsp_messages import (
     RtspFramingError,
@@ -108,10 +112,11 @@ class _UdpTransport(_Transport):
 class _Player(threading.Thread):
     """Streams the capture timeline to one reader's transports."""
 
-    def __init__(self, connection: _Connection) -> None:
+    def __init__(self, connection: _Connection, join: Join | None = None) -> None:
         super().__init__(name="vcam-replay-player", daemon=True)
         self._connection = connection
         self._server = connection.server
+        self._join = join
         self._pacer = Pacer()
 
     def stop(self) -> None:
@@ -131,6 +136,9 @@ class _Player(threading.Thread):
         source = server.source
         timeline = source.timeline
         if not timeline:
+            return
+        if server.shared is not None and self._join is not None:
+            self._play_shared(server.shared, self._join)
             return
 
         steps = server.loop_steps
@@ -160,6 +168,28 @@ class _Player(threading.Thread):
             # recv has no other way to learn the stream ended, and ffmpeg will
             # wait indefinitely rather than finish the file it is writing.
             self._connection.end_of_stream()
+
+    def _play_shared(self, shared: SharedTimeline, join: Join) -> None:
+        """Send from ``join`` on, with every deadline on the shared timeline.
+
+        A shared timeline always loops, so this only returns when stopped.
+        """
+        timeline = shared.source.timeline
+        steps = self._server.loop_steps
+        speed = shared.speed
+        # The epoch is on time.monotonic_ns; the pacer waits on perf_counter.
+        epoch = shared.epoch_ns / 1e9 + (time.perf_counter() - time.monotonic_ns() / 1e9)
+        iteration, start = join.iteration, join.position
+        while not self._pacer.stopped:
+            base = epoch + iteration * shared.period
+            for position in range(start, len(timeline)):
+                entry = timeline[position]
+                if not self._pacer.wait_until(base + entry.offset / speed):
+                    return
+                transport = self._connection.transport_for(entry.track_index)
+                if transport is not None:
+                    transport.send_rtp(self._packet(entry, position, iteration, steps))
+            iteration, start = iteration + 1, 0
 
     def _report_pacing(self) -> None:
         """Tell the operator if this machine could not keep up with the capture.
@@ -233,9 +263,9 @@ class _Connection:
     def transport_for(self, track_index: int) -> _Transport | None:
         return self.transports.get(track_index)
 
-    def start_player(self) -> None:
+    def start_player(self, join: Join | None = None) -> None:
         self.stop_player()
-        self.player = _Player(self)
+        self.player = _Player(self, join)
         self.player.start()
 
     def stop_player(self) -> None:
@@ -373,9 +403,15 @@ class ReplayServer:
         loop: bool = True,
         speed: float = 1.0,
         rewrite_on_loop: bool = True,
+        epoch_ns: int | None = None,
     ) -> None:
+        """``epoch_ns`` (on ``time.monotonic_ns``) makes readers share one timeline."""
         if speed <= 0:
             raise ValueError("speed must be greater than zero")
+        if epoch_ns is not None and not (loop and rewrite_on_loop):
+            raise ValueError("a shared timeline needs loop and rewrite_on_loop")
+        if epoch_ns is not None and source.loop_period() <= 0:
+            raise ValueError("a shared timeline needs a capture with at least two packets")
         if (username is None) != (password is None):
             raise ValueError("username and password must be given together")
         if username is not None and not password:
@@ -399,6 +435,9 @@ class ReplayServer:
             else None
         )
         self.loop_steps = self._plan_loop_steps()
+        self.shared = (
+            SharedTimeline.build(source, epoch_ns, speed) if epoch_ns is not None else None
+        )
         self._server = _ThreadedRtspServer((host, port), _RtspHandler)
         self._server.replay = self
         self._thread: threading.Thread | None = None
@@ -650,20 +689,35 @@ class ReplayServer:
         if not connection.transports:
             return self._error(455, cseq), True
 
+        join = None
+        if self.shared is not None:
+            join = self.shared.join(time.monotonic_ns() + round(START_DELAY * 1e9))
         headers = self._base_headers(connection, cseq) | {
             "Range": "npt=0.000-",
-            "RTP-Info": self._rtp_info(connection),
+            "RTP-Info": self._rtp_info(connection, join),
         }
-        connection.start_player()
+        connection.start_player(join)
         return build_response(200, _REASONS[200], headers), True
 
-    def _rtp_info(self, connection: _Connection) -> str:
+    def _first_packet(self, track: ReplayTrack, join: Join | None) -> bytes | None:
+        """The first packet ``track`` sends to a reader starting at ``join``."""
+        if self.shared is None or join is None:
+            return track.packets[0].data if track.packets else None
+        found = self.shared.first_packets(join).get(track.index)
+        if found is None:
+            return None
+        position, iteration = found
+        entry = self.source.timeline[position]
+        return _Player._packet(entry, position, iteration, self.loop_steps)
+
+    def _rtp_info(self, connection: _Connection, join: Join | None = None) -> str:
         """Tell the reader which sequence number and timestamp to expect first."""
         parts = []
         for track in self.source.tracks:
-            if track.index not in connection.transports or not track.packets:
+            if track.index not in connection.transports:
                 continue
-            header = rtp.parse(track.packets[0].data)
+            packet = self._first_packet(track, join)
+            header = rtp.parse(packet) if packet is not None else None
             if header is None:
                 continue
             parts.append(
