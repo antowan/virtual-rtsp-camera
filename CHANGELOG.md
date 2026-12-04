@@ -27,7 +27,7 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-## [0.8.0] - 2026-12-04
+## [0.8.0] - 2026-12-05
 
 ### Added
 
@@ -58,17 +58,33 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     camera inside a running scene, while everything else keeps playing. A
     stopped clock or scene member stays stopped across engine restarts until
     it is started again.
+  - Browse media without filesystem access: `control.media_roots` lists
+    directories, `GET /api/v2/assets` lists them and their files, and
+    `POST /api/v2/assets/probe` reports a file's media info and whether it can
+    play in a scene (capability `assets`). Paths that escape a root are
+    refused.
+  - A scene change on an engine without PyAV fails with
+    `501 capability_unavailable` naming `vcam[sync]`.
 - **A Python client and CLI for control API v2.**
   - `ControlClientV2` (`vcam.control_client_v2`) has one method per resource
     and action, discovers whether the engine serves v2, and returns dry-run and
-    disruption plans. Reads record the config revision they saw
-    (`seen_revision`) so a change can be made against exactly what was read.
+    disruption plans. Reads and completed changes record the config revision
+    (`seen_revision`), so a change can be made against exactly what was read.
+  - Changes are safe to resend: each takes an `idempotency_key`, and resending
+    it returns the original operation. Writes wait up to 60 s for an answer; a
+    write with no answer fails with `outcome_unknown`. A failed operation
+    raises `OperationFailed`.
   - On an engine that serves v2 and owns a `version: 2` config, `vcam camera`
     and `vcam config` use `/api/v2`: cameras by ID, `--dry-run` and
     `--allow-disruption` on changes. A change is sent against the revision the
     command read, so a concurrent edit fails instead of being overwritten.
   - A new `vcam scene` group lists, sets, removes, starts, stops and restarts
-    scenes. `vcam status` shows the API versions the engine serves.
+    scenes. `vcam status` shows the API versions the engine serves and counts
+    v2 cameras and their streams. If the config file on disk cannot be read,
+    the CLI warns and falls back to v1 instead of failing.
+- `vcam replay --shared-timeline` (with `--loop` and `--rewrite-on-loop`)
+  plays one looping timeline for every reader. A reader that joins late starts
+  at the next keyframe and gets the same packets as the others.
 - The `vcam` package ships `py.typed`, so type checkers see its annotations.
 
 ### Changed

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import sys
 import threading
 from collections.abc import Iterator
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
+from urllib.error import URLError
 
 import pytest
 from typer.testing import CliRunner
@@ -16,11 +18,11 @@ from vcam import cli
 from vcam.config import parse_stack_text
 from vcam.config_store import ConfigStore
 from vcam.control import Controller
-from vcam.control_client import ControlClient, ControlClientError
+from vcam.control_client import ControlClient, ControlClientError, OperationFailed
 from vcam.control_client_v2 import ControlClientV2, _path, served_versions
 from vcam.probe import MediaInfo
 from vcam.supervisor import Supervisor
-from vcam.synchronized import CopySource
+from vcam.synchronized import CopySource, media_backend
 
 pytest.importorskip("fastapi")
 from vcam.control_api import ControlServer
@@ -137,6 +139,21 @@ def running(tmp_path, monkeypatch, media) -> Iterator[Engine]:
 @pytest.fixture
 def v1_engine(tmp_path, monkeypatch) -> Iterator[Engine]:
     yield from _serve(tmp_path, monkeypatch, V1)
+
+
+def _actions_run(engine: Engine, monkeypatch: pytest.MonkeyPatch) -> list[tuple]:
+    """Let camera and scene actions through, recording them instead of touching ffmpeg."""
+    calls: list[tuple] = []
+    supervisor = engine.owner.supervisor
+    monkeypatch.setattr(
+        supervisor, "_clock_action", lambda name, action: calls.append((name, action)) or {}
+    )
+    monkeypatch.setattr(
+        supervisor, "_camera_action", lambda key, action: calls.append((key, action)) or {}
+    )
+    supervisor.engine_state = "running"
+    engine.owner.tick(supervisor)
+    return calls
 
 
 def _yaml(engine: Engine) -> str:
@@ -427,3 +444,298 @@ def test_cli_keeps_v1_on_a_v1_config(v1_engine: Engine) -> None:
     assert scenes.exit_code == 2 and "needs a version 2 config" in scenes.stderr
     preview = v1_engine.cli("camera", "edit", "lobby", "--set", "loop=false", "--dry-run")
     assert preview.exit_code == 2 and "--dry-run needs a version 2 config" in preview.stderr
+
+
+# -- transport: timeouts, failures, idempotency ----------------------------------------------
+
+
+def test_writes_wait_longer_than_reads_and_a_lost_answer_is_not_unreachable(monkeypatch) -> None:
+    timeouts: dict[str, float] = {}
+
+    def no_answer(self, request, timeout):
+        timeouts[request.get_method()] = timeout
+        raise URLError(TimeoutError("timed out"))
+
+    monkeypatch.setattr(ControlClient, "_open", ControlClient._open)
+    monkeypatch.setattr(ControlClient, "_opener", None, raising=False)
+    client = ControlClient("http://127.0.0.1:9", token="t")
+    monkeypatch.setattr(
+        client._opener, "open", lambda request, timeout: no_answer(None, request, timeout)
+    )
+    with pytest.raises(ControlClientError) as read:
+        client.request("GET", "status")
+    with pytest.raises(ControlClientError) as write:
+        client.request("PATCH", "cameras/gate", {"name": "x"})
+    assert timeouts == {"GET": 5, "PATCH": 60}
+    assert read.value.code == "unavailable"
+    assert write.value.code == "outcome_unknown" and "check before retrying" in str(write.value)
+
+
+def test_a_failed_operation_is_told_apart_from_a_refused_request(monkeypatch) -> None:
+    failed = {
+        "id": "op1",
+        "status": "failed",
+        "error": {"code": "admission_failed", "message": "no", "details": {"x": 1}},
+        "config_persisted": True,
+        "applied": False,
+    }
+    monkeypatch.setattr(ControlClient, "request", lambda *a, **k: failed)
+    with pytest.raises(OperationFailed) as failure:
+        ControlClient("http://127.0.0.1:9", token="t").wait("op1")
+    assert failure.value.code == "admission_failed" and failure.value.status is None
+    assert failure.value.details == {
+        "x": 1,
+        "id": "op1",
+        "config_persisted": True,
+        "applied": False,
+    }
+
+
+def test_changes_send_an_idempotency_key_and_dry_runs_do_not(monkeypatch) -> None:
+    sent: list[tuple[str, str | None]] = []
+
+    def request(self, method, path, payload=None, **kw):
+        sent.append((path, kw.get("idempotency_key")))
+        return {"revision": "r"} if path == "config" else {"plan_id": "p"}
+
+    monkeypatch.setattr(ControlClient, "request", request)
+    client = ControlClientV2("http://127.0.0.1:9", token="t")
+    client.patch_camera("gate", {}, revision="r", wait=False)
+    client.patch_camera("gate", {}, revision="r", dry_run=True)
+    client.patch_camera("gate", {}, revision="r", wait=False, idempotency_key="mine")
+    client.camera_action("gate", "restart", wait=False, idempotency_key="act")
+    keys = [key for path, key in sent]
+    assert keys[0] and len(keys[0]) == 32 and keys[1] is None
+    assert keys[2:] == ["mine", "act"]
+
+
+def test_resending_a_change_with_its_key_does_not_repeat_it(running: Engine, monkeypatch) -> None:
+    calls = _actions_run(running, monkeypatch)
+    client = running.client()
+    first = client.camera_action("front", "restart", idempotency_key="retry-1")
+    again = client.camera_action("front", "restart", idempotency_key="retry-1")
+    assert first["id"] == again["id"] and len(calls) == 1
+    with pytest.raises(ControlClientError) as reused:
+        client.camera_action("side", "restart", idempotency_key="retry-1")
+    assert reused.value.code == "idempotency_key_reused"
+
+
+# -- revisions -------------------------------------------------------------------------------
+
+
+def test_changes_chain_on_the_revision_each_one_produced(engine: Engine) -> None:
+    client = engine.client()
+    client.cameras()
+    client.patch_camera("gate", {"name": "Gate"}, revision=client.seen_revision)
+    client.patch_camera("door", {"name": "Door"}, revision=client.seen_revision)
+    assert client.seen_revision == client.revision()
+    assert "name: Gate" in _yaml(engine) and "name: Door" in _yaml(engine)
+
+
+def test_an_implicit_revision_read_is_not_recorded_as_seen(engine: Engine) -> None:
+    client = engine.client()
+    client.cameras()
+    read = client.seen_revision
+    other = engine.client()
+    other.patch_camera("door", {"name": "Door"})
+    op = client.patch_camera("gate", {"name": "Gate"}, wait=False)  # last writer wins
+    assert client.seen_revision == read  # not the revision read just before writing
+    client.wait(op["id"])
+    assert client.seen_revision == client.revision()
+
+
+# -- the rest of the client against a real engine ------------------------------------------
+
+
+def test_client_replaces_acts_on_and_lists_everything(running: Engine, monkeypatch) -> None:
+    client = running.client()
+    front = client.camera("front")
+    replaced = {
+        "id": "front",
+        "name": "Front",
+        "sensors": [{"id": "cam", "source": front["sensors"][0]["source"]}],
+        "streams": [{"name": "main", "sensor": "cam"}],
+    }
+    assert client.replace_camera("front", replaced)["status"] == "succeeded"
+    assert client.camera("front")["name"] == "Front"
+
+    urls = client.urls("cams.example")
+    assert {u["url"] for u in urls} >= {f"rtsp://cams.example:{front['port']}/front/main"}
+    assert client.replays() == []
+    assert client.health()["engine"]
+    assert {"records", "cursor"} <= client.logs(limit=5).keys()
+
+    calls = _actions_run(running, monkeypatch)
+    assert client.camera_action("front", "stop")["status"] == "succeeded"
+    assert client.camera_action("front", "start")["status"] == "succeeded"
+    op = client.camera_action("side", "restart", wait=False)
+    assert client.operation(op["id"])["id"] == op["id"]
+    client.wait(op["id"])
+    assert [action for _, action in calls] == ["stop", "start", "restart"]
+
+
+def test_disruptive_scene_changes_need_and_accept_acknowledgement(
+    running: Engine, monkeypatch
+) -> None:
+    client = running.client()
+    client.require("scene-actions")
+    with pytest.raises(ControlClientError) as refused:
+        client.put_scene("lane", {"cameras": ["front", "side"]})
+    plan = refused.value.details["plan"]
+
+    # Applying the refused plan still needs the acknowledgement...
+    with pytest.raises(ControlClientError) as again:
+        client.apply(plan)
+    assert again.value.code == "disruption_not_acknowledged"
+    # ...and works with it.
+    assert client.apply(plan, allow_disruption=True)["status"] == "succeeded"
+    assert client.scene("lane")["cameras"] == ["front", "side"]
+
+    client.delete_scene("lane", allow_disruption=True)
+    client.put_scene("lane", {"cameras": ["front", "side"]}, allow_disruption=True)
+    assert [s["id"] for s in client.scenes()] == ["lane"]
+
+    calls = _actions_run(running, monkeypatch)
+    assert client.scene_action("lane", "restart")["status"] == "succeeded"
+    assert calls == [("lane", "restart")]
+
+
+def test_a_planned_document_applies_through_v2(engine: Engine) -> None:
+    client = engine.client()
+    plan = client.plan(V2.replace("name: North gate", "name: Gate"))
+    assert {"id": "gate", "effect": "update"} in [
+        {k: c[k] for k in ("id", "effect")} for c in plan["cameras"]
+    ]
+    assert client.apply(plan)["status"] == "succeeded"
+    assert client.camera("gate")["name"] == "Gate"
+    with pytest.raises(ValueError):
+        client.plan(None, revision="r")
+
+
+def test_missing_pyav_is_reported_as_missing_not_as_bad_media(running: Engine, monkeypatch) -> None:
+    monkeypatch.setitem(sys.modules, "av", None)  # `import av` now fails
+    monkeypatch.setattr("vcam.synchronized.admit_source", lambda path: media_backend())
+    with pytest.raises(ControlClientError) as failure:
+        running.client().put_scene("lane", {"cameras": ["front", "side"]}, allow_disruption=True)
+    assert (failure.value.status, failure.value.code) == (501, "capability_unavailable")
+    assert "vcam[sync]" in str(failure.value)
+
+
+def test_status_must_answer_as_v2(monkeypatch) -> None:
+    monkeypatch.setattr(ControlClient, "request", lambda *a, **k: {"api_version": 1})
+    with pytest.raises(ControlClientError) as failure:
+        ControlClientV2("http://127.0.0.1:9", token="t").status()
+    assert failure.value.code == "invalid_response"
+
+
+# -- more of the CLI -------------------------------------------------------------------------
+
+
+def test_cli_status_counts_v2_cameras_not_streams(running: Engine) -> None:
+    client = running.client()
+    client.patch_camera(
+        "front",
+        {"streams": [{"name": "main", "sensor": "cam"}, {"name": "copy", "sensor": "cam"}]},
+    )
+    shown = running.cli("status")
+    assert shown.exit_code == 0, shown.stderr
+    # Three streams, two cameras: the engine's own count would say 3 declared.
+    assert running.owner.status()["counts"]["cameras"] == 3
+    assert "0 running of 2 enabled (2 declared), 0 streams running" in shown.stdout
+
+
+def test_cli_status_counts_a_camera_running_from_its_state(running: Engine, monkeypatch) -> None:
+    real = ControlClientV2.cameras
+
+    def front_runs(self):
+        cameras = real(self)
+        cameras[0]["state"] = {**cameras[0]["state"], "status": "running"}
+        return cameras
+
+    monkeypatch.setattr(ControlClientV2, "cameras", front_runs)
+    shown = running.cli("status")
+    assert "1 running of 2 enabled (2 declared)" in shown.stdout, shown.stdout
+
+
+def test_cli_keeps_working_when_the_config_file_is_broken(engine: Engine) -> None:
+    assert engine.owner.config_path is not None
+    engine.owner.config_path.write_text("cameras: [unclosed\n")
+    listed = engine.cli("camera", "list")
+    assert listed.exit_code == 0, listed.stderr
+    assert "cannot read the config through v2" in listed.stderr
+    assert engine.cli("status").exit_code == 0
+
+
+def test_cli_v2_toggles_actions_and_scene_commands(running: Engine, monkeypatch) -> None:
+    def ok(args: tuple[str, ...], said: str) -> None:
+        result = running.cli(*args)
+        assert result.exit_code == 0, (args, result.stderr)
+        assert said in result.stdout, (args, result.stdout)
+
+    ok(("camera", "disable", "side"), "disable side")
+    assert running.client().camera("side")["enabled"] is False
+    ok(("camera", "enable", "side"), "enable side")
+    ok(("scene", "set", "lane", "--camera", "front", "--camera", "side", "--yes"), "lane")
+
+    calls = _actions_run(running, monkeypatch)
+    ok(("camera", "restart", "front"), "restart front")
+    ok(("camera", "stop", "front"), "stop front")
+    ok(("camera", "start", "front"), "start front")
+    ok(("scene", "restart", "lane"), "restart scene lane")
+    assert [action for _, action in calls] == ["restart", "stop", "start", "restart"]
+    shown = running.cli("scene", "get", "lane")
+    assert json.loads(shown.stdout)["cameras"] == ["front", "side"]
+    assert running.cli("camera", "start", "front", "--dry-run").exit_code == 2
+
+
+def test_cli_refuses_scene_replays_this_engine_cannot_run(engine: Engine) -> None:
+    refused = engine.cli("scene", "set", "lane", "--camera", "gate", "--replay", "cap")
+    assert refused.exit_code == 2 and "replay-scenes" in refused.stderr
+
+
+def test_cli_applies_and_reloads_a_v2_config(engine: Engine, tmp_path: Path) -> None:
+    proposed = tmp_path / "proposed.yaml"
+    proposed.write_text(V2.replace("name: North gate", "name: Gate"))
+    applied = engine.cli("config", "apply", str(proposed))
+    assert applied.exit_code == 0, applied.stderr
+    assert engine.client().camera("gate")["name"] == "Gate"
+
+    assert engine.owner.config_path is not None
+    engine.owner.config_path.write_text(_yaml(engine).replace("id: door", "id: back"))
+    preview = engine.cli("config", "reload")
+    assert preview.exit_code == 0 and "camera back" in preview.stdout
+    reloaded = engine.cli("config", "reload", "--apply")
+    assert reloaded.exit_code == 0, reloaded.stderr
+    assert [c["id"] for c in engine.client().cameras()] == ["gate", "back"]
+
+
+def test_cli_names_resolve_by_id_first_and_refuse_ambiguity(engine: Engine) -> None:
+    client = engine.client()
+    client.patch_camera("door", {"name": "gate"})  # a name equal to another camera's ID
+    assert json.loads(engine.cli("camera", "get", "gate").stdout)["id"] == "gate"
+    client.patch_camera("gate", {"name": "Twin"})
+    client.patch_camera("door", {"name": "Twin"})
+    ambiguous = engine.cli("camera", "get", "Twin")
+    assert ambiguous.exit_code == 1 and "pass the camera ID" in ambiguous.stderr
+
+
+def test_cli_refuses_a_v2_endpoint_that_is_another_instance(engine: Engine, monkeypatch) -> None:
+    real = ControlClientV2.status
+
+    def impostor(self):
+        return {**real(self), "instance_id": "someone-else"}
+
+    monkeypatch.setattr(ControlClientV2, "status", impostor)
+    refused = engine.cli("camera", "list")
+    assert refused.exit_code == 1 and "another instance" in refused.stderr
+
+
+def test_resending_a_camera_change_with_its_key_returns_the_first_operation(
+    engine: Engine,
+) -> None:
+    client = engine.client()
+    first = client.patch_camera("gate", {"name": "Gate"}, idempotency_key="edit-1")
+    # The answer was "lost"; the retry reads a newer revision but is the same change.
+    again = client.patch_camera("gate", {"name": "Gate"}, idempotency_key="edit-1")
+    assert again["id"] == first["id"]
+    assert _yaml(engine).count("name: Gate") == 1

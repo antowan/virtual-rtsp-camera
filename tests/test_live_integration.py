@@ -1186,3 +1186,99 @@ def test_scoped_apply_rejoin_and_shared_sensor_in_one_engine(tmp_path: Path) -> 
                 engine.wait(timeout=5)
                 raise
     assert not list((state / "control").glob("*.json"))
+
+
+def test_assets_probe_real_files_for_scene_eligibility(tmp_path: Path) -> None:
+    """Phase 3a: a closed-GOP H.264 clip can play on a clock; an MPEG-4 clip cannot."""
+    from vcam import assets
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.fail("ffmpeg and ffprobe are required for VCAM_LIVE_TESTS=1")
+    pytest.importorskip("av")
+    media = tmp_path / "media"
+    media.mkdir()
+    for name, codec in (
+        ("closed.mp4", ["libx264", "-x264-params", "keyint=25:scenecut=0:open-gop=0:bframes=0"]),
+        ("legacy.mp4", ["mpeg4"]),
+    ):
+        subprocess.run(
+            ["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+             "testsrc2=size=320x240:rate=25", "-frames:v", "100", "-pix_fmt", "yuv420p",
+             "-c:v", *codec, str(media / name)],
+            check=True, timeout=60,
+        )  # fmt: skip
+    roots = assets.media_roots(["media"], tmp_path)
+    assert [e["name"] for e in assets.list_directory(roots, "media")["entries"]] == [
+        "closed.mp4",
+        "legacy.mp4",
+    ]
+    closed = assets.probe_asset(roots, "media", "closed.mp4", "ffprobe")
+    assert closed["source"] == "media/closed.mp4"
+    assert closed["media"]["codec"] == "h264" and closed["media"]["width"] == 320
+    assert closed["scene"] == {"eligible": True, "fps": 25.0, "frame_count": 100}
+    legacy = assets.probe_asset(roots, "media", "legacy.mp4", "ffprobe")
+    assert legacy["media"]["codec"] == "mpeg4"
+    assert legacy["scene"] == {
+        "eligible": False,
+        "code": "not_h264",
+        "reason": "H.264 video is required",
+    }
+
+
+def test_shared_timeline_replay_decodes_after_a_late_join(tmp_path: Path) -> None:
+    """Phase 3b: a reader joining a shared replay mid-loop decodes from its first packet."""
+    from vcam import replay_source
+    from vcam.pcap import PcapWriter
+    from vcam.rtsp_replay import ReplayServer
+
+    if not shutil.which("ffmpeg"):
+        pytest.fail("ffmpeg is required for VCAM_LIVE_TESTS=1")
+    # Record two seconds of real H.264 RTP (an IDR every 0.4 s) into a capture.
+    receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    receiver.bind(("127.0.0.1", 0))
+    receiver.settimeout(0.5)
+    port = receiver.getsockname()[1]
+    sdp = tmp_path / "camera.sdp"
+    sender = subprocess.Popen(
+        ["ffmpeg", "-nostdin", "-v", "error", "-re", "-f", "lavfi", "-i",
+         "testsrc2=size=320x240:rate=25", "-frames:v", "50", "-pix_fmt", "yuv420p",
+         "-c:v", "libx264", "-x264-params", "keyint=10:scenecut=0:bframes=0:repeat-headers=1",
+         "-f", "rtp", "-sdp_file", str(sdp), f"rtp://127.0.0.1:{port}"],
+    )  # fmt: skip
+    datagrams: list[tuple[float, bytes]] = []
+    try:
+        while True:
+            try:
+                datagrams.append((time.time(), receiver.recv(65536)))
+            except TimeoutError:
+                if sender.poll() is not None:
+                    break
+    finally:
+        sender.wait(timeout=30)
+        receiver.close()
+    assert sender.returncode == 0 and len(datagrams) > 50
+    capture = tmp_path / "camera.pcap"
+    with PcapWriter(capture) as writer:
+        for ts, data in datagrams:
+            writer.write_udp(data, ts, src=("192.168.1.10", 40000), dst=("192.168.1.50", 60000))
+    source = replay_source.load(capture, sdp_override=sdp)
+    assert 1.0 < source.loop_period() < 2.5  # -re bursts the first frames
+
+    server = ReplayServer(
+        source, host="127.0.0.1", port=0, path="lane", epoch_ns=time.monotonic_ns()
+    )
+    server.start()
+    try:
+        time.sleep(source.loop_period() * 0.55)  # Mid-loop, most likely between keyframes.
+        decoded = subprocess.run(
+            ["ffmpeg", "-nostdin", "-v", "error", "-rtsp_transport", "tcp", "-i",
+             server.rtsp_url(), "-frames:v", "30", "-f", "framemd5", "-"],
+            capture_output=True, text=True, timeout=30,
+        )  # fmt: skip
+    finally:
+        server.shutdown()
+    frames = [line for line in decoded.stdout.splitlines() if line and not line.startswith("#")]
+    assert decoded.returncode == 0, decoded.stderr
+    assert len(frames) == 30
+    # Starting on an IDR with its parameter sets means no decode errors at all.
+    assert decoded.stderr == ""

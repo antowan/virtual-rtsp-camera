@@ -33,11 +33,12 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.cors import CORSMiddleware
 from starlette.types import Message, Receive, Scope, Send
 
-from . import __version__, diagnostics
+from . import __version__, assets, diagnostics
 from .control import ControlError, Controller, EventLog
 from .control_models import (
     Action,
     ApplyRequest,
+    AssetRef,
     CameraDetail,
     CameraList,
     CameraPatch,
@@ -956,6 +957,36 @@ def _v2_router(controller: Controller) -> APIRouter:
             return CameraSpec(name="probe", source=sensor.source)
 
         return _probe(controller, target)
+
+    def media_roots() -> list[assets.MediaRoot]:
+        # Read per request: applying new roots needs no restart.
+        base = controller.config_path.parent if controller.config_path else FilePath.cwd()
+        return assets.media_roots(controller.target_stack.control.media_roots, base)
+
+    @v2.get("/assets")
+    def list_assets(
+        root: str | None = Query(default=None, min_length=1, max_length=1024),
+        path: str = Query(default="", max_length=1024),
+    ) -> dict[str, Any]:
+        if root is None:
+            return assets.list_roots(media_roots())
+        try:
+            return assets.list_directory(media_roots(), root, path)
+        except assets.AssetError as exc:
+            raise ControlError(exc.status, exc.code, exc.message) from None
+
+    @v2.post("/assets/probe")
+    def probe_asset(body: AssetRef) -> dict[str, Any]:
+        if not controller.media_slots.acquire(blocking=False):
+            raise ControlError(429, "diagnostics_busy", "all probe workers are busy")
+        try:
+            return assets.probe_asset(
+                media_roots(), body.root, body.path, controller.supervisor.ffprobe
+            )
+        except assets.AssetError as exc:
+            raise ControlError(exc.status, exc.code, exc.message) from None
+        finally:
+            controller.media_slots.release()
 
     return v2
 

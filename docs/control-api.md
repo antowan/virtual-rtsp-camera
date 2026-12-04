@@ -98,6 +98,8 @@ control:
   tls_key: certs/control.key
   # Only if a separate browser origin should be able to call the API:
   allowed_origins: [https://console.example]
+  # Directories clients may browse for sources through /api/v2/assets:
+  media_roots: [media]
 ```
 
 Add any client-facing Host name used with a wildcard bind to `allowed_hosts`;
@@ -148,7 +150,9 @@ member stop it alone or rejoin it on the scene's running epoch (without it they
 return `409 scene_action_required`). With capability `scoped-apply`, changes restart
 only the cameras, clocks and replays they affect. With capability
 `shared-pipeline`, the streams of a sensor outside a clock share one ffmpeg, so
-they start, stop and restart together. v2 events (`camera`, `stream`, `scene`, plus `engine`
+they start, stop and restart together. With capability `assets`, `GET /assets`
+lists the media files under `control.media_roots` and `POST /assets/probe`
+describes one of them; see [Assets](camera-model.md#assets). v2 events (`camera`, `stream`, `scene`, plus `engine`
 and `config`) name cameras by ID and have their own cursors; a v1
 `Last-Event-ID` returns `409 event_cursor_wrong_instance`.
 
@@ -196,10 +200,19 @@ plan, changes nothing) and `allow_disruption`; without it, a change that
 restarts anything else fails with `disruption_required` and the plan in
 `details["plan"]`. Pass the `revision` you read to make the change fail with
 `revision_mismatch` if the config changed since; `config()`, `cameras()` and
-`camera()` leave the revision they read in `client.seen_revision`. Without a
-revision, the client reads the current one just before writing, so the last
-writer wins. Changes wait for their operation unless `wait=False`. The package
-ships `py.typed`, so type checkers see the client's annotations.
+`camera()` leave the revision they read in `client.seen_revision`, and so does
+a change the client waited for, so changes can be chained. Without a revision,
+the client reads the current one just before writing, so the last writer wins.
+Changes wait for their operation unless `wait=False`; an operation that the
+engine accepted but could not complete raises `OperationFailed`.
+
+Every change and action sends an `Idempotency-Key`, fresh unless you pass
+`idempotency_key=`. A change can probe media before the engine answers, so
+writes wait up to 60 s for an answer (reads 5 s). If none comes, the error is
+`outcome_unknown`, not `unavailable`: the change may have been made. Resend it
+with the same `idempotency_key` and the engine returns the original operation
+instead of making the change twice. The package ships `py.typed`, so type
+checkers see the client's annotations.
 
 ```python
 from vcam.control_client_v2 import ControlClientV2
@@ -230,6 +243,10 @@ its `api` line. On a v1 config they use v1, as before.
 - A change is sent against the config revision the command read, so a change
   made by someone else in between fails with `revision_mismatch` (exit 2)
   instead of being overwritten; run the command again.
+- If the config file on disk cannot be read (for example while it is being
+  edited by hand), the CLI warns and uses v1, so `vcam status` and
+  `vcam camera list` keep working; v1 refuses writes to a version 2 file.
+- `vcam status` counts cameras, and the streams they publish separately.
 - `vcam camera add SOURCE --name ID` creates one sensor (`cam`) and one stream
   (`main`). `--set` keys are camera fields, and `vcam camera edit --set` is a
   merge patch: `sensors` and `streams` are lists and are replaced whole.

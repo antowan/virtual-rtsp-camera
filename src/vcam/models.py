@@ -5,7 +5,7 @@ from __future__ import annotations
 import ipaddress
 import re
 from enum import Enum
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from urllib.parse import quote, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -398,6 +398,26 @@ class ControlSpec(BaseModel):
     allowed_origins: list[str] = Field(
         default_factory=list, description="Exact browser origins allowed to use the control API"
     )
+    media_roots: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Directories whose media files /api/v2/assets lists and probes; "
+            "relative roots resolve next to the config file"
+        ),
+    )
+
+    @field_validator("media_roots")
+    @classmethod
+    def _check_media_roots(cls, values: list[str]) -> list[str]:
+        roots: list[str] = []
+        for value in values:
+            if not value.strip() or "\0" in value or "\\" in value:
+                raise ValueError("media_roots must contain directory paths")
+            root = str(PurePosixPath(value))
+            if root in roots:
+                raise ValueError(f"media root {root!r} is listed twice")
+            roots.append(root)
+        return roots
 
     @field_validator("allowed_hosts")
     @classmethod
