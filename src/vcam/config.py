@@ -85,6 +85,7 @@ def migrate_text(text: str, path: Path | None) -> str:
         original = CameraStack.model_validate(
             _normalise_legacy({key: value for key, value in raw.items() if key != "version"})
         )
+        _reject_sensors(original, path)
         migrated = dump_v2(migrate_v1(original))
         roundtrip = to_v1(StackV2.model_validate(yaml.safe_load(migrated)))
     except ValidationError as exc:
@@ -92,6 +93,15 @@ def migrate_text(text: str, path: Path | None) -> str:
     if roundtrip.model_dump() != original.model_dump():
         raise ConfigError(f"{path}: migration would change the served cameras; not written")
     return migrated
+
+
+def _reject_sensors(stack: CameraStack, path: Path | None) -> None:
+    shared = [camera.name for camera in stack.cameras if camera.sensor is not None]
+    if shared:
+        raise ConfigError(
+            f"{path}: sensor is not a version 1 camera setting: {shared}; "
+            "use a version 2 file to publish several streams from one sensor"
+        )
 
 
 def load_stack(path: Path, *, allow_empty: bool = False) -> CameraStack:
@@ -125,6 +135,7 @@ def parse_stack_text(text: str, path: Path | None, *, allow_empty: bool = False)
             stack = CameraStack.model_validate(
                 _normalise_legacy({key: value for key, value in raw.items() if key != "version"})
             )
+            _reject_sensors(stack, path)
             nested = [camera.name for camera in stack.cameras if "/" in camera.name]
             if nested:
                 raise ConfigError(

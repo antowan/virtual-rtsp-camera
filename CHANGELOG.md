@@ -58,6 +58,18 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     camera inside a running scene, while everything else keeps playing. A
     stopped clock or scene member stays stopped across engine restarts until
     it is started again.
+- **A Python client and CLI for control API v2.**
+  - `ControlClientV2` (`vcam.control_client_v2`) has one method per resource
+    and action, discovers whether the engine serves v2, and returns dry-run and
+    disruption plans. Reads record the config revision they saw
+    (`seen_revision`) so a change can be made against exactly what was read.
+  - On an engine that serves v2 and owns a `version: 2` config, `vcam camera`
+    and `vcam config` use `/api/v2`: cameras by ID, `--dry-run` and
+    `--allow-disruption` on changes. A change is sent against the revision the
+    command read, so a concurrent edit fails instead of being overwritten.
+  - A new `vcam scene` group lists, sets, removes, starts, stops and restarts
+    scenes. `vcam status` shows the API versions the engine serves.
+- The `vcam` package ships `py.typed`, so type checkers see its annotations.
 
 ### Changed
 
@@ -69,6 +81,18 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Version 1 camera writes, `vcam add` and v1 config plans return
   `409 config_version_mismatch` on a version 2 file instead of rewriting it in
   version 1 format.
+- The streams of a sensor outside a clock run as one ffmpeg with one output per
+  stream: one read, one decode and, for a live source, one upstream session.
+  A 1080p25 sensor with a copy main and two transcoded streams used 12–38 %
+  less CPU and about half the memory. Editing or stopping one of those streams
+  restarts or stops the sensor's other streams.
+- Waiting for an operation polls every 0.2 s at first, then backs off to once a
+  second.
+
+### Fixed
+
+- A YAML key holding a mapping or a list is reported as invalid YAML instead of
+  a traceback.
 
 ## [0.7.0] - 2026-11-25
 

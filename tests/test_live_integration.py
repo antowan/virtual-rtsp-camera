@@ -862,3 +862,327 @@ def test_api_v2_writes_cameras_and_scenes_on_a_running_engine(tmp_path: Path) ->
                 engine.wait(timeout=5)
                 raise
     assert not list((state / "control").glob("*.json"))
+
+
+SENSOR_CONFIG = """\
+version: 2
+server: {{host: 127.0.0.1, rtsp_port: {rtsp}, api_port: {api}, rtp_port: {rtp}}}
+cameras:
+  - id: file
+    sensors: [{{id: cam, source: clip.mp4}}]
+    streams:
+      - {{name: main, sensor: cam}}
+      - {{name: sub, sensor: cam, mode: transcode, video: {{resolution: {sub}, gop: 25}}}}
+  - id: relay
+    sensors: [{{id: cam, source: "rtsp://127.0.0.1:{rtsp}/file/main"}}]
+    streams:
+      - {{name: main, sensor: cam}}
+      - {{name: sub, sensor: cam, mode: transcode, video: {{resolution: 160x120, gop: 25}}}}
+"""
+
+
+def test_shared_sensor_runs_one_ffmpeg_and_one_upstream_session(tmp_path: Path) -> None:
+    """Phase 2c: each sensor's streams come from one ffmpeg reading its source once."""
+    import random
+
+    from vcam.config import parse_stack_text
+    from vcam.mediamtx import MediaMTXClient
+    from vcam.supervisor import ApplyCommand
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.fail("ffmpeg and ffprobe are required for VCAM_LIVE_TESTS=1")
+    binary = resolve_binary(allow_download=False)
+    subprocess.run(
+        ["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25",
+         "-frames:v", "100", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+         "-x264-params", "keyint=25:scenecut=0", str(tmp_path / "clip.mp4")],
+        check=True, timeout=60,
+    )  # fmt: skip
+    rtsp, api, rtp = _free_port(), _free_port(), random.randrange(20000, 40000, 8)
+
+    def stack(sub: str) -> CameraStack:
+        text = SENSOR_CONFIG.format(rtsp=rtsp, api=api, rtp=rtp, sub=sub)
+        return parse_stack_text(text, tmp_path / "cameras.yaml")
+
+    supervisor = Supervisor(stack("160x120"), binary, work_dir=tmp_path / "work", verify=False)
+    errors: list[Exception] = []
+
+    def serve() -> None:
+        try:
+            supervisor.run()
+        except Exception as exc:
+            errors.append(exc)
+
+    def state(name: str) -> dict:
+        cameras = supervisor.health_snapshot()["cameras"]
+        return next(camera for camera in cameras if camera["name"] == name)
+
+    def width(path: str) -> int:
+        found: list[int] = []
+
+        def probe() -> bool:
+            try:
+                found.append(stream_format(f"rtsp://127.0.0.1:{rtsp}/{path}")["width"])
+            except subprocess.CalledProcessError:
+                return False
+            return True
+
+        wait_until(probe, timeout=45)
+        return found[-1]
+
+    thread = threading.Thread(target=serve, name="vcam-sensor-test")
+    try:
+        thread.start()
+        wait_until(lambda: len(supervisor.runtimes) == 4)
+        assert (width("file/main"), width("file/sub")) == (320, 160)
+        assert (width("relay/main"), width("relay/sub")) == (320, 160)
+        for camera in ("file", "relay"):
+            main, sub = state(f"{camera}/main"), state(f"{camera}/sub")
+            assert main["pid"] == sub["pid"] and main["pid"] is not None
+            assert (main["mode"], sub["mode"]) == ("copy", "transcode")
+        # Both relay streams come from one upstream session.
+        upstream = supervisor.runtimes[0].instance.api_url
+        wait_until(
+            lambda: len(MediaMTXClient(upstream).list_paths()["file/main"]["readers"]) == 1,
+            timeout=20,
+        )
+
+        # Editing one stream restarts its sensor's ffmpeg. The relay is not part
+        # of the change; it reconnects on its own once its upstream is back.
+        relay = supervisor.runtime_for((rtsp, "relay/main"))
+        old = state("file/main")["pid"]
+        result = supervisor.submit(ApplyCommand(stack("240x180"))).result(timeout=60)
+        assert [c["name"] for c in result["plan"]["restarted"]] == ["file/main"]
+        assert width("file/sub") == 240
+        assert state("file/main")["pid"] == state("file/sub")["pid"] != old
+        assert supervisor.runtime_for((rtsp, "relay/main")) is relay
+        assert width("relay/sub") == 160
+    finally:
+        supervisor._stop.set()
+        thread.join(timeout=20)
+    assert not thread.is_alive()
+    assert not errors, errors
+
+
+PHASE2_CONFIG = """\
+version: 2
+server: {{host: 127.0.0.1, rtsp_port: {rtsp}, api_port: {api}, rtp_port: {rtp}}}
+control: {{enabled: true, port: 0}}
+cameras:
+  - id: a
+    sensors: [{{id: cam, source: a.mp4}}]
+    streams: [{{name: main, sensor: cam}}]
+  - id: b
+    sensors: [{{id: cam, source: b.mp4}}]
+    streams: [{{name: main, sensor: cam}}]
+  - id: shared
+    sensors: [{{id: cam, source: s.mp4}}]
+    streams:
+      - {{name: main, sensor: cam}}
+      - {{name: sub, sensor: cam, mode: transcode, video: {{resolution: 160x120, gop: 25}}}}
+scenes:
+  - {{id: lane, cameras: [a, b]}}
+"""
+
+
+def test_scoped_apply_rejoin_and_shared_sensor_in_one_engine(tmp_path: Path) -> None:
+    """Phase 2 together: a scene and a shared sensor change and act without touching each other."""
+    import random
+    import sys
+
+    from vcam.control import read_token_file
+    from vcam.control_client import ControlClient, ControlClientError
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.fail("ffmpeg and ffprobe are required for VCAM_LIVE_TESTS=1")
+    resolve_binary(allow_download=False)
+    # Scene members must share fps and frame count and be closed-GOP H.264.
+    for name, pattern in (
+        ("a", "testsrc2"),
+        ("a2", "smptebars"),
+        ("b", "testsrc"),
+        ("s", "rgbtestsrc"),
+    ):
+        subprocess.run(
+            ["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+             f"{pattern}=size=320x240:rate=25", "-frames:v", "100", "-c:v", "libx264",
+             "-pix_fmt", "yuv420p", "-x264-params", "keyint=25:scenecut=0:open-gop=0:bframes=0",
+             str(tmp_path / f"{name}.mp4")],
+            check=True, timeout=60,
+        )  # fmt: skip
+    rtsp, api = _free_port(), _free_port()
+    config = tmp_path / "cameras.yaml"
+    config.write_text(
+        PHASE2_CONFIG.format(rtsp=rtsp, api=api, rtp=random.randrange(20000, 40000, 8))
+    )
+    state = tmp_path / "state"
+    log_path = tmp_path / "run.log"
+
+    def width(path: str) -> int:
+        found: list[int] = []
+
+        def probe() -> bool:
+            try:
+                found.append(stream_format(f"rtsp://127.0.0.1:{rtsp}/{path}")["width"])
+            except subprocess.CalledProcessError:
+                return False
+            return True
+
+        wait_until(probe, timeout=45)
+        return found[-1]
+
+    def keeps_playing(path: str, action: Callable[[], None]) -> None:
+        """Run ``action`` while a reader of ``path`` stays connected and keeps decoding."""
+        progress = tmp_path / f"{path.replace('/', '-')}.progress"
+        progress.unlink(missing_ok=True)
+        reader = subprocess.Popen(
+            ["ffmpeg", "-v", "error", "-rtsp_transport", "tcp", "-i",
+             f"rtsp://127.0.0.1:{rtsp}/{path}", "-f", "null", "-", "-progress", str(progress)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )  # fmt: skip
+        try:
+            wait_until(lambda: progress.exists() and _progress_frames(progress) > 25)
+            action()
+            mark = _progress_frames(progress)
+            wait_until(lambda: _progress_frames(progress) > mark + 25)
+            assert reader.poll() is None, f"the {path} reader was disconnected"
+        finally:
+            reader.terminate()
+            reader.wait(timeout=10)
+
+    with log_path.open("w") as log:
+        engine = subprocess.Popen(
+            [sys.executable, "-m", "vcam", "run", "-c", str(config)],
+            env={**os.environ, "VCAM_STATE_DIR": str(state)},
+            stdout=log, stderr=subprocess.STDOUT, cwd=tmp_path,
+        )  # fmt: skip
+        try:
+            wait_until(
+                lambda: any((state / "control").glob("*.json")) or engine.poll() is not None,
+                timeout=60,
+            )
+            assert engine.poll() is None, log_path.read_text()
+            descriptor = json.loads(next((state / "control").glob("*.json")).read_text())
+            token = read_token_file(Path(descriptor["token_file"]))
+            client = ControlClient(descriptor["endpoint"], token=token)
+            v1 = ControlClient(descriptor["endpoint"], token=token)
+            client.base_url = client.base_url.removesuffix("/api/v1") + "/api/v2"
+
+            def ready() -> bool:
+                try:
+                    return bool(client.request("GET", "ready")["ready"])
+                except ControlClientError as exc:
+                    if exc.status != 503:
+                        raise
+                    return False
+
+            def write(method: str, path: str, body=None, **query: str):
+                suffix = "?" + "&".join(f"{k}={v}" for k, v in query.items()) if query else ""
+                revision = client.request("GET", "config")["revision"]
+                return client.request(method, path + suffix, body, revision=revision)
+
+            def apply(method: str, path: str, body=None, **query: str) -> None:
+                client.wait(write(method, path, body, **query)["id"], timeout=90)
+                wait_until(ready, timeout=60)
+
+            def status(camera_id: str) -> str:
+                return client.request("GET", f"cameras/{camera_id}")["camera"]["state"]["status"]
+
+            def lane() -> dict:
+                return client.request("GET", "scenes/lane")["scene"]["state"]
+
+            def pids() -> dict[str, int | None]:
+                return {
+                    c["name"]: (c["runtime"] or {}).get("pid")
+                    for c in v1.request("GET", "cameras")["cameras"]
+                }
+
+            def shared_pid() -> int:
+                found = pids()
+                assert found["shared/main"] == found["shared/sub"] is not None, found
+                return found["shared/main"]
+
+            def effects(plan: dict) -> dict[str, str]:
+                return {c["id"]: c["effect"] for c in plan["cameras"]}
+
+            wait_until(ready, timeout=60)
+            capabilities = client.request("GET", "status")["capabilities"]
+            assert {"scoped-apply", "camera-rejoin", "shared-pipeline"} <= set(capabilities)
+            wait_until(lambda: lane()["status"] == "running", timeout=60)
+            assert (width("shared/main"), width("shared/sub")) == (320, 160)
+            pid, epoch = shared_pid(), lane()["epoch_ns"]
+
+            # 2a + 2c: editing a stream of the shared sensor restarts that
+            # sensor alone; the scene keeps its epoch.
+            edited = {
+                "id": "shared",
+                "sensors": [{"id": "cam", "source": "s.mp4"}],
+                "streams": [
+                    {"name": "main", "sensor": "cam"},
+                    {"name": "sub", "sensor": "cam", "mode": "transcode",
+                     "video": {"resolution": "240x180", "gop": 25}},
+                ],
+            }  # fmt: skip
+            plan = write("PUT", "cameras/shared", edited, dry_run="true")
+            assert not plan["disruptive"], plan
+            assert effects(plan) == {"a": "none", "b": "none", "shared": "restart"}
+            assert {"id": "lane", "effect": "none"} in plan["scenes"]
+            keeps_playing("a/main", lambda: apply("PUT", "cameras/shared", edited))
+            assert width("shared/sub") == 240
+            assert shared_pid() != pid
+            assert lane()["status"] == "running" and lane()["epoch_ns"] == epoch
+            pid = shared_pid()
+
+            # 2b + 2c: a scene member leaves and rejoins; the shared sensor's
+            # ffmpeg is not touched.
+            def act(camera_id: str, action: str) -> Callable[[], None]:
+                return lambda: apply("POST", f"cameras/{camera_id}/actions", {"action": action})
+
+            keeps_playing("shared/sub", act("b", "stop"))
+            wait_until(lambda: status("b") == "stopped", timeout=30)
+            keeps_playing("shared/sub", act("b", "start"))
+            wait_until(lambda: status("b") == "running", timeout=60)
+            assert lane()["status"] == "running" and lane()["epoch_ns"] == epoch
+            assert shared_pid() == pid
+
+            # A camera action on the shared sensor stops and starts both of its
+            # streams together; the scene keeps playing.
+            keeps_playing("a/main", act("shared", "stop"))
+            wait_until(lambda: status("shared") == "stopped", timeout=30)
+            assert pids()["shared/main"] is None and pids()["shared/sub"] is None
+            keeps_playing("a/main", act("shared", "start"))
+            wait_until(lambda: status("shared") == "running", timeout=60)
+            assert (width("shared/main"), width("shared/sub")) == (320, 240)
+            assert lane()["epoch_ns"] == epoch
+            pid = shared_pid()
+
+            # 2a: changing a scene member re-forms the scene on a new epoch,
+            # restarting its other member; the shared sensor keeps playing.
+            member = {
+                "id": "a",
+                "sensors": [{"id": "cam", "source": "a2.mp4"}],
+                "streams": [{"name": "main", "sensor": "cam"}],
+            }
+            with pytest.raises(ControlClientError) as caught:
+                write("PUT", "cameras/a", member)
+            assert caught.value.status == 409 and caught.value.code == "disruption_required"
+            plan = caught.value.details["plan"]
+            assert effects(plan) == {"a": "restart", "b": "restart", "shared": "none"}
+            assert {"id": "lane", "effect": "reform"} in plan["scenes"]
+            keeps_playing(
+                "shared/sub",
+                lambda: apply("PUT", "cameras/a", member, allow_disruption="true"),
+            )
+            wait_until(lambda: lane()["status"] == "running", timeout=60)
+            assert lane()["epoch_ns"] > epoch
+            assert shared_pid() == pid
+            assert width("a/main") == 320 and width("b/main") == 320
+        finally:
+            engine.terminate()
+            try:
+                assert engine.wait(timeout=30) == 0, log_path.read_text()
+            except subprocess.TimeoutExpired:
+                engine.kill()
+                engine.wait(timeout=5)
+                raise
+    assert not list((state / "control").glob("*.json"))

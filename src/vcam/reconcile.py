@@ -35,10 +35,11 @@ class ChangePlan:
     Changes are scoped: ``added``/``removed``/``updated`` cameras and replays
     restart alone, and a clock (``sync_group``) with a changed member re-forms
     on a new epoch, restarting its unchanged members (``restarted``) with it.
-    Everything else keeps playing. ``engine_reasons`` lists changes only a
-    full engine restart applies; ``disruptive_reasons`` lists every reason a
-    change restarts more than it edits; ``restart_required`` lists settings
-    only a new ``vcam run`` picks up.
+    A shared sensor restarts its unchanged streams (``restarted``) too: one
+    ffmpeg publishes them all. Everything else keeps playing.
+    ``engine_reasons`` lists changes only a full engine restart applies;
+    ``disruptive_reasons`` lists every reason a change restarts more than it
+    edits; ``restart_required`` lists settings only a new ``vcam run`` picks up.
     """
 
     added: tuple[CameraKey, ...] = ()
@@ -266,23 +267,29 @@ def scope(plan: ChangePlan, current: CameraStack, target: CameraStack) -> Change
     """Fill in the clocks ``plan`` re-forms and the unchanged cameras restarting with them.
 
     A clock re-forms when a camera joins, leaves or changes on it: every
-    member restarts behind one barrier on a new epoch.
+    member restarts behind one barrier on a new epoch. A shared sensor whose
+    streams change restarts all of its streams, which belong to one v2 camera
+    the change edits, so they are not a disruptive reason.
     """
     before = enabled_by_key(current)
     after = enabled_by_key(target)
     changed = {*plan.added, *plan.removed, *plan.updated}
-    reformed = sorted(
-        {
-            camera.sync_group
-            for key in changed
-            for camera in (before.get(key), after.get(key))
-            if camera is not None and camera.sync_group is not None
-        }
-    )
+    touched = [
+        camera
+        for key in changed
+        for camera in (before.get(key), after.get(key))
+        if camera is not None
+    ]
+    reformed = sorted({c.sync_group for c in touched if c.sync_group is not None})
+    sensors = {c.sensor for c in touched if c.sensor is not None}
     restarted = tuple(
-        key for key, camera in after.items() if camera.sync_group in reformed and key not in changed
+        key
+        for key, camera in after.items()
+        if key not in changed and (camera.sync_group in reformed or camera.sensor in sensors)
     )
-    bystanders = sorted({after[key].sync_group for key in restarted}, key=str)
+    bystanders = sorted(
+        {g for key in restarted if (g := after[key].sync_group) is not None}, key=str
+    )
     reasons = (*plan.engine_reasons, *(f"sync_group {group} re-forms" for group in bystanders))
     return replace(
         plan, reformed=tuple(reformed), restarted=restarted, disruptive_reasons=tuple(reasons)
