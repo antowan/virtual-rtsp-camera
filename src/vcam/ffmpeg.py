@@ -2,7 +2,15 @@
 
 from __future__ import annotations
 
-from .models import RTSP_PASSTHROUGH_CODECS, CameraSpec, SimulationMode, StreamMode
+from collections.abc import Sequence
+
+from .models import (
+    RTSP_PASSTHROUGH_CODECS,
+    CameraSpec,
+    SimulationMode,
+    StreamMode,
+    VideoSettings,
+)
 from .probe import MediaInfo
 from .sources import live_input_options
 
@@ -121,8 +129,84 @@ def build_publish_command(
     mode = effective_mode(camera, info)
 
     cmd: list[str] = [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", log_level]
+    cmd += _input_options(camera)
+    cmd += _seek_options(camera)
 
-    # --- input options (order matters: these must precede -i) -----------------
+    # --- video ----------------------------------------------------------------
+    if mode is StreamMode.COPY:
+        cmd += ["-c:v", "copy"]
+    else:
+        filters = _build_filters(camera, info)
+        if filters:
+            cmd += ["-vf", filters]
+        cmd += _encoder_options(camera)
+
+    cmd += _audio_options(camera)
+    cmd += _output_options(camera, target_url)
+    return cmd
+
+
+def build_sensor_command(
+    outputs: Sequence[tuple[CameraSpec, str]],
+    *,
+    info: MediaInfo | None = None,
+    ffmpeg: str = "ffmpeg",
+    log_level: str = "warning",
+) -> list[str]:
+    """Return one ffmpeg argv publishing every stream of a sensor.
+
+    ``outputs`` pairs each stream (cameras that agree on the sensor settings,
+    see :data:`~vcam.models.SENSOR_FIELDS`) with its publish URL. The source
+    is opened once: copy streams pass its packets through, and transcoded
+    streams share one decode and the sensor's simulation filters, then split
+    to their own scale, rate and encoder. One stream falls back to
+    :func:`build_publish_command`.
+    """
+    if len(outputs) == 1:
+        camera, url = outputs[0]
+        return build_publish_command(camera, url, info=info, ffmpeg=ffmpeg, log_level=log_level)
+    sensor = outputs[0][0]
+    cmd: list[str] = [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", log_level]
+    cmd += _input_options(sensor)
+
+    encoded = [
+        index
+        for index, (camera, _) in enumerate(outputs)
+        if effective_mode(camera, info) is not StreamMode.COPY
+    ]
+    if encoded:
+        # The simulation belongs to the sensor: apply it once, before the split.
+        # A stutter refills at the source rate; each stream then sets its own.
+        shared = simulation_filters(sensor.model_copy(update={"video": VideoSettings()}), info)
+        own = {index: _stream_filters(outputs[index][0]) for index in encoded}
+        if len(encoded) == 1:
+            (index,) = encoded
+            chains = ["[0:v]" + ",".join([*shared, *own[index]] or ["null"]) + f"[v{index}]"]
+        else:
+            labels = "".join(f"[s{index}]" for index in encoded)
+            chains = ["[0:v]" + ",".join([*shared, f"split={len(encoded)}"]) + labels]
+            chains += [
+                f"[s{index}]" + ",".join(own[index] or ["null"]) + f"[v{index}]"
+                for index in encoded
+            ]
+        cmd += ["-filter_complex", ";".join(chains)]
+
+    for index, (camera, url) in enumerate(outputs):
+        cmd += _seek_options(camera)
+        if index in encoded:
+            cmd += ["-map", f"[v{index}]", *_encoder_options(camera)]
+        else:
+            cmd += ["-map", "0:v:0", "-c:v", "copy"]
+        if camera.audio:
+            cmd += ["-map", "0:a:0?"]
+        cmd += _audio_options(camera)
+        cmd += _output_options(camera, url)
+    return cmd
+
+
+def _input_options(camera: CameraSpec) -> list[str]:
+    """Options that open the source; they must precede ``-i``."""
+    cmd: list[str] = []
     if camera.is_live:
         cmd += live_input_options(camera.source, camera.source_timeout)
     elif camera.loop:
@@ -136,45 +220,51 @@ def build_publish_command(
             cmd += ["-readrate_initial_burst", _format_seconds(camera.start_offset + 1)]
     if not camera.is_live:
         cmd += ["-fflags", "+genpts"]
-    cmd += ["-i", str(camera.source)]
+    return [*cmd, "-i", str(camera.source)]
 
+
+def _seek_options(camera: CameraSpec) -> list[str]:
     # Seeking on the output rather than the input. An input -ss combined with
     # -stream_loop restarts timestamps at the seek point on every loop, which
     # makes DTS run backwards and floods the log with "Non-monotonic DTS".
     # Seeking on the output skips the head exactly once, so later loops replay
     # the whole file and the feed simply stays phase-shifted from its peers.
-    if camera.start_offset:
-        cmd += ["-ss", _format_seconds(camera.start_offset)]
+    return ["-ss", _format_seconds(camera.start_offset)] if camera.start_offset else []
 
-    # --- video ----------------------------------------------------------------
-    if mode is StreamMode.COPY:
-        cmd += ["-c:v", "copy"]
-    else:
-        filters = _build_filters(camera, info)
-        if filters:
-            cmd += ["-vf", filters]
-        encoder = camera.video.ffmpeg_encoder
-        cmd += ["-c:v", encoder]
-        if encoder in SOFTWARE_ENCODERS:
-            cmd += ["-preset", camera.video.preset, "-tune", "zerolatency"]
-        bitrate = _effective_bitrate(camera)
-        if bitrate:
-            cmd += ["-b:v", bitrate, "-maxrate", bitrate, "-bufsize", _double_bitrate(bitrate)]
-        gop = _effective_gop(camera)
-        if gop:
-            gop_value = str(gop)
-            cmd += ["-g", gop_value, "-keyint_min", gop_value, "-sc_threshold", "0"]
-        cmd += ["-pix_fmt", "yuv420p"]
 
-    # --- audio ----------------------------------------------------------------
-    if camera.audio:
-        cmd += ["-c:a", "aac", "-b:a", "128k", "-ar", "44100"]
-    else:
-        cmd += ["-an"]
+def _encoder_options(camera: CameraSpec) -> list[str]:
+    encoder = camera.video.ffmpeg_encoder
+    cmd = ["-c:v", encoder]
+    if encoder in SOFTWARE_ENCODERS:
+        cmd += ["-preset", camera.video.preset, "-tune", "zerolatency"]
+    bitrate = _effective_bitrate(camera)
+    if bitrate:
+        cmd += ["-b:v", bitrate, "-maxrate", bitrate, "-bufsize", _double_bitrate(bitrate)]
+    gop = _effective_gop(camera)
+    if gop:
+        gop_value = str(gop)
+        cmd += ["-g", gop_value, "-keyint_min", gop_value, "-sc_threshold", "0"]
+    return [*cmd, "-pix_fmt", "yuv420p"]
 
-    # --- output ---------------------------------------------------------------
-    cmd += ["-f", "rtsp", "-rtsp_transport", camera.transport.value, target_url]
-    return cmd
+
+def _audio_options(camera: CameraSpec) -> list[str]:
+    return ["-c:a", "aac", "-b:a", "128k", "-ar", "44100"] if camera.audio else ["-an"]
+
+
+def _output_options(camera: CameraSpec, target_url: str) -> list[str]:
+    return ["-f", "rtsp", "-rtsp_transport", camera.transport.value, target_url]
+
+
+def _stream_filters(camera: CameraSpec) -> list[str]:
+    """One stream's own scale and rate, applied after the sensor's simulation."""
+    filters: list[str] = []
+    size = camera.video.scale_size()
+    if size is not None:
+        filters.append(f"scale={size[0]}:{size[1]}")
+    # A frozen sensor holds one frame per second; a stream rate would undo it.
+    if camera.video.fps is not None and camera.simulation.mode is not SimulationMode.FROZEN:
+        filters.append(f"fps={_format_number(camera.video.fps)}")
+    return filters
 
 
 def _build_filters(camera: CameraSpec, info: MediaInfo | None = None) -> str:

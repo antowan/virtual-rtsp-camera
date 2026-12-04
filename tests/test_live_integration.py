@@ -862,3 +862,103 @@ def test_api_v2_writes_cameras_and_scenes_on_a_running_engine(tmp_path: Path) ->
                 engine.wait(timeout=5)
                 raise
     assert not list((state / "control").glob("*.json"))
+
+
+SENSOR_CONFIG = """\
+version: 2
+server: {{host: 127.0.0.1, rtsp_port: {rtsp}, api_port: {api}, rtp_port: {rtp}}}
+cameras:
+  - id: file
+    sensors: [{{id: cam, source: clip.mp4}}]
+    streams:
+      - {{name: main, sensor: cam}}
+      - {{name: sub, sensor: cam, mode: transcode, video: {{resolution: {sub}, gop: 25}}}}
+  - id: relay
+    sensors: [{{id: cam, source: "rtsp://127.0.0.1:{rtsp}/file/main"}}]
+    streams:
+      - {{name: main, sensor: cam}}
+      - {{name: sub, sensor: cam, mode: transcode, video: {{resolution: 160x120, gop: 25}}}}
+"""
+
+
+def test_shared_sensor_runs_one_ffmpeg_and_one_upstream_session(tmp_path: Path) -> None:
+    """Phase 2c: each sensor's streams come from one ffmpeg reading its source once."""
+    import random
+
+    from vcam.config import parse_stack_text
+    from vcam.mediamtx import MediaMTXClient
+    from vcam.supervisor import ApplyCommand
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.fail("ffmpeg and ffprobe are required for VCAM_LIVE_TESTS=1")
+    binary = resolve_binary(allow_download=False)
+    subprocess.run(
+        ["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25",
+         "-frames:v", "100", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+         "-x264-params", "keyint=25:scenecut=0", str(tmp_path / "clip.mp4")],
+        check=True, timeout=60,
+    )  # fmt: skip
+    rtsp, api, rtp = _free_port(), _free_port(), random.randrange(20000, 40000, 8)
+
+    def stack(sub: str) -> CameraStack:
+        text = SENSOR_CONFIG.format(rtsp=rtsp, api=api, rtp=rtp, sub=sub)
+        return parse_stack_text(text, tmp_path / "cameras.yaml")
+
+    supervisor = Supervisor(stack("160x120"), binary, work_dir=tmp_path / "work", verify=False)
+    errors: list[Exception] = []
+
+    def serve() -> None:
+        try:
+            supervisor.run()
+        except Exception as exc:
+            errors.append(exc)
+
+    def state(name: str) -> dict:
+        cameras = supervisor.health_snapshot()["cameras"]
+        return next(camera for camera in cameras if camera["name"] == name)
+
+    def width(path: str) -> int:
+        found: list[int] = []
+
+        def probe() -> bool:
+            try:
+                found.append(stream_format(f"rtsp://127.0.0.1:{rtsp}/{path}")["width"])
+            except subprocess.CalledProcessError:
+                return False
+            return True
+
+        wait_until(probe, timeout=45)
+        return found[-1]
+
+    thread = threading.Thread(target=serve, name="vcam-sensor-test")
+    try:
+        thread.start()
+        wait_until(lambda: len(supervisor.runtimes) == 4)
+        assert (width("file/main"), width("file/sub")) == (320, 160)
+        assert (width("relay/main"), width("relay/sub")) == (320, 160)
+        for camera in ("file", "relay"):
+            main, sub = state(f"{camera}/main"), state(f"{camera}/sub")
+            assert main["pid"] == sub["pid"] and main["pid"] is not None
+            assert (main["mode"], sub["mode"]) == ("copy", "transcode")
+        # Both relay streams come from one upstream session.
+        upstream = supervisor.runtimes[0].instance.api_url
+        wait_until(
+            lambda: len(MediaMTXClient(upstream).list_paths()["file/main"]["readers"]) == 1,
+            timeout=20,
+        )
+
+        # Editing one stream restarts its sensor's ffmpeg. The relay is not part
+        # of the change; it reconnects on its own once its upstream is back.
+        relay = supervisor.runtime_for((rtsp, "relay/main"))
+        old = state("file/main")["pid"]
+        result = supervisor.submit(ApplyCommand(stack("240x180"))).result(timeout=60)
+        assert [c["name"] for c in result["plan"]["restarted"]] == ["file/main"]
+        assert width("file/sub") == 240
+        assert state("file/main")["pid"] == state("file/sub")["pid"] != old
+        assert supervisor.runtime_for((rtsp, "relay/main")) is relay
+        assert width("relay/sub") == 160
+    finally:
+        supervisor._stop.set()
+        thread.join(timeout=20)
+    assert not thread.is_alive()
+    assert not errors, errors

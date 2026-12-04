@@ -81,6 +81,10 @@ class ConfigDocument:
             mark = getattr(exc, "problem_mark", None)
             where = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
             raise ConfigError(f"invalid YAML{where}") from exc
+        except TypeError as exc:
+            # A mapping or list nested inside a mapping key, like {{a: {b: 1}}},
+            # cannot be hashed; the parser raises before it can point at a line.
+            raise ConfigError("invalid YAML: a key cannot contain a mapping or a list") from exc
         if data is None:
             data = CommentedMap()
         if not isinstance(data, CommentedMap):

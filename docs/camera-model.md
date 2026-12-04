@@ -1,12 +1,12 @@
 # Camera model (v2)
 
-> **Status: phase 1, scoped apply (2a) and rejoin (2b) shipped, the rest proposed.** The
+> **Status: phases 1 and 2 shipped (scoped apply, rejoin, shared sensor pipeline), the rest proposed.** The
 > engine serves `version: 2` files, including cameras with several sensors and
 > streams, camera clocks and pre-encoded renditions. `vcam config migrate`
 > converts v1 files. `/api/v2` reads and changes cameras and scenes, with plans,
 > admission reason codes and events, starts, stops or restarts one clock or one
-> scene member, and applies changes by restarting only what they affect (see
-> [Phases](#phases)). Everything else here is the
+> scene member, and applies changes by restarting only what they affect. The
+> streams of a sensor outside a clock share one ffmpeg (see [Phases](#phases)). Everything else here is the
 > target contract for the engine refactor and for clients such as the web UI. v1 configurations keep loading; see
 > [Migration from v1](#migration-from-v1).
 
@@ -133,12 +133,18 @@ frame-locked loop wrap, and rejoin at a future IDR after a failure.
 
 A camera has a clock when it has more than one file source (sensors or
 pre-encoded renditions) or belongs to an active scene. A scene merges its
-members' clocks into one. Until `shared-pipeline` ships, a transcoded stream
-runs as its own publisher and is **not** frame-locked to the other streams of
-its sensor; clients must not claim otherwise.
+members' clocks into one.
 
-A camera with `sync_sensors: false` has no clock: each sensor and each stream
-runs as an independent v1 publisher, so sources may differ in length, frame
+With `shared-pipeline`, the streams of a sensor outside a clock come from one
+ffmpeg that reads the sensor's source once: copy streams pass it through, and
+transcoded streams share one decode and the sensor's effects before each
+scales and encodes its own picture. They start, loop and restart together on
+one timeline. A change to one of them, or an action on one of them, restarts
+the sensor's other streams too. On a clock, each stream is a member of the
+clock instead.
+
+A camera with `sync_sensors: false` has no clock: each sensor runs as its own
+publisher, independent of the others, so sources may differ in length, frame
 rate and codec, and effects, transcoding, audio and start offsets are allowed.
 Such a camera cannot join a scene and cannot use pre-encoded renditions, since
 nothing would keep them aligned. Use it for devices whose inputs do not need
@@ -243,9 +249,10 @@ re-serves it.
 - **Upstream renditions:** a stream can relay the upstream device's own
   rendition, such as its sub stream, by setting `source`. VCAM does not align it
   beyond what the upstream device provides.
-- **Sessions:** with `shared-pipeline`, each distinct upstream URL is opened
-  once and shared by every stream that uses it. A stream with its own upstream
-  `source` owns a separate session. Without it, each stream opens its own.
+- **Sessions:** with `shared-pipeline`, a sensor opens its upstream URL once
+  and shares the session with all of its streams. A stream with its own
+  upstream `source` owns a separate session, and two sensors relaying the same
+  URL open one each. Without it, each stream opens its own.
 - **Credentials:** API responses and logs show the URL without user info and
   with any query replaced by `[REDACTED]`; the read-only sensor field
   `credentials` tells whether user info is stored. A submitted URL replaces
@@ -437,7 +444,10 @@ The plan reports the real footprint. With capability `scoped-apply`, a changed
 camera restarts alone; a clock that a camera joins, leaves or changes on
 re-forms, restarting all its members behind one barrier on a new epoch; a
 changed replay restarts alone; and only server or ingest settings restart the
-whole engine. A held clock that re-forms stays stopped. So editing a camera
+whole engine. A held clock that re-forms stays stopped. A changed stream of a
+sensor outside a clock restarts the sensor's other streams with it (capability
+`shared-pipeline`), which is not disruptive: they belong to the edited camera.
+So editing a camera
 with its own clock is not disruptive, while forming a scene, or changing one of
 its members, is: the other members restart with it. Without `scoped-apply`, a
 change that touches a clock restarts the whole engine, as in v1, and the plan
@@ -605,7 +615,7 @@ feature whose capability is missing; they do not probe for `404`.
 | `scene-actions` | Scene actions, and actions on cameras with their own clock, without restarting anything else |
 | `camera-rejoin` | Per-camera actions on scene members |
 | `scoped-apply` | Changes restart only the affected cameras, scenes, servers and replays |
-| `shared-pipeline` | One decode per sensor and one session per distinct upstream URL; streams of a sensor frame-locked |
+| `shared-pipeline` | One ffmpeg per sensor outside a clock: one read, one decode and one upstream session shared by the sensor's streams, which start and restart together |
 | `sync-transcode` | Transcoded renditions and effects on synchronized sensors |
 | `assets` | Media roots, file listing and asset probe |
 | `config-plan`, `diagnostics`, `sse` | As v1 |
@@ -681,10 +691,17 @@ remove them.
      members stop that camera alone or rejoin it on the scene's running epoch
      at its next IDR; a stopped member stays stopped until started. A scene
      with members stopped on request reports `running`.
-   - **2c. Shared sensor pipeline.** One decode per sensor and one session per
-     distinct upstream URL, with several outputs (capability
-     `shared-pipeline`). Measure CPU and upstream sessions on a realistic
-     configuration first.
+   - **2c. Shared sensor pipeline** (capability `shared-pipeline`). The
+     streams of a sensor outside a clock run as one ffmpeg with one output
+     per stream: one read, one decode and one upstream session. In
+     back-to-back runs on an M5 Pro, a 1080p25 sensor with a copy main and two
+     transcoded streams used 12–38 % less CPU and about half the memory (one
+     ffmpeg of 160–200 MB instead of three totalling 340–420 MB), from a file
+     or a live source, and a live sensor opened one upstream session instead
+     of three.
+     Clocked streams already cost little (about 0.5 % of a core each) and stay
+     as they are. A malformed key in the YAML file is reported as invalid
+     YAML instead of a traceback.
 3. **Assets and scene replays.** Media roots, listing and probe; replays on a
    shared scene timeline (capability `replay-scenes`).
 4. **Synchronized transcoding.** Transcoded renditions and effects on
