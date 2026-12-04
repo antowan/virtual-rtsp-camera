@@ -12,13 +12,23 @@ scenes) takes the same two flags as the API:
 - ``allow_disruption=True`` acknowledges a plan that restarts anything other
   than the resource being changed. Without it such a change fails with
   :class:`ControlClientError` code ``disruption_required``, whose
-  ``details["plan"]`` says what would restart.
+  ``details["plan"]`` says what would restart. (:meth:`ControlClientV2.apply`
+  of a disruptive plan fails with ``disruption_not_acknowledged`` instead: you
+  already hold the plan.)
+- ``idempotency_key`` names the change, so resending it after a lost answer
+  (``outcome_unknown``) cannot apply it twice. Each call makes a fresh one
+  unless you pass your own.
 
 A change is made against a config revision (``If-Match``). Pass the revision
 you read (reads that report one also leave it in :attr:`ControlClientV2.seen_revision`)
 to fail with ``revision_mismatch`` if someone changed the config in between.
-Without one, the client reads the current revision just before writing, so the
-change wins over any edit made since you last looked: last writer wins.
+A change that succeeds (waited for) leaves its new revision there too, so you
+can chain changes. Without a revision, the client reads the current one just
+before writing, so the change wins over any edit made since you last looked:
+last writer wins. A client is not meant to be shared across threads.
+
+An operation that the engine accepted but could not complete raises
+:class:`~vcam.control_client.OperationFailed`.
 
 Example::
 
@@ -41,7 +51,16 @@ from collections.abc import Iterator
 from typing import Any, Literal
 from urllib.parse import quote, urlencode
 
-from .control_client import ControlClient, ControlClientError, ControlEvent
+from .control_client import ControlClient, ControlClientError, ControlEvent, OperationFailed
+
+__all__ = [
+    "Action",
+    "ControlClientError",
+    "ControlClientV2",
+    "ControlEvent",
+    "OperationFailed",
+    "served_versions",
+]
 
 API_VERSION = 2
 Action = Literal["start", "stop", "restart"]
@@ -115,9 +134,9 @@ class ControlClientV2:
     def _bind(self, http: ControlClient) -> None:
         self.http = http
         self._status: dict[str, Any] | None = None
-        #: The config revision the last revision-carrying read reported
-        #: (:meth:`config`, :meth:`cameras`, :meth:`camera`). Pass it as
-        #: ``revision=`` to change exactly what you read.
+        #: The config revision last read (:meth:`config`, :meth:`cameras`,
+        #: :meth:`camera`, :meth:`revision`) or produced by a change this client
+        #: waited for. Pass it as ``revision=`` to change exactly what you know.
         self.seen_revision: str | None = None
 
     @classmethod
@@ -220,9 +239,18 @@ class ControlClientV2:
         allow_disruption: bool = False,
         wait: bool = True,
         timeout: float = 120,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         return self._change(
-            "POST", "cameras", camera, revision, dry_run, allow_disruption, wait, timeout
+            "POST",
+            "cameras",
+            camera,
+            revision,
+            dry_run,
+            allow_disruption,
+            wait,
+            timeout,
+            idempotency_key,
         )
 
     def replace_camera(
@@ -235,9 +263,12 @@ class ControlClientV2:
         allow_disruption: bool = False,
         wait: bool = True,
         timeout: float = 120,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         path = f"cameras/{_id(camera_id)}"
-        return self._change("PUT", path, camera, revision, dry_run, allow_disruption, wait, timeout)
+        return self._change(
+            "PUT", path, camera, revision, dry_run, allow_disruption, wait, timeout, idempotency_key
+        )
 
     def patch_camera(
         self,
@@ -249,11 +280,20 @@ class ControlClientV2:
         allow_disruption: bool = False,
         wait: bool = True,
         timeout: float = 120,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         """RFC 7396 merge patch: ``None`` resets a field; arrays replace whole."""
         path = f"cameras/{_id(camera_id)}"
         return self._change(
-            "PATCH", path, patch, revision, dry_run, allow_disruption, wait, timeout
+            "PATCH",
+            path,
+            patch,
+            revision,
+            dry_run,
+            allow_disruption,
+            wait,
+            timeout,
+            idempotency_key,
         )
 
     def delete_camera(
@@ -265,18 +305,34 @@ class ControlClientV2:
         allow_disruption: bool = False,
         wait: bool = True,
         timeout: float = 120,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         """Remove a camera; it also leaves its scene."""
         path = f"cameras/{_id(camera_id)}"
         return self._change(
-            "DELETE", path, None, revision, dry_run, allow_disruption, wait, timeout
+            "DELETE",
+            path,
+            None,
+            revision,
+            dry_run,
+            allow_disruption,
+            wait,
+            timeout,
+            idempotency_key,
         )
 
     def camera_action(
-        self, camera_id: str, action: Action, *, wait: bool = True, timeout: float = 120
+        self,
+        camera_id: str,
+        action: Action,
+        *,
+        wait: bool = True,
+        timeout: float = 120,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         """Start, stop or restart one camera until the next change (transient)."""
-        return self._act(f"cameras/{_id(camera_id)}/actions", {"action": action}, wait, timeout)
+        path = f"cameras/{_id(camera_id)}/actions"
+        return self._act(path, {"action": action}, wait, timeout, idempotency_key)
 
     # -- scenes ---------------------------------------------------------------------
 
@@ -297,10 +353,13 @@ class ControlClientV2:
         allow_disruption: bool = False,
         wait: bool = True,
         timeout: float = 120,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         """Create a scene or replace its membership (``cameras``, ``replays``)."""
         path = f"scenes/{_id(scene_id)}"
-        return self._change("PUT", path, scene, revision, dry_run, allow_disruption, wait, timeout)
+        return self._change(
+            "PUT", path, scene, revision, dry_run, allow_disruption, wait, timeout, idempotency_key
+        )
 
     def delete_scene(
         self,
@@ -311,18 +370,34 @@ class ControlClientV2:
         allow_disruption: bool = False,
         wait: bool = True,
         timeout: float = 120,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         """Dissolve a scene; its cameras keep running on their own clocks."""
         path = f"scenes/{_id(scene_id)}"
         return self._change(
-            "DELETE", path, None, revision, dry_run, allow_disruption, wait, timeout
+            "DELETE",
+            path,
+            None,
+            revision,
+            dry_run,
+            allow_disruption,
+            wait,
+            timeout,
+            idempotency_key,
         )
 
     def scene_action(
-        self, scene_id: str, action: Action, *, wait: bool = True, timeout: float = 120
+        self,
+        scene_id: str,
+        action: Action,
+        *,
+        wait: bool = True,
+        timeout: float = 120,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         """Start, stop or restart every member of a scene together."""
-        return self._act(f"scenes/{_id(scene_id)}/actions", {"action": action}, wait, timeout)
+        path = f"scenes/{_id(scene_id)}/actions"
+        return self._act(path, {"action": action}, wait, timeout, idempotency_key)
 
     # -- replays, URLs --------------------------------------------------------------
 
@@ -336,7 +411,7 @@ class ControlClientV2:
     def urls(
         self, host: str | None = None, *, include_disabled: bool = False
     ) -> list[dict[str, Any]]:
-        """``[{camera, stream, kind, url}]``; URLs never carry credentials."""
+        """``[{camera, stream, kind, url}]`` and ``[{replay, kind, url}]``; never credentials."""
         path = _path("urls", host=host, include_disabled=include_disabled)
         return _list(self.http.request("GET", path), "urls")
 
@@ -349,13 +424,16 @@ class ControlClientV2:
         allow_disruption: bool = False,
         wait: bool = True,
         timeout: float = 120,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         body = {"action": action, "allow_disruption": allow_disruption}
-        return self._act("engine/actions", body, wait, timeout)
+        return self._act("engine/actions", body, wait, timeout, idempotency_key)
 
     def plan(self, text: str | None = None, *, revision: str | None = None) -> dict[str, Any]:
         """Preview a whole v2 document (or, without text, the file on disk)."""
         if text is None:
+            if revision is not None:
+                raise ValueError("a revision applies only to a proposed document")
             return _object(self.http.request("POST", "config/plan", {}), "plan")
         revision = revision or self.revision()
         payload = self.http.request("POST", "config/plan", {"text": text}, revision=revision)
@@ -372,8 +450,13 @@ class ControlClientV2:
         allow_disruption: bool = False,
         wait: bool = True,
         timeout: float = 120,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        """Apply a plan from :meth:`plan`, :meth:`reload_plan`, a dry run or a refusal."""
+        """Apply a plan from :meth:`plan`, :meth:`reload_plan`, a dry run or a refusal.
+
+        A disruptive plan needs ``allow_disruption=True``; without it this fails
+        with ``disruption_not_acknowledged``.
+        """
         plan_id = plan.get("plan_id") if isinstance(plan, dict) else None
         base = plan.get("base_revision") if isinstance(plan, dict) else None
         if not isinstance(plan_id, str) or not isinstance(base, str):
@@ -383,7 +466,7 @@ class ControlClientV2:
             "config/apply",
             {"plan_id": plan_id, "allow_disruption": allow_disruption},
             revision=base,
-            idempotency_key=uuid.uuid4().hex,
+            idempotency_key=idempotency_key or uuid.uuid4().hex,
         )
         return self._settle(op, wait, timeout)
 
@@ -392,9 +475,13 @@ class ControlClientV2:
     def operation(self, operation_id: str) -> dict[str, Any]:
         return _object(self.http.request("GET", f"operations/{_id(operation_id)}"), "operation")
 
-    def wait(self, operation_id: str, *, timeout: float = 60) -> dict[str, Any]:
-        """Wait for a definitive result; expiry does not cancel the operation."""
-        return self.http.wait(operation_id, timeout=timeout)
+    def wait(self, operation_id: str, *, timeout: float = 120) -> dict[str, Any]:
+        """Wait for a definitive result; expiry does not cancel the operation.
+
+        Raises :class:`OperationFailed` if it failed or was cancelled, and
+        ``wait_timeout`` if it is still running at the deadline.
+        """
+        return self._recorded(self.http.wait(operation_id, timeout=timeout))
 
     def logs(
         self,
@@ -404,6 +491,7 @@ class ControlClientV2:
         level: str | None = None,
         resource: str | None = None,
     ) -> dict[str, Any]:
+        """``{records, cursor}``; pass ``cursor`` back as ``since`` for the next page."""
         path = _path("logs", limit=limit, since=since or None, level=level, resource=resource)
         return _object(self.http.request("GET", path), "logs")
 
@@ -422,7 +510,8 @@ class ControlClientV2:
         sensor: str | None = None,
     ) -> dict[str, Any]:
         """Probe a source as the engine sees it, or one sensor of a camera by ID."""
-        if (source is None) == (camera is None or sensor is None):
+        by_id = camera is not None or sensor is not None
+        if (source is None) == (camera is None or sensor is None) or (source and by_id):
             raise ValueError("pass either a source, or both a camera and a sensor")
         body = {"source": source} if source is not None else {"camera": camera, "sensor": sensor}
         return _object(self.http.request("POST", "diagnostics/probe", body), "probe")
@@ -435,6 +524,21 @@ class ControlClientV2:
             self.seen_revision = revision
         return data
 
+    def _recorded(self, op: dict[str, Any]) -> dict[str, Any]:
+        result = op.get("result")
+        if op.get("status") == "succeeded" and isinstance(result, dict):
+            self._seen(result)
+        return op
+
+    def _current_revision(self) -> str:
+        """The revision now, without recording it: the caller did not read anything."""
+        revision = _object(self.http.request("GET", "config"), "config").get("revision")
+        if not isinstance(revision, str) or not revision:
+            raise ControlClientError(
+                "the engine did not report a config revision", code="invalid_response"
+            )
+        return revision
+
     def _change(
         self,
         method: str,
@@ -445,25 +549,34 @@ class ControlClientV2:
         allow_disruption: bool,
         wait: bool,
         timeout: float,
+        idempotency_key: str | None,
     ) -> dict[str, Any]:
         """A camera or scene change: the plan for a dry run, else the operation."""
         payload = self.http.request(
             method,
             _path(path, dry_run=dry_run, allow_disruption=allow_disruption),
             body,
-            revision=revision or self.revision(),
-            idempotency_key=None if dry_run else uuid.uuid4().hex,
+            revision=revision or self._current_revision(),
+            idempotency_key=None if dry_run else idempotency_key or uuid.uuid4().hex,
         )
         if dry_run:
             return _object(payload, "plan")
         return self._settle(payload, wait, timeout)
 
-    def _act(self, path: str, body: dict[str, Any], wait: bool, timeout: float) -> dict[str, Any]:
-        op = self.http.request("POST", path, body, idempotency_key=uuid.uuid4().hex)
+    def _act(
+        self,
+        path: str,
+        body: dict[str, Any],
+        wait: bool,
+        timeout: float,
+        idempotency_key: str | None,
+    ) -> dict[str, Any]:
+        key = idempotency_key or uuid.uuid4().hex
+        op = self.http.request("POST", path, body, idempotency_key=key)
         return self._settle(op, wait, timeout)
 
     def _settle(self, op: Any, wait: bool, timeout: float) -> dict[str, Any]:
         op = _object(op, "operation")
         if not wait or "id" not in op:
-            return op
+            return self._recorded(op)
         return self.wait(op["id"], timeout=timeout)
