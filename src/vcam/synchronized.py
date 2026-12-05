@@ -45,11 +45,15 @@ class SourceRejected(SupervisorError):
         self.reason = reason
 
 
+class MediaBackendUnavailable(SupervisorError):
+    """PyAV, which synchronized playback needs, is not installed."""
+
+
 def media_backend() -> Any:
     try:
         import av
     except ImportError as exc:
-        raise SupervisorError(
+        raise MediaBackendUnavailable(
             "Synchronized playback requires PyAV: install `vcam[sync]` "
             "or run `uv sync --extra sync`."
         ) from exc

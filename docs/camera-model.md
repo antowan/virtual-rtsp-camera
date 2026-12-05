@@ -404,11 +404,11 @@ engine without the field serves v1 only.
 | `PUT /scenes/{id}`, `DELETE /scenes/{id}` | Create or replace membership; dissolve a scene |
 | `POST /scenes/{id}/actions` | Start, stop or restart every member together (capability `scene-actions`) |
 | `GET /replays`, `GET /replays/{id}` | Read-only; change replays with a configuration plan |
-| `GET /urls` | `[{camera, stream, kind, url}]` without credentials |
+| `GET /urls` | `[{camera, stream, kind, url}]` and `[{replay, kind, url}]`, without credentials |
 | `GET /config`, `POST /config/plan`, `/config/reload`, `/config/apply` | As v1, with v2 documents |
 | `GET /operations/{id}`, `/logs`, `/events` | As v1 |
 | `POST /diagnostics/doctor`, `/diagnostics/probe` | Probe accepts `{"source":…}` or `{"camera":id,"sensor":id}` |
-| `GET /assets`, `POST /assets/probe` | Files under configured media roots (capability `assets`) |
+| `GET /assets`, `POST /assets/probe` | Files under configured media roots (capability `assets`; phase 3, not served yet) |
 
 ### Changes from v1
 
@@ -673,6 +673,11 @@ feature whose capability is missing; they do not probe for `404`.
 | `replay-scenes` | Capture replays as scene members, on one shared timeline |
 | `network-faults`, `recordings`, `metrics` | Reserved for later phases |
 
+`assets` and `replay-scenes` (phase 3) and `sync-transcode` (phase 4) are not
+offered yet. Until then `/assets` is not routed (`404`), a scene with replays
+answers `501 capability_unavailable`, and a transcoded stream or effect on a
+clock is rejected as `422 validation_failed`.
+
 ## Migration from v1
 
 A v1 file loads unchanged and is converted in memory. `vcam config migrate`
@@ -767,6 +772,9 @@ remove them.
      Roots apply without a restart. Captures are listed, not probed.
    - **3b. Scene replays** (capability `replay-scenes`). Replays on a shared
      scene timeline that late readers join at a keyframe, and capture probes.
+     The shared timeline itself ships first, as `vcam replay
+     --shared-timeline`; scene membership, the loop-length check and capture
+     probes follow.
 4. **Synchronized transcoding.** Transcoded renditions and effects on
    synchronized sensors.
 5. **Device features.** Per-camera credentials, ONVIF identity, network faults,

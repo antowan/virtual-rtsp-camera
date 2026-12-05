@@ -54,6 +54,14 @@ class MediaDescription:
                     return int(parts[1])
         return STATIC_CLOCK_RATES.get(payload_type, DEFAULT_CLOCK_RATE)
 
+    def encoding(self, payload_type: int) -> str | None:
+        """Upper-case encoding name from ``a=rtpmap``, such as ``H264``."""
+        prefix = f"a=rtpmap:{payload_type} "
+        for line in self.lines:
+            if line.startswith(prefix):
+                return line[len(prefix) :].split("/")[0].strip().upper() or None
+        return None
+
     def preserved_lines(self) -> list[str]:
         """Every line worth copying verbatim into the served description."""
         return [

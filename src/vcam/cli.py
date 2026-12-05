@@ -8,6 +8,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 from collections.abc import Callable, Iterator
 from dataclasses import asdict
 from pathlib import Path
@@ -1502,6 +1503,16 @@ def replay(
         Path | None,
         typer.Option("--sdp", help="Session description to use when the capture has no DESCRIBE."),
     ] = None,
+    shared_timeline: Annotated[
+        bool,
+        typer.Option(
+            "--shared-timeline",
+            help=(
+                "Play one looping timeline for every reader: a reader that connects "
+                "mid-loop joins at the next keyframe instead of starting from packet 0."
+            ),
+        ),
+    ] = False,
     username: Annotated[
         str | None, typer.Option("--username", help="Require basic auth with this username.")
     ] = None,
@@ -1565,6 +1576,7 @@ def replay(
             loop=loop,
             speed=speed,
             rewrite_on_loop=rewrite_on_loop,
+            epoch_ns=time.monotonic_ns() if shared_timeline else None,
         )
     except OSError as exc:
         raise _fail(f"could not bind RTSP port {port}: {exc}") from exc
