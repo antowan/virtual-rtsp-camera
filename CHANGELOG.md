@@ -27,6 +27,34 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `ControlClientV2` (`vcam.control_client_v2`): a Python client for control API
+  v2 with one method per resource and action, version discovery, dry runs, and
+  disruption plans in errors. Reads record the config revision they saw
+  (`seen_revision`) so a change can be made against exactly what was read.
+- The `vcam` package ships `py.typed`, so type checkers see its annotations.
+- On an engine that serves v2 and owns a `version: 2` config, `vcam camera` and
+  `vcam config` use `/api/v2`: cameras by ID, `--dry-run` and
+  `--allow-disruption` on changes. A new `vcam scene` group lists, sets,
+  removes, starts, stops and restarts scenes. `vcam status` shows the API
+  versions the engine serves. A v2 change is sent against the revision the
+  command read, so a concurrent edit fails instead of being overwritten.
+- Control API v2 lists and inspects media files (capability `assets`), so a
+  client can pick a source without access to the engine's filesystem.
+  `control.media_roots` names the directories it may list; a change to it
+  needs no restart. `GET /api/v2/assets` lists the roots, or one directory of
+  one root with each file's size, modification time and the `source` to put
+  in a camera. `POST /api/v2/assets/probe` reports a video file's media
+  details and whether it can play on a camera clock or in a scene. Paths
+  outside a root, hidden entries and symbolic links leaving the root are
+  refused or left out.
+
+### Changed
+
+- Waiting for an operation polls every 0.2 s at first, then backs off to once a
+  second, instead of polling every 0.2 s until it settles.
+
 ### Fixed
 
 - `ControlClientV2`:
@@ -52,28 +80,6 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Control API v2: when a scene needs PyAV and it is not installed, a change
   fails with `501 capability_unavailable` naming `vcam[sync]`, instead of
   `422 admission_failed` with "cannot read media".
-
-### Added
-
-- `ControlClientV2` (`vcam.control_client_v2`): a Python client for control API
-  v2 with one method per resource and action, version discovery, dry runs, and
-  disruption plans in errors. Reads record the config revision they saw
-  (`seen_revision`) so a change can be made against exactly what was read.
-- The `vcam` package ships `py.typed`, so type checkers see its annotations.
-- On an engine that serves v2 and owns a `version: 2` config, `vcam camera` and
-  `vcam config` use `/api/v2`: cameras by ID, `--dry-run` and
-  `--allow-disruption` on changes. A new `vcam scene` group lists, sets,
-  removes, starts, stops and restarts scenes. `vcam status` shows the API
-  versions the engine serves. A v2 change is sent against the revision the
-  command read, so a concurrent edit fails instead of being overwritten.
-
-### Changed
-
-- Waiting for an operation polls every 0.2 s at first, then backs off to once a
-  second, instead of polling every 0.2 s until it settles.
-
-### Fixed
-
 - An action on one camera no longer reports every camera and stream on the same
   server as `unknown` and then reports them again. Only a publisher that was
   replaced is `unknown` until MediaMTX is read again; the others keep their
