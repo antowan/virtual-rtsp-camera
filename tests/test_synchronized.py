@@ -857,3 +857,54 @@ def test_vcam_run_synchronized_application_path(tmp_path: Path, scenario: str) -
         f"{max(max(values) for values in marker_latencies.values()) / 1e6:.6f}; "
         f"{rtcp_summary}"
     )
+
+
+def test_a_refused_apply_keeps_stopped_cameras_and_clocks(
+    clip: Path, tmp_path: Path, monkeypatch
+) -> None:
+    _, _, binary = _fake_engine(tmp_path, monkeypatch)
+
+    def stack(*scene: str, extra: bool = True) -> CameraStack:
+        cameras = [CameraSpec(name=n, source=clip, sync_group="scene") for n in scene]
+        if extra:
+            cameras.append(CameraSpec(name="e", source=clip))
+        return CameraStack(cameras=cameras)
+
+    supervisor = Supervisor(stack("a", "b"), binary, work_dir=tmp_path / "w", verify=False)
+    supervisor.prepare()
+    assert supervisor._start_engine()
+    supervisor._clock_action("scene", "stop")
+    supervisor._camera_action((8554, "e"), "stop")
+    # Dropping "e" while widening the scene needs a confirmed apply.
+    with pytest.raises(SupervisorError, match="confirmed apply"):
+        supervisor._apply(stack("a", "b", "c", extra=False), full=False)
+    assert supervisor.held_keys == {(8554, "e")}
+    assert supervisor.held_groups == {"scene"}
+    supervisor._engine_action("restart")
+    assert supervisor.runtime_for((8554, "e")).process.held
+    assert all(g.held for g in supervisor.sync_groups)
+
+
+def test_verifying_streams_does_not_wait_for_a_stopped_clock(
+    clip: Path, tmp_path: Path, monkeypatch, caplog
+) -> None:
+    import logging
+
+    from vcam import supervisor as supervisor_module
+
+    _, _, binary = _fake_engine(tmp_path, monkeypatch)
+    stack = CameraStack(
+        cameras=[
+            CameraSpec(name="a", source=clip, sync_group="scene"),
+            CameraSpec(name="b", source=clip, sync_group="scene"),
+        ]
+    )
+    supervisor = Supervisor(stack, binary, work_dir=tmp_path / "w", verify=False)
+    supervisor.held_groups.add("scene")
+    supervisor.prepare()
+    assert supervisor._start_engine()
+    monkeypatch.setattr(supervisor_module, "_ready_paths", lambda url: set())
+    caplog.set_level(logging.WARNING, logger="vcam")
+    # Members of a stopped clock are not waited for, so none is reported late.
+    supervisor._verify_streams(timeout=0.5)
+    assert not [r for r in caplog.records if "not publishing yet" in r.getMessage()]
