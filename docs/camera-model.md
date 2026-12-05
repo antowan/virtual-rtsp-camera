@@ -1,14 +1,16 @@
 # Camera model (v2)
 
-> **Status: phases 1, 2 and 3 shipped (scoped apply, rejoin, shared sensor
-> pipeline, assets, scene replays), the rest proposed.** The engine serves `version: 2` files,
+> **Status: phases 1 to 4 shipped (scoped apply, rejoin, shared sensor
+> pipeline, assets, scene replays, transcoding on clocks), the rest proposed.**
+> The engine serves `version: 2` files,
 > including cameras with several sensors and streams, camera clocks and
 > pre-encoded renditions. `vcam config migrate` converts v1 files. `/api/v2`
 > reads and changes cameras and scenes, with plans, admission reason codes and
 > events, starts, stops or restarts one clock or one scene member, and applies
 > changes by restarting only what they affect. The streams of a sensor outside
 > a clock share one ffmpeg, clients can list and probe media files under
-> configured roots, and capture replays can join scenes (see [Phases](#phases)). Everything else here is the
+> configured roots, capture replays can join scenes, and streams on a clock can
+> transcode or carry effects (see [Phases](#phases)). Everything else here is the
 > target contract for the engine refactor and for clients such as the web UI.
 > v1 configurations keep loading; see [Migration from v1](#migration-from-v1).
 
@@ -129,7 +131,7 @@ frame-locked loop wrap, and rejoin at a future IDR after a failure.
 
 | Level | Aligned by | Configured by the user |
 | --- | --- | --- |
-| Streams of one sensor | The camera clock for pre-encoded renditions; the shared sensor pipeline (capability `shared-pipeline`) for transcoded ones | Never |
+| Streams of one sensor | The camera clock for pre-encoded and rendered streams; the shared sensor pipeline (capability `shared-pipeline`) for transcoded ones | Never |
 | Sensors of one camera | The camera clock | Automatic for file cameras with more than one source; opt out with `sync_sensors: false` |
 | Cameras | The scene clock | Yes, with `scenes:` |
 
@@ -205,8 +207,10 @@ requires.
 - Stopping a scene stops its replays, which start again with the scene.
   Scene and camera actions do not address replays individually yet.
 
-Every file source on a clock must pass today's admission rules (replays are
-checked for loop length only, as described above):
+Every file a clock plays must pass today's admission rules (replays are
+checked for loop length only, as described above). For a rendered stream (see
+below) that file is its render, so its source needs only a constant frame rate
+from 1 to 120 fps that ffmpeg can decode:
 
 - exactly one video track: H.264 with MP4-style four-byte AVCC NAL lengths;
 - constant, integral one-frame timing between 1 and 120 fps, every access unit
@@ -216,9 +220,8 @@ checked for loop length only, as described above):
 - the **same frame rate and frame count as every other source on the clock**;
 - at most 108,000 frames and 64 MiB of compressed video per source, and
   256 MiB per clock;
-- sensor and stream settings: loop, real time, no start offset, no audio, TCP
-  transport, `auto` or `copy` mode, no video settings, and the default
-  simulation (mode `normal`; no image, `flaky` or `stutter` effects).
+- sensor and stream settings: loop, real time, no start offset, no audio and
+  TCP transport; transcoding and effects as described below.
 
 **Pre-encoded renditions.** A stream can set its own `source`: the same footage
 already encoded at another resolution or bitrate. VCAM publishes it unchanged
@@ -226,9 +229,35 @@ and locks it to the sensor's clock. VCAM checks timing, not content. This is
 the main way to get frame-locked main and sub streams from files without
 transcoding.
 
-**v2.0 limitation.** A synchronized sensor publishes copy streams only: its own
-source or pre-encoded renditions. Transcoded renditions and image effects on
-synchronized sensors need the synchronized transcoding worker (phase 4).
+**Transcoded streams and effects on a clock** (capability `sync-transcode`). A
+stream on a clock that sets `mode: transcode` or `video` settings, or whose
+sensor has effects, is rendered once: ffmpeg decodes the stream's file,
+applies the sensor's effects and the stream's scale, encoder, bitrate and GOP,
+and writes an H.264 MP4 with the same frame rate and frame count. The clock
+plays the render as it plays a pre-encoded rendition, so the stream stays
+frame-locked and costs no CPU while it plays. Effects are computed once and
+repeat on every loop.
+
+- Renders are cached in `renders/` under VCAM's cache directory
+  (`$VCAM_CACHE_DIR`, by default `~/Library/Caches/vcam` on macOS and
+  `~/.cache/vcam` elsewhere), keyed by the source file and the full ffmpeg
+  recipe. Restarts and unrelated changes reuse them, and streams with the same
+  file and settings share one. A render unused for 30 days is removed when
+  another render finishes.
+- A change through the API renders before anything restarts, so the request
+  takes as long as the render. A render that fails is rejected as
+  `render_failed`; one whose frame count differs from the clock's, for example
+  through a filter that drops frames, as `frame_count_mismatch`. `vcam run`
+  renders while the clock starts.
+- Without `gop`, a render has a keyframe every two seconds (every ten seconds
+  for `degraded`), so late readers and a rejoining member start within two
+  seconds.
+- A stream on a clock cannot change the frame rate (`video.fps`), use H.265 or
+  an encoder other than H.264, or use the timing effects `frozen`, `stutter`
+  and `flaky`: these are rejected as `422 validation_failed`. A camera that
+  needs them sets `sync_sensors: false` and leaves any scene.
+
+Pre-encoded renditions stay the cheapest choice when the files exist.
 
 **Actions and recovery.** With capability `camera-rejoin`, starting, stopping or
 restarting one camera in a scene keeps the scene epoch: the rest of the scene
@@ -662,7 +691,7 @@ Admission reason codes: `unreadable_source`, `video_track_count`, `not_h264`,
 `not_starting_at_zero`, `irregular_dts`, `unsupported_reordering`,
 `not_idr_start`, `open_gop`, `idr_interval_too_long`, `source_too_large`,
 `clock_too_large`, `fps_mismatch`, `frame_count_mismatch`, `source_changed`,
-`loop_period_mismatch`, `loop_too_short`, `replay_not_looping`.
+`loop_period_mismatch`, `loop_too_short`, `replay_not_looping`, `render_failed`.
 Messages never contain credentials.
 
 ### Events
@@ -696,8 +725,8 @@ feature whose capability is missing; they do not probe for `404`.
 | `replay-scenes` | Capture replays as scene members, on one shared timeline |
 | `network-faults`, `recordings`, `metrics` | Reserved for later phases |
 
-`sync-transcode` (phase 4) is not offered yet. Until then a transcoded stream
-or effect on a clock is rejected as `422 validation_failed`. An engine without
+An engine without `sync-transcode` (before phase 4) rejects a transcoded stream
+or effect on a clock as `422 validation_failed`. An engine without
 `assets` or `replay-scenes` (before phase 3) does not route `/assets` (`404`)
 and answers a scene with replays with `501 capability_unavailable`.
 
@@ -798,8 +827,11 @@ remove them.
      --shared-timeline` for a standalone replay), anchored to the scene's
      camera clock and loop length; admission checks that members loop at one
      length; `POST /assets/probe` describes captures too.
-4. **Synchronized transcoding.** Transcoded renditions and effects on
-   synchronized sensors.
+4. **Synchronized transcoding** (capability `sync-transcode`). Transcoded
+   renditions and effects on synchronized sensors play from renders made once
+   and cached; admission renders before a change applies. Rendering off the
+   request path, with progress in status and events, can follow if long clips
+   need it.
 5. **Device features.** Per-camera credentials, ONVIF identity, network faults,
    recordings.
 

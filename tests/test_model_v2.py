@@ -271,28 +271,40 @@ def test_live_camera_relays_upstream_renditions() -> None:
 @pytest.mark.parametrize(
     ("change", "message"),
     [
-        ({"mode": "transcode"}, "mode transcode"),
-        ({"video": {"resolution": "640x360"}}, "video settings"),
+        ({"video": {"fps": 10}}, "video fps"),
+        ({"video": {"codec": "h265"}}, "codec h265"),
         ({"audio": True}, "audio"),
         ({"transport": "udp"}, "transport udp"),
     ],
 )
-def test_clock_publishes_copy_streams_only(change: dict[str, object], message: str) -> None:
+def test_clock_refuses_what_it_cannot_render(change: dict[str, object], message: str) -> None:
     gate = {**GATE, "streams": [{**GATE["streams"][0], **change}, *GATE["streams"][1:]]}
     with pytest.raises(ValidationError, match=f"{message}.*sync_sensors: false"):
         v2(cameras=[gate])
 
 
-def test_clock_rejects_sensor_effects() -> None:
-    sensors = [{**GATE["sensors"][0], "simulation": {"mode": "noise"}}, GATE["sensors"][1]]
-    with pytest.raises(ValidationError, match="simulation noise"):
+def test_clock_rejects_timing_effects() -> None:
+    sensors = [{**GATE["sensors"][0], "simulation": {"mode": "stutter"}}, GATE["sensors"][1]]
+    with pytest.raises(ValidationError, match="simulation stutter"):
         v2(cameras=[{**GATE, "sensors": sensors}])
 
 
-def test_scene_member_publishes_copy_streams_only() -> None:
-    sub = {"name": "sub", "sensor": "cam", "mode": "transcode"}
+def test_clock_renders_transcoded_streams_and_effects() -> None:
+    sensors = [{**GATE["sensors"][0], "simulation": {"mode": "noise"}}, GATE["sensors"][1]]
+    sub = {"name": "low", "sensor": "visible", "mode": "transcode"}
+    sub["video"] = {"resolution": "640x360", "bitrate": "800k"}
+    gate = {**GATE, "sensors": sensors, "streams": [*GATE["streams"], sub]}
+    runtime = {c.name: c for c in to_v1(v2(cameras=[gate])).cameras}
+    rendered = runtime["gate/low"]
+    assert rendered.sync_group == GATE["id"]
+    assert rendered.video.resolution == "640x360"
+    assert rendered.simulation.mode.value == "noise"
+
+
+def test_scene_member_refuses_what_it_cannot_render() -> None:
+    sub = {"name": "sub", "sensor": "cam", "video": {"fps": 10}}
     door = camera("door", streams=[{"name": "main", "sensor": "cam"}, sub])
-    with pytest.raises(ValidationError, match="mode transcode") as caught:
+    with pytest.raises(ValidationError, match="video fps") as caught:
         v2(cameras=[door, camera("lobby")], scenes=[{"id": "s", "cameras": ["door", "lobby"]}])
     assert "sync_sensors" not in str(caught.value)
 

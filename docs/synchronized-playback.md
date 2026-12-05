@@ -80,16 +80,24 @@ Packet copy preserves encoded picture bytes and native PTS-DTS offsets.
 Production publishing does not insert the diagnostic SEI used by the feasibility
 harness and does not decode/re-encode pictures during playback.
 
-Synchronized cameras require `loop: true`, `realtime: true`, `mode: auto` or
-`copy`, `transport: tcp`, `audio: false`, zero `start_offset`, and default
-`video`/`simulation` settings. Unsupported combinations, including global CLI
-overrides, are errors rather than silent fallbacks. Non-video tracks are not
-published. Camera names in groups must be unique across all ports; at least two
-members per group must be enabled.
+Synchronized cameras require `loop: true`, `realtime: true`, `transport: tcp`,
+`audio: false` and zero `start_offset`. Unsupported combinations, including
+global CLI overrides, are errors rather than silent fallbacks. Non-video tracks
+are not published. Camera names in groups must be unique across all ports; at
+least two members per group must be enabled.
 
-HEVC, VFR, open GOPs, audio publishing, transcoding, scene offsets and simulated
-fault modes are not supported for groups in this version. Independent cameras
-still support their existing modes.
+A member that transcodes (`mode: transcode` or `video` settings) or has a
+pixel effect (`noise`, `degraded`, `blackout` or `filters`) is rendered once
+into a cached H.264 clip with its source's frame rate and frame count, and the
+group plays that clip; see [Transcoded streams and effects on a
+clock](camera-model.md#synchronization). Its source then only needs a constant
+frame rate that ffmpeg can decode. A member cannot change the frame rate
+(`video.fps`), encode H.265 or use the timing faults `frozen`, `stutter` and
+`flaky`.
+
+Copy members need H.264 constant-frame-rate files with closed GOPs. Audio
+publishing and scene offsets are not supported for groups in this version.
+Independent cameras still support their existing modes.
 
 ## Startup, recovery and health
 

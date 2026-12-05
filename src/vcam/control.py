@@ -1296,7 +1296,7 @@ class Controller:
                 )
             except SupervisorError as exc:
                 raise ControlError(409, "listener_unavailable", str(exc)) from exc
-            return preflight(target, plan, self.supervisor.ffprobe)
+            return preflight(target, plan, self.supervisor.ffprobe, self.supervisor.ffmpeg)
         except MediaBackendUnavailable as exc:
             # A missing optional dependency, not bad media: say which, so the
             # operator installs it instead of re-checking their files.

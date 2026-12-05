@@ -49,6 +49,7 @@ from .reconcile import (
     plan_changes,
     scope,
 )
+from .render import clock_input, needs_render
 from .service import vcam_command
 from .sources import display_source
 from .synchronized import CopySource, SyncGroup, SyncMember, admit_source
@@ -755,7 +756,9 @@ class Supervisor:
         self, name: str, members: list[CameraSpec], admission: MediaAdmission | None
     ) -> SyncGroup:
         def source(camera: CameraSpec) -> CopySource:
-            path = Path(camera.source)
+            # A transcoded stream or effects play from a render, made here
+            # unless admission made it already.
+            path = clock_input(camera, self.ffmpeg)
             if admission is not None and path in admission.synchronized:
                 return admission.synchronized[path]
             return admit_source(path)
@@ -805,7 +808,8 @@ class Supervisor:
                 info = try_probe(camera.source, ffprobe=self.ffprobe)
         reused = False
         if camera.sync_group is not None:
-            mode = StreamMode.COPY
+            # A rendered stream was transcoded once, before its clock started.
+            mode = StreamMode.TRANSCODE if needs_render(camera) else StreamMode.COPY
             publisher: ManagedProcess | SyncMember = sync_members[camera.name]
         else:
             mode = effective_mode(camera, info)

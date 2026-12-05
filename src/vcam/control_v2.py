@@ -39,6 +39,7 @@ CAPABILITIES = [
     "scoped-apply",
     "shared-pipeline",
     "sse",
+    "sync-transcode",
     "v2-writes",
 ]
 

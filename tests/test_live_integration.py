@@ -1425,3 +1425,108 @@ def _port_open(port: int) -> bool:
             return True
     except OSError:
         return False
+
+
+SYNC_TRANSCODE_CONFIG = """\
+version: 2
+server: {{host: 127.0.0.1, rtsp_port: {rtsp}, api_port: {api}, rtp_port: {rtp}}}
+cameras:
+  - id: gate
+    sensors:
+      - {{id: visible, source: clip.mp4}}
+      - {{id: thermal, source: clip.mp4, simulation: {{mode: blackout}}}}
+    streams:
+      - {{name: main, sensor: visible}}
+      - name: sub
+        sensor: visible
+        mode: transcode
+        video: {{resolution: 160x120, bitrate: 300k}}
+      - {{name: ir, sensor: thermal}}
+"""
+
+
+def test_sync_transcode_renders_streams_on_the_camera_clock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Phase 4: a transcoded stream and an effect play frame-locked from cached renders."""
+    import random
+
+    from vcam.config import parse_stack_text
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.fail("ffmpeg and ffprobe are required for VCAM_LIVE_TESTS=1")
+    pytest.importorskip("av")
+    binary = resolve_binary(allow_download=False)  # From the real cache, before moving it.
+    monkeypatch.setenv("VCAM_CACHE_DIR", str(tmp_path / "cache"))
+    subprocess.run(
+        ["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25",
+         "-frames:v", "50", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-x264-params",
+         "keyint=10:scenecut=0:open-gop=0:bframes=0", str(tmp_path / "clip.mp4")],
+        check=True, timeout=60,
+    )  # fmt: skip
+    rtsp, api = _free_port(), _free_port()
+    text = SYNC_TRANSCODE_CONFIG.format(rtsp=rtsp, api=api, rtp=random.randrange(20000, 40000, 8))
+    stack = parse_stack_text(text, tmp_path / "cameras.yaml")
+    assert {c.sync_group for c in stack.cameras} == {"gate"}
+    supervisor = Supervisor(stack, binary, work_dir=tmp_path / "work", verify=False)
+    errors: list[Exception] = []
+
+    def serve() -> None:
+        try:
+            supervisor.run()
+        except Exception as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=serve, name="vcam-sync-transcode-test")
+    try:
+        thread.start()
+        wait_until(
+            lambda: bool(supervisor.sync_groups) and bool(supervisor.sync_groups[0].epoch_ns)
+        )
+        group = supervisor.sync_groups[0]
+        assert sorted(m.name for m in group.members) == ["gate/ir", "gate/main", "gate/sub"]
+        # Each rendered stream is its own cached render; the copy stream is the source.
+        renders = sorted((tmp_path / "cache" / "renders").glob("*.mp4"))
+        assert len(renders) == 2
+        sources = {m.name: m.source.path for m in group.members}
+        assert sources["gate/main"] == (tmp_path / "clip.mp4").resolve()
+        assert {sources["gate/sub"], sources["gate/ir"]} == {r.resolve() for r in renders}
+
+        def width(path: str) -> int | None:
+            try:
+                return int(stream_format(f"rtsp://127.0.0.1:{rtsp}/{path}")["width"])
+            except subprocess.CalledProcessError:
+                return None
+
+        wait_until(lambda: width("gate/main") == 320, timeout=45)
+        assert width("gate/sub") == 160
+        assert width("gate/ir") == 320
+        time.sleep(0.5)  # Join mid-loop, between keyframes.
+        decoded = subprocess.run(
+            ["ffmpeg", "-nostdin", "-v", "error", "-rtsp_transport", "tcp", "-i",
+             f"rtsp://127.0.0.1:{rtsp}/gate/sub", "-frames:v", "20", "-f", "framemd5", "-"],
+            capture_output=True, text=True, timeout=30,
+        )  # fmt: skip
+        frames = [line for line in decoded.stdout.splitlines() if line and line[0] != "#"]
+        assert decoded.returncode == 0, decoded.stderr
+        assert len(frames) == 20 and decoded.stderr == ""
+
+        # The blackout render is black: its luma stays near 0, the test pattern's does not.
+        def luma(path: str) -> float:
+            picture = subprocess.run(
+                ["ffmpeg", "-nostdin", "-v", "error", "-rtsp_transport", "tcp", "-i",
+                 f"rtsp://127.0.0.1:{rtsp}/{path}", "-frames:v", "1", "-pix_fmt", "gray",
+                 "-f", "rawvideo", "-"],
+                capture_output=True, timeout=30, check=True,
+            ).stdout  # fmt: skip
+            return sum(picture) / len(picture)
+
+        assert luma("gate/ir") < 20 < luma("gate/main")
+        health = supervisor.health_snapshot()["cameras"]
+        modes = {entry["name"]: entry["mode"] for entry in health}
+        assert modes == {"gate/main": "copy", "gate/sub": "transcode", "gate/ir": "transcode"}
+    finally:
+        supervisor._stop.set()
+        thread.join(timeout=20)
+    assert not thread.is_alive()
+    assert not errors, errors

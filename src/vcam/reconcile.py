@@ -158,11 +158,16 @@ class AdmissionFailed(SupervisorError):
         super().__init__("; ".join(r.reason for r in rejections))
 
 
-def preflight(target: CameraStack, plan: ChangePlan, ffprobe: str) -> MediaAdmission:
+def preflight(
+    target: CameraStack, plan: ChangePlan, ffprobe: str, ffmpeg: str = "ffmpeg"
+) -> MediaAdmission:
     """Admit changed media before committing or interrupting a running publisher.
 
     Every source is checked; :class:`AdmissionFailed` lists all rejections.
+    A stream on a clock that transcodes or has effects is rendered here, so a
+    render that fails is rejected before anything restarts.
     """
+    from .render import clock_input, needs_render
     from .replay_source import load
     from .replay_timeline import frame_interval, scene_loop_length
     from .synchronized import SourceRejected, admit_source, compatible_sources
@@ -200,12 +205,15 @@ def preflight(target: CameraStack, plan: ChangePlan, ffprobe: str) -> MediaAdmis
                 admission.stamps[path] = stamp
                 admission.media[path] = info
             if camera.sync_group:
-                if path not in admission.synchronized:
-                    admission.synchronized[path] = admit_source(path)
-                groups.setdefault(camera.sync_group, []).append((key, admission.synchronized[path]))
+                clip = clock_input(camera, ffmpeg)
+                if clip not in admission.synchronized:
+                    admission.synchronized[clip] = admit_source(clip)
+                groups.setdefault(camera.sync_group, []).append((key, admission.synchronized[clip]))
         except SourceRejected as exc:
             rejection = Rejection(exc.code, exc.reason, camera=key)
-            refused.setdefault(path, rejection)
+            if not (camera.sync_group and needs_render(camera)):
+                # A render failure belongs to its settings, not to the source.
+                refused.setdefault(path, rejection)
             rejections.append(rejection)
     for members in groups.values():
         try:
@@ -235,7 +243,9 @@ def preflight(target: CameraStack, plan: ChangePlan, ffprobe: str) -> MediaAdmis
                         replay=(replay.port, replay.name),
                     )
                 )
-    rejections += _scene_loops(target, plan, admission, changed, replays, rejections, loop_of)
+    rejections += _scene_loops(
+        target, plan, admission, changed, replays, rejections, loop_of, ffmpeg
+    )
     if rejections:
         raise AdmissionFailed(rejections)
     return admission
@@ -249,8 +259,10 @@ def _scene_loops(
     replays: set[CameraKey],
     rejections: list[Rejection],
     loop_of: Callable[[ReplaySpec], tuple[float, float | None]],
+    ffmpeg: str = "ffmpeg",
 ) -> list[Rejection]:
     """Every member of a changed scene with replays loops at one length, within a frame."""
+    from .render import clock_input
     from .synchronized import SourceRejected, admit_source
 
     refused_cameras = {r.camera for r in rejections if r.camera is not None}
@@ -272,8 +284,8 @@ def _scene_loops(
             continue
         reference: tuple[float, float | None] | None = None
         if cameras and isinstance(cameras[0].source, Path):
-            path = cameras[0].source
             try:
+                path = clock_input(cameras[0], ffmpeg)
                 if path not in admission.synchronized:
                     admission.synchronized[path] = admit_source(path)
             except SourceRejected:
