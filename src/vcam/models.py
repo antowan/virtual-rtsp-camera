@@ -61,6 +61,10 @@ class SimulationMode(str, Enum):
 TEMPORAL_SIMULATION_MODES = frozenset({SimulationMode.FLAKY, SimulationMode.STUTTER})
 
 
+#: Effects that change timing rather than pixels, which a clock cannot render.
+TIMING_EFFECTS = frozenset({SimulationMode.FROZEN, SimulationMode.STUTTER, SimulationMode.FLAKY})
+
+
 ENCODER_BY_CODEC = {
     VideoCodec.H264: "libx264",
     VideoCodec.H265: "libx265",
@@ -161,6 +165,25 @@ class SimulationSpec(BaseModel):
         return self.mode in TEMPORAL_SIMULATION_MODES
 
 
+def render_problems(video: VideoSettings, simulation: SimulationSpec) -> list[str]:
+    """Video settings and effects that a stream on a clock cannot render.
+
+    A clock renders a transcoded stream or effects once and plays the render
+    frame-locked, so the render must keep the source's frame rate and frame
+    count and be H.264.
+    """
+    problems = []
+    if video.fps is not None:
+        problems.append("video fps (a stream on a clock keeps its sensor's frame rate)")
+    if video.encoder is None and video.codec is not VideoCodec.H264:
+        problems.append(f"codec {video.codec.value} (clocks publish H.264)")
+    if video.encoder is not None and "264" not in video.encoder:
+        problems.append(f"encoder {video.encoder} (clocks publish H.264)")
+    if simulation.mode in TIMING_EFFECTS:
+        problems.append(f"simulation {simulation.mode.value} (it changes timing)")
+    return problems
+
+
 class CameraSpec(BaseModel):
     """A single virtual camera fed by a video file or live RTSP/UDP source."""
 
@@ -211,18 +234,21 @@ class CameraSpec(BaseModel):
         if not CAMERA_NAME_RE.fullmatch(self.sync_group):
             raise ValueError("sync_group must be a valid nonempty group name")
         if (
-            self.mode not in (StreamMode.AUTO, StreamMode.COPY)
-            or not self.loop
+            not self.loop
             or not self.realtime
             or self.start_offset != 0
             or self.transport is not Transport.TCP
             or self.audio
-            or self.video != VideoSettings()
-            or self.simulation != SimulationSpec()
         ):
             raise ValueError(
-                "synchronized cameras require looping realtime H.264 copy over TCP, "
-                "zero start_offset, no audio, and default video/simulation settings"
+                "synchronized cameras require looping realtime video over TCP, "
+                "zero start_offset and no audio"
+            )
+        problems = render_problems(self.video, self.simulation)
+        if problems:
+            raise ValueError(
+                "a synchronized camera renders its video settings and effects once and "
+                f"cannot use: {'; '.join(problems)}"
             )
         return self
 
@@ -279,6 +305,26 @@ class ReplaySpec(BaseModel):
         default=None,
         description="Override the session description when the capture has no DESCRIBE",
     )
+    sync_group: str | None = Field(
+        default=None,
+        description=(
+            "Play on the shared timeline of this scene clock, with the synchronized "
+            "cameras or replays naming it."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _check_sync_group(self) -> ReplaySpec:
+        if self.sync_group is None:
+            return self
+        if not CAMERA_NAME_RE.fullmatch(self.sync_group):
+            raise ValueError("sync_group must be a valid nonempty group name")
+        if not (self.loop and self.speed == 1 and self.rewrite_on_loop):
+            raise ValueError(
+                "a replay on a scene clock (sync_group) needs loop: true, speed: 1 "
+                "and rewrite_on_loop: true"
+            )
+        return self
 
     @field_validator("name")
     @classmethod
@@ -492,9 +538,16 @@ class CameraStack(BaseModel):
         for camera in self.enabled_cameras:
             if camera.sync_group is not None:
                 groups.setdefault(camera.sync_group, []).append(camera)
-        for name, members in groups.items():
-            if len(members) < 2:
-                raise ValueError(f"sync_group {name!r} requires at least two enabled cameras")
+        replay_groups: dict[str, int] = {}
+        for replay in self.enabled_replays:
+            if replay.sync_group is not None:
+                replay_groups[replay.sync_group] = replay_groups.get(replay.sync_group, 0) + 1
+        for name in {*groups, *replay_groups}:
+            if len(groups.get(name, [])) + replay_groups.get(name, 0) < 2:
+                raise ValueError(
+                    f"sync_group {name!r} requires at least two enabled cameras or replays"
+                )
+        for members in groups.values():
             for member in members:
                 if sum(camera.name == member.name for camera in self.enabled_cameras) != 1:
                     raise ValueError("synchronized camera names must be unique across all ports")

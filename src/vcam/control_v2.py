@@ -33,11 +33,13 @@ CAPABILITIES = [
     "cameras",
     "config-plan",
     "diagnostics",
+    "replay-scenes",
     "scene-actions",
     "scenes",
     "scoped-apply",
     "shared-pipeline",
     "sse",
+    "sync-transcode",
     "v2-writes",
 ]
 
@@ -181,6 +183,8 @@ class V2Views:
             members.append(
                 {"replay": replay_id, "status": self.replay(replays[replay_id])["state"]["status"]}
             )
+            # Scene replays play on the clock named after their scene.
+            groups.add(scene.id)
         # A dormant scene runs no clock; its members may still run their own.
         group = next(
             (g for g in self.snapshot.get("sync_groups", []) if g.get("name") in groups),

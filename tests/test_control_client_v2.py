@@ -688,7 +688,13 @@ def test_cli_v2_toggles_actions_and_scene_commands(running: Engine, monkeypatch)
     assert running.cli("camera", "start", "front", "--dry-run").exit_code == 2
 
 
-def test_cli_refuses_scene_replays_this_engine_cannot_run(engine: Engine) -> None:
+def test_cli_refuses_scene_replays_an_older_engine_cannot_run(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vcam import control_api
+
+    older = [c for c in control_api.CAPABILITIES if c != "replay-scenes"]
+    monkeypatch.setattr(control_api, "CAPABILITIES", older)
     refused = engine.cli("scene", "set", "lane", "--camera", "gate", "--replay", "cap")
     assert refused.exit_code == 2 and "replay-scenes" in refused.stderr
 

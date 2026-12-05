@@ -204,7 +204,7 @@ def test_writes_reject_conflicts_and_invalid_documents(tmp_path, monkeypatch) ->
         error(client.delete("scenes/nope"), 404, "scene_not_found")
         error(client.put("scenes/lane", json={"cameras": ["gate"]}), 422, "validation_failed")
         error(client.put("scenes/door", json={"cameras": []}), 409, "id_in_use")
-        error(client.put("scenes/lane", json={"replays": ["x"]}), 501, "capability_unavailable")
+        error(client.put("scenes/lane", json={"replays": ["x"]}), 422, "validation_failed")
         missing = client.delete("cameras/gate", headers={"If-Match": ""})
         assert missing.status_code in {412, 428}
         error(
@@ -533,3 +533,59 @@ def test_impact_is_scoped_unless_the_engine_restarts(tmp_path: Path) -> None:
     assert not result["disruptive"] and result["reasons"] == []
     assert {s["effect"] for s in result["servers"]} == {"none"}
     assert result["replays"] == [{"id": "r", "effect": "restart"}]
+
+
+def test_put_bodies_are_bounded_and_must_be_json(tmp_path, monkeypatch, media) -> None:
+    from vcam.control_api import MAX_BODY
+
+    owner = _owner(tmp_path, monkeypatch, ENABLED)
+
+    def chunks(size: int) -> Iterator[bytes]:
+        # No Content-Length: the limit must hold while the body streams in.
+        for _ in range(0, size, 64 * 1024):
+            yield b" " * (64 * 1024)
+
+    with _client(owner) as client:
+        for method in ("PUT", "POST", "PATCH"):
+            huge = client.request(
+                method,
+                "cameras/front" if method != "POST" else "cameras",
+                content=chunks(MAX_BODY + 64 * 1024),
+                headers={"Content-Type": "application/json"},
+            )
+            assert huge.status_code == 413, (method, huge.json())
+            assert huge.json()["error"]["code"] == "body_too_large"
+        plain = client.put(
+            "scenes/lane", content=b'{"cameras": ["front"]}', headers={"Content-Type": "text/plain"}
+        )
+        assert plain.status_code == 415
+        assert plain.json()["error"]["code"] == "unsupported_media_type"
+
+
+def test_a_document_the_engine_cannot_serve_is_invalid_not_an_error(
+    tmp_path, monkeypatch, media
+) -> None:
+    owner = _owner(tmp_path, monkeypatch, ENABLED)
+    clash = ENABLED + "replays:\n  - {id: r, source: cap.pcap, port: 8554}\n"
+    # A path on a clock that a camera on another port also uses.
+    shared = (
+        "version: 2\n"
+        "control: {enabled: true, port: 0}\n"
+        "cameras:\n"
+        "  - id: front\n"
+        "    sensors: [{id: a, source: front.mp4}, {id: b, source: door.mp4}]\n"
+        "    streams: [{name: main, sensor: a, path: x}, {name: ir, sensor: b}]\n"
+        "  - id: side\n"
+        "    port: 8555\n"
+        "    sensors: [{id: cam, source: side.mp4}]\n"
+        "    streams: [{name: main, sensor: cam, path: x}]\n"
+    )
+    with _client(owner) as client:
+        for text in (clash, shared):
+            refused = client.post("config/plan", json={"text": text})
+            assert refused.status_code == 422, refused.json()
+            error = refused.json()["error"]
+            assert error["code"] == "validation_failed"
+            assert error["details"]["errors"] and all(
+                e["path"] == "" for e in error["details"]["errors"]
+            )

@@ -1,14 +1,16 @@
 # Camera model (v2)
 
-> **Status: phases 1, 2 and 3a shipped (scoped apply, rejoin, shared sensor
-> pipeline, assets), the rest proposed.** The engine serves `version: 2` files,
+> **Status: phases 1 to 4 shipped (scoped apply, rejoin, shared sensor
+> pipeline, assets, scene replays, transcoding on clocks), the rest proposed.**
+> The engine serves `version: 2` files,
 > including cameras with several sensors and streams, camera clocks and
 > pre-encoded renditions. `vcam config migrate` converts v1 files. `/api/v2`
 > reads and changes cameras and scenes, with plans, admission reason codes and
 > events, starts, stops or restarts one clock or one scene member, and applies
 > changes by restarting only what they affect. The streams of a sensor outside
-> a clock share one ffmpeg, and clients can list and probe media files under
-> configured roots (see [Phases](#phases)). Everything else here is the
+> a clock share one ffmpeg, clients can list and probe media files under
+> configured roots, capture replays can join scenes, and streams on a clock can
+> transcode or carry effects (see [Phases](#phases)). Everything else here is the
 > target contract for the engine refactor and for clients such as the web UI.
 > v1 configurations keep loading; see [Migration from v1](#migration-from-v1).
 
@@ -129,7 +131,7 @@ frame-locked loop wrap, and rejoin at a future IDR after a failure.
 
 | Level | Aligned by | Configured by the user |
 | --- | --- | --- |
-| Streams of one sensor | The camera clock for pre-encoded renditions; the shared sensor pipeline (capability `shared-pipeline`) for transcoded ones | Never |
+| Streams of one sensor | The camera clock for pre-encoded and rendered streams; the shared sensor pipeline (capability `shared-pipeline`) for transcoded ones | Never |
 | Sensors of one camera | The camera clock | Automatic for file cameras with more than one source; opt out with `sync_sensors: false` |
 | Cameras | The scene clock | Yes, with `scenes:` |
 
@@ -165,7 +167,7 @@ timeline instead of starting from the beginning.
 | Member | In a scene | Why |
 | --- | --- | --- |
 | File camera (`loop: true`, real time) | Yes | VCAM owns its timeline |
-| Capture replay (`loop: true`, `speed: 1`) | Target, capability `replay-scenes` | VCAM owns its timeline, but today each reader starts from packet 0 |
+| Capture replay (`loop: true`, `speed: 1`) | Yes, capability `replay-scenes` | VCAM owns its timeline; readers share it |
 | Live camera (`rtsp://`, `udp://`) | Never | The upstream owns the timeline; VCAM relays it as it arrives. Cameras filming live are already aligned by real time |
 | Camera with `sync_sensors: false` | Never | It has no clock to share |
 | Non-looping file camera or replay | Never | No loop to align |
@@ -173,7 +175,9 @@ timeline instead of starting from the beginning.
 Members must have the **same loop length**. File cameras need the same frame
 rate and frame count. Replays need loop periods within one frame interval of
 each other and of any file members; trim captures recorded together to the
-same time window, for example with `editcap -A/-B`. VCAM aligns the start of
+same time window, for example with `editcap -A/-B`. A capture's loop length is
+its video frame count times its frame interval, both read from its RTP clock;
+without video timing it is the capture's duration plus its mean packet gap. VCAM aligns the start of
 each loop; it cannot correct footage that was cut at different moments.
 
 **A member belongs to at most one scene.** A member has one timeline, with one
@@ -183,17 +187,30 @@ aligned with C, which is one scene of three. Configure that as one scene. To
 show the same footage in two unrelated groupings, declare a second camera or
 replay with the same source and its own ID and path; each copy joins one scene.
 
-**Replays in a scene (target).** A scene replay plays one shared timeline
-anchored to the scene epoch instead of one timeline per reader. A reader that
-connects mid-loop starts at the next keyframe on that timeline, and the `PLAY`
-response's `RTP-Info` gives its first sequence number and timestamp. Packets
-stay byte-identical, as in a standalone replay; looping rewrites headers as
-with `rewrite_on_loop: true`, which a scene replay requires. Until
-`replay-scenes` ships, a scene that lists a replay is rejected with
-`501 capability_unavailable`.
+**Replays in a scene** (capability `replay-scenes`). A scene replay plays one
+shared timeline anchored to the scene epoch instead of one timeline per
+reader. A reader that connects mid-loop starts at the next keyframe on that
+timeline (an H.264 IDR or H.265 IRAP access unit, with the parameter sets
+before it), and the `PLAY` response's `RTP-Info` gives its first sequence
+number and timestamp. Packets stay byte-identical, as in a standalone replay;
+looping rewrites headers as with `rewrite_on_loop: true`, which a scene replay
+requires.
 
-Every file source on a clock must pass today's admission rules (replays are
-checked for loop length only, as described above):
+- With file cameras in the scene, loop 0 of each replay starts with frame 0
+  of their clock, and every loop lasts the clip's length, so a replay never
+  drifts from the cameras by the small difference in loop lengths.
+- A scene of replays alone takes its epoch when the engine starts and loops
+  at the length of its first listed replay.
+- A replay joins, leaves or changes on a running scene without re-forming it:
+  it restarts alone, on the running epoch. When the scene re-forms, its
+  replays restart with it on the new epoch.
+- Stopping a scene stops its replays, which start again with the scene.
+  Scene and camera actions do not address replays individually yet.
+
+Every file a clock plays must pass today's admission rules (replays are
+checked for loop length only, as described above). For a rendered stream (see
+below) that file is its render, so its source needs only a constant frame rate
+from 1 to 120 fps that ffmpeg can decode:
 
 - exactly one video track: H.264 with MP4-style four-byte AVCC NAL lengths;
 - constant, integral one-frame timing between 1 and 120 fps, every access unit
@@ -203,9 +220,8 @@ checked for loop length only, as described above):
 - the **same frame rate and frame count as every other source on the clock**;
 - at most 108,000 frames and 64 MiB of compressed video per source, and
   256 MiB per clock;
-- sensor and stream settings: loop, real time, no start offset, no audio, TCP
-  transport, `auto` or `copy` mode, no video settings, and the default
-  simulation (mode `normal`; no image, `flaky` or `stutter` effects).
+- sensor and stream settings: loop, real time, no start offset, no audio and
+  TCP transport; transcoding and effects as described below.
 
 **Pre-encoded renditions.** A stream can set its own `source`: the same footage
 already encoded at another resolution or bitrate. VCAM publishes it unchanged
@@ -213,9 +229,35 @@ and locks it to the sensor's clock. VCAM checks timing, not content. This is
 the main way to get frame-locked main and sub streams from files without
 transcoding.
 
-**v2.0 limitation.** A synchronized sensor publishes copy streams only: its own
-source or pre-encoded renditions. Transcoded renditions and image effects on
-synchronized sensors need the synchronized transcoding worker (phase 4).
+**Transcoded streams and effects on a clock** (capability `sync-transcode`). A
+stream on a clock that sets `mode: transcode` or `video` settings, or whose
+sensor has effects, is rendered once: ffmpeg decodes the stream's file,
+applies the sensor's effects and the stream's scale, encoder, bitrate and GOP,
+and writes an H.264 MP4 with the same frame rate and frame count. The clock
+plays the render as it plays a pre-encoded rendition, so the stream stays
+frame-locked and costs no CPU while it plays. Effects are computed once and
+repeat on every loop.
+
+- Renders are cached in `renders/` under VCAM's cache directory
+  (`$VCAM_CACHE_DIR`, by default `~/Library/Caches/vcam` on macOS and
+  `~/.cache/vcam` elsewhere), keyed by the source file and the full ffmpeg
+  recipe. Restarts and unrelated changes reuse them, and streams with the same
+  file and settings share one. A render unused for 30 days is removed when
+  another render finishes.
+- A change through the API renders before anything restarts, so the request
+  takes as long as the render. A render that fails is rejected as
+  `render_failed`; one whose frame count differs from the clock's, for example
+  through a filter that drops frames, as `frame_count_mismatch`. `vcam run`
+  renders while the clock starts.
+- Without `gop`, a render has a keyframe every two seconds (every ten seconds
+  for `degraded`), so late readers and a rejoining member start within two
+  seconds.
+- A stream on a clock cannot change the frame rate (`video.fps`), use H.265 or
+  an encoder other than H.264, or use the timing effects `frozen`, `stutter`
+  and `flaky`: these are rejected as `422 validation_failed`. A camera that
+  needs them sets `sync_sensors: false` and leaves any scene.
+
+Pre-encoded renditions stay the cheapest choice when the files exist.
 
 **Actions and recovery.** With capability `camera-rejoin`, starting, stopping or
 restarting one camera in a scene keeps the scene epoch: the rest of the scene
@@ -408,7 +450,7 @@ engine without the field serves v1 only.
 | `GET /config`, `POST /config/plan`, `/config/reload`, `/config/apply` | As v1, with v2 documents |
 | `GET /operations/{id}`, `/logs`, `/events` | As v1 |
 | `POST /diagnostics/doctor`, `/diagnostics/probe` | Probe accepts `{"source":…}` or `{"camera":id,"sensor":id}` |
-| `GET /assets`, `POST /assets/probe` | Files under configured media roots (capability `assets`; phase 3, not served yet) |
+| `GET /assets`, `POST /assets/probe` | Files under configured media roots (capability `assets`; see [Assets](#assets)) |
 
 ### Changes from v1
 
@@ -457,8 +499,8 @@ roots, `GET /assets` returns an empty list.
     stream or replay `source`: the root as written joined with `path`.
   - Other files and hidden entries (names starting with `.`) are left out.
 - `POST /assets/probe` with `{"root": "media", "path": "day1/gate.mp4"}`
-  describes one video file: `{"root", "path", "source", "kind", "media",
-  "scene"}`.
+  describes one video file or capture: `{"root", "path", "source", "kind",
+  "media", "scene"}`. For a video file:
   - `media`: `codec`, `width`, `height`, `fps`, `duration`, `bitrate`,
     `pix_fmt`, `has_audio`, as `/diagnostics/probe` reports them.
   - `scene`: whether the file can play on a clock (a camera clock or a scene),
@@ -466,11 +508,20 @@ roots, `GET /assets` returns an empty list.
     `{"eligible": false, "code", "reason"}` with an admission reason code, or
     `null` when the engine has no synchronized playback (PyAV) installed.
     Scene members must also agree with each other on `fps` and `frame_count`.
+- For a capture (`kind: "capture"`):
+  - `media`: `duration`, `loop_period` (the loop length a scene compares),
+    `frame_interval` (seconds per video frame, or `null`), `packets`,
+    `handshake` (whether the capture holds the RTSP session setup) and
+    `tracks: [{media, encoding, clock_rate, packets}]`.
+  - `scene`: `{"eligible": true, "loop_period", "keyframes"}`, where
+    `keyframes` counts the access points late readers can join at (with
+    none, they join at the next loop), or `{"eligible": false, "code":
+    "loop_too_short", "reason"}` for a capture with fewer than two packets.
+    Scene members must also agree with each other on the loop length.
 
 `path` is relative to the root, uses `/` and must not contain `..`, empty or
 hidden segments. A path that resolves outside its root, including through a
 symbolic link, is reported as not found, and listings leave such links out.
-Captures are listed but not probed until scene replays (phase 3b).
 
 ### Impact and confirmation
 
@@ -488,8 +539,9 @@ creates, edits or removes: another camera, a scene, a media server, or a replay.
 
 The plan reports the real footprint. With capability `scoped-apply`, a changed
 camera restarts alone; a clock that a camera joins, leaves or changes on
-re-forms, restarting all its members behind one barrier on a new epoch; a
-changed replay restarts alone; and only server or ingest settings restart the
+re-forms, restarting all its members behind one barrier on a new epoch, and
+its replays with them; a changed replay restarts alone, and joins or leaves a
+running scene without re-forming it; and only server or ingest settings restart the
 whole engine. A held clock that re-forms stays stopped. A changed stream of a
 sensor outside a clock restarts the sensor's other streams with it (capability
 `shared-pipeline`), which is not disruptive: they belong to the edited camera.
@@ -630,7 +682,7 @@ request), otherwise `rejoining`.
 | 412 / 428 | `revision_mismatch` / `precondition_required` | Stale or missing `If-Match` |
 | 422 | `validation_failed` | `details.errors: [{path, code, message}]` |
 | 422 | `redacted_input` | A submitted value contains `[REDACTED]` |
-| 422 | `admission_failed` | `details.reasons: [{camera, sensor, stream, code, message}]` |
+| 422 | `admission_failed` | `details.reasons: [{camera, sensor, stream, code, message}]`, or `{replay, code, message}` for a replay |
 | 501 | `capability_unavailable` | Feature not offered by this engine |
 | 503 | `engine_starting` | Before the first supervisor snapshot |
 
@@ -639,7 +691,7 @@ Admission reason codes: `unreadable_source`, `video_track_count`, `not_h264`,
 `not_starting_at_zero`, `irregular_dts`, `unsupported_reordering`,
 `not_idr_start`, `open_gop`, `idr_interval_too_long`, `source_too_large`,
 `clock_too_large`, `fps_mismatch`, `frame_count_mismatch`, `source_changed`,
-`loop_period_mismatch`, `replay_not_looping`.
+`loop_period_mismatch`, `loop_too_short`, `replay_not_looping`, `render_failed`.
 Messages never contain credentials.
 
 ### Events
@@ -673,10 +725,10 @@ feature whose capability is missing; they do not probe for `404`.
 | `replay-scenes` | Capture replays as scene members, on one shared timeline |
 | `network-faults`, `recordings`, `metrics` | Reserved for later phases |
 
-`assets` and `replay-scenes` (phase 3) and `sync-transcode` (phase 4) are not
-offered yet. Until then `/assets` is not routed (`404`), a scene with replays
-answers `501 capability_unavailable`, and a transcoded stream or effect on a
-clock is rejected as `422 validation_failed`.
+An engine without `sync-transcode` (before phase 4) rejects a transcoded stream
+or effect on a clock as `422 validation_failed`. An engine without
+`assets` or `replay-scenes` (before phase 3) does not route `/assets` (`404`)
+and answers a scene with replays with `501 capability_unavailable`.
 
 ## Migration from v1
 
@@ -771,12 +823,15 @@ remove them.
      file carries the `source` value to use, so cameras keep plain paths.
      Roots apply without a restart. Captures are listed, not probed.
    - **3b. Scene replays** (capability `replay-scenes`). Replays on a shared
-     scene timeline that late readers join at a keyframe, and capture probes.
-     The shared timeline itself ships first, as `vcam replay
-     --shared-timeline`; scene membership, the loop-length check and capture
-     probes follow.
-4. **Synchronized transcoding.** Transcoded renditions and effects on
-   synchronized sensors.
+     scene timeline that late readers join at a keyframe (also `vcam replay
+     --shared-timeline` for a standalone replay), anchored to the scene's
+     camera clock and loop length; admission checks that members loop at one
+     length; `POST /assets/probe` describes captures too.
+4. **Synchronized transcoding** (capability `sync-transcode`). Transcoded
+   renditions and effects on synchronized sensors play from renders made once
+   and cached; admission renders before a change applies. Rendering off the
+   request path, with progress in status and events, can follow if long clips
+   need it.
 5. **Device features.** Per-camera credentials, ONVIF identity, network faults,
    recordings.
 

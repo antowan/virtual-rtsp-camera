@@ -173,12 +173,13 @@ file keeps its comments.
 ## How `start_offset` behaves
 
 To align rather than de-sync a set of cameras, assign the same `sync_group` to
-at least two enabled cameras. Synchronized groups require compatible H.264
-constant-frame-rate assets, matching rate/frame count, looping copy mode over
-TCP, and no offset, audio, encoding overrides or simulations. Configuration is
+at least two enabled cameras or replays. Synchronized groups require compatible H.264
+constant-frame-rate assets, matching rate/frame count, looping over TCP, and no
+offset or audio. A member that transcodes or has a pixel effect is rendered once
+into a cached clip that keeps its frame rate and frame count. Configuration is
 validated again after CLI overrides. See [Synchronized playback](synchronized-playback.md)
-for asset admission, recovery, health reporting and examples. The proposed
-[camera model v2](camera-model.md) replaces `sync_group` with scenes.
+for asset admission, recovery, health reporting and examples. In a
+[version 2 file](#version-2-files-preview), scenes replace `sync_group`.
 
 `start_offset` is applied **once, at startup**: the camera skips into the file, and every
 later loop replays the file from the beginning. The feed therefore stays permanently
@@ -287,9 +288,10 @@ frame-locked sub stream, or set `sync_sensors: false` to run every stream on its
 own. A camera with one source can mix copy and transcoded streams; they are not
 frame-locked.
 
-Not yet: replays in scenes, multi-segment replay paths, and v2 writes. `vcam
-add` and v1 camera changes through the control API refuse to edit a v2 file;
-edit it and run `vcam config reload --apply` instead. The v1 API lists every
+An active scene can also list capture replays, which play its shared timeline.
+Not yet: multi-segment replay paths. `vcam add` and v1 camera changes through
+the control API refuse to edit a v2 file; edit it, change it through
+`/api/v2`, or run `vcam config reload --apply` instead. The v1 API lists every
 stream as a camera named by its path, but its per-camera routes cannot address
 a multi-segment path; use `/api/v2`.
 

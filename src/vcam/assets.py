@@ -116,6 +116,35 @@ def list_roots(roots: list[MediaRoot]) -> dict[str, Any]:
     return {"roots": [{"root": r.name, "available": r.available} for r in roots]}
 
 
+def _is_text(name: str) -> bool:
+    """False for a file name that is not valid UTF-8 (decoded with surrogate escapes)."""
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _entry(root: MediaRoot, child: PurePosixPath, real: Path) -> dict[str, Any] | None:
+    """One listing entry: a directory or a media file; None for anything else."""
+    if real.is_dir():
+        return {"name": child.name, "kind": "directory", "path": str(child)}
+    kind = KINDS.get(child.suffix.lower())
+    if kind is None or not real.is_file():
+        return None
+    info = real.stat()
+    return {
+        "name": child.name,
+        "kind": kind,
+        "path": str(child),
+        "size": info.st_size,
+        "modified": datetime.fromtimestamp(info.st_mtime, timezone.utc)
+        .isoformat(timespec="seconds")
+        .replace("+00:00", "Z"),
+        "source": _source(root, child),
+    }
+
+
 def list_directory(roots: list[MediaRoot], root_name: str, path: str = "") -> dict[str, Any]:
     found = _resolve(roots, root_name, path)
     root, relative, directory = found.root, found.relative, found.path
@@ -128,29 +157,17 @@ def list_directory(roots: list[MediaRoot], root_name: str, path: str = "") -> di
     except OSError as exc:
         raise AssetError(404, "asset_not_found", "cannot read this directory") from exc
     for entry in listed:
-        if entry.name.startswith(".") or "\\" in entry.name:
+        if entry.name.startswith(".") or "\\" in entry.name or not _is_text(entry.name):
             continue  # Hidden, or a name an asset path cannot address.
         real = _inside(found.base, Path(entry.path))
         if real is None:
             continue
-        child = relative / entry.name
-        if real.is_dir():
-            item: dict[str, Any] = {"name": entry.name, "kind": "directory", "path": str(child)}
-        else:
-            kind = KINDS.get(Path(entry.name).suffix.lower())
-            if kind is None or not real.is_file():
-                continue
-            info = real.stat()
-            item = {
-                "name": entry.name,
-                "kind": kind,
-                "path": str(child),
-                "size": info.st_size,
-                "modified": datetime.fromtimestamp(info.st_mtime, timezone.utc)
-                .isoformat(timespec="seconds")
-                .replace("+00:00", "Z"),
-                "source": _source(root, child),
-            }
+        try:
+            item = _entry(root, relative / entry.name, real)
+        except OSError:
+            continue  # Removed or made unreadable while listing.
+        if item is None:
+            continue
         if len(entries) == MAX_ENTRIES:
             truncated = True
             break
@@ -164,14 +181,15 @@ def list_directory(roots: list[MediaRoot], root_name: str, path: str = "") -> di
 
 
 def probe_asset(roots: list[MediaRoot], root_name: str, path: str, ffprobe: str) -> dict[str, Any]:
-    """Describe one video file and whether it can play on a clock."""
+    """Describe one media file and whether it can play in a scene."""
     resolved = _resolve(roots, root_name, path)
     root, relative, found = resolved.root, resolved.relative, resolved.path
     kind = KINDS.get(relative.suffix.lower()) if found.is_file() else None
     if not relative.parts or kind is None:
         raise AssetError(422, "unsupported_asset", "only media files can be probed")
-    if kind != "video":
-        raise AssetError(422, "unsupported_asset", "captures are not probed yet")
+    head = {"root": root.name, "path": str(relative), "source": _source(root, relative)}
+    if kind == "capture":
+        return {**head, "kind": kind, **probe_capture(found)}
     try:
         info = probe(found, ffprobe=ffprobe, timeout=20)
     except ProbeError:
@@ -179,14 +197,52 @@ def probe_asset(roots: list[MediaRoot], root_name: str, path: str, ffprobe: str)
         raise AssetError(422, "probe_failed", "cannot probe this media file") from None
     media = asdict(info)
     del media["path"]
-    return {
-        "root": root.name,
-        "path": str(relative),
-        "source": _source(root, relative),
-        "kind": kind,
-        "media": media,
-        "scene": scene_eligibility(found),
+    return {**head, "kind": kind, "media": media, "scene": scene_eligibility(found)}
+
+
+def probe_capture(path: Path) -> dict[str, Any]:
+    """Describe a capture's tracks and whether it can replay in a scene."""
+    from .replay_source import load
+    from .replay_timeline import frame_interval, keyframes, scene_loop_length
+
+    try:
+        source = load(path)
+    except (VcamError, OSError, ValueError):
+        # Loader errors can quote the path. Never forward them to clients.
+        raise AssetError(422, "probe_failed", "cannot read this capture") from None
+    loop_period = scene_loop_length(source) if source.loop_period() > 0 else 0.0
+    interval = frame_interval(source)
+    media = {
+        "duration": source.duration,
+        "loop_period": loop_period,
+        "frame_interval": interval,
+        "packets": source.packet_count,
+        "handshake": source.handshake_found,
+        "tracks": [
+            {
+                "media": track.media_type,
+                "encoding": track.media.encoding(track.payload_type),
+                "clock_rate": track.clock_rate,
+                "packets": len(track.packets),
+            }
+            for track in source.tracks
+        ],
     }
+    scene: dict[str, Any]
+    if loop_period <= 0:
+        scene = {
+            "eligible": False,
+            "code": "loop_too_short",
+            "reason": "a scene replay needs a capture with at least two packets",
+        }
+    else:
+        scene = {
+            "eligible": True,
+            "loop_period": loop_period,
+            # Late readers join at a keyframe; without one, at the next loop.
+            "keyframes": len(keyframes(source)),
+        }
+    return {"media": media, "scene": scene}
 
 
 def scene_eligibility(path: Path) -> dict[str, Any] | None:

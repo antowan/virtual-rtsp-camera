@@ -77,6 +77,13 @@ Captures with no H.264 or H.265 track, or with no keyframe, are joined at the
 start of the next loop. A shared timeline requires `--loop` and
 `--rewrite-on-loop`.
 
+**Replays in scenes.** A replay listed in a `version: 2` scene plays that
+scene's shared timeline: loop 0 starts with frame 0 of the scene's cameras,
+and each loop lasts as long as theirs. A scene replay needs `loop: true`,
+`speed: 1` and `rewrite_on_loop: true`, and its capture must loop within one
+frame of the other members; trim captures recorded together to the same time
+window (`editcap -A/-B`). See [Scenes](camera-model.md#scenes).
+
 > **Captures contain credentials.** RTSP `Authorization` headers and `rtsp://user:pass@host`
 > URIs are recorded in plain text. `vcam replay --list-tracks` warns when it finds them.
 > Strip them before sharing a capture: `editcap -E 0 in.pcap out.pcap`, or re-capture
