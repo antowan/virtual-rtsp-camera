@@ -97,6 +97,21 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `loop_too_short`, naming the replay. `POST /api/v2/assets/probe` also
   describes `.pcap` and `.pcapng` captures: tracks, loop length, frame
   interval and the keyframes late readers can join at.
+- A stream on a camera clock or in a scene can be transcoded, and its sensor
+  can have an effect (capability `sync-transcode`). vcam renders the stream
+  once into an H.264 file with the source's frame rate and frame count, and
+  plays it on the clock, frame-locked, using no CPU for encoding while it
+  plays.
+  - Clock streams accept `mode: transcode`, `resolution`, `bitrate`, `gop`
+    and an H.264 `encoder`. Sensors accept `noise`, `degraded`, `blackout`
+    and custom filters. `video.fps`, H.265 and the effects that change timing
+    (`frozen`, `stutter`, `flaky`) are still refused.
+  - Renders are cached in the vcam cache directory and shared by streams with
+    the same settings. A render unused for 30 days is deleted after the next
+    new render.
+  - A change is rendered before anything restarts. A failed render is
+    rejected as `render_failed`, and a filter that drops frames as
+    `frame_count_mismatch`, naming the stream.
 - The `vcam` package ships `py.typed`, so type checkers see its annotations.
 
 ### Changed
