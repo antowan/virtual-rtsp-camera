@@ -59,11 +59,14 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     camera inside a running scene, while everything else keeps playing. A
     stopped clock or scene member stays stopped across engine restarts until
     it is started again.
-  - Browse media without filesystem access: `control.media_roots` lists
-    directories, `GET /api/v2/assets` lists them and their files, and
-    `POST /api/v2/assets/probe` reports a file's media info and whether it can
-    play in a scene (capability `assets`). Paths that escape a root are
-    refused.
+  - Browse media without filesystem access (capability `assets`).
+    `control.media_roots` names the directories a client may list; a change to
+    it needs no restart. `GET /api/v2/assets` lists the roots, or one directory
+    of one root with each file's size, modification time and the `source` to
+    put in a camera. `POST /api/v2/assets/probe` reports a video file's media
+    details and whether it can play on a camera clock or in a scene. Paths
+    outside a root, hidden entries and symbolic links leaving the root are
+    refused or left out.
   - A scene change on an engine without PyAV fails with
     `501 capability_unavailable` naming `vcam[sync]`.
 - **A Python client and CLI for control API v2.**
