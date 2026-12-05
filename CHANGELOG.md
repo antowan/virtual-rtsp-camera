@@ -94,6 +94,18 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A plan's reason for a camera that restarts with a scene now follows the
   scene's effect: `scene lane forms`, `scene lane re-forms` or `scene lane
   dissolves`. It used to say `re-forms` in all three cases.
+- Control API v2:
+  - a change to `control.media_roots` alone is applied without a restart, as
+    documented, instead of being refused as `restart_required`;
+  - a document the engine cannot serve, such as a replay on the RTSP port,
+    gets `422 validation_failed` instead of `500 internal_error`;
+  - an asset listing leaves out file names that are not valid UTF-8 and files
+    removed while it is read, instead of failing with `500`.
+- The control API limits `PUT` bodies to 1 MiB and requires JSON, as it does for
+  `POST` and `PATCH`.
+- Starting the engine no longer waits 20 s for the cameras of a stopped clock.
+- An apply the engine refuses no longer forgets which cameras and clocks were
+  stopped, so they stay stopped after the next restart.
 
 ## [0.7.0] - 2026-11-25
 

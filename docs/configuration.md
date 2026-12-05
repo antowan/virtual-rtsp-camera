@@ -177,8 +177,8 @@ at least two enabled cameras or replays. Synchronized groups require compatible 
 constant-frame-rate assets, matching rate/frame count, looping copy mode over
 TCP, and no offset, audio, encoding overrides or simulations. Configuration is
 validated again after CLI overrides. See [Synchronized playback](synchronized-playback.md)
-for asset admission, recovery, health reporting and examples. The proposed
-[camera model v2](camera-model.md) replaces `sync_group` with scenes.
+for asset admission, recovery, health reporting and examples. In a
+[version 2 file](#version-2-files-preview), scenes replace `sync_group`.
 
 `start_offset` is applied **once, at startup**: the camera skips into the file, and every
 later loop replays the file from the beginning. The feed therefore stays permanently

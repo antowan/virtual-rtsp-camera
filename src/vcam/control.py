@@ -1541,8 +1541,10 @@ class Controller:
         plan = plan_changes(self.target_stack, target)
         declared = parse_stack_text(text, self.config_path, allow_empty=True)
         # A CLI override must not mask an unsafe edit to the next daemon invocation.
+        # Media roots are read on each /assets request, so they are not startup-only.
         if (
-            declared.control != self._launch_declared.control
+            declared.control.model_copy(update={"media_roots": []})
+            != self._launch_declared.control.model_copy(update={"media_roots": []})
             or declared.server.ntp_server != self._launch_declared.server.ntp_server
         ) and not plan.restart_required:
             plan = replace(plan, restart_required=("control and clock settings are startup-only",))
@@ -1666,6 +1668,10 @@ class Controller:
             to_v1(stack)
         except NotServableError as exc:
             raise ControlError(501, "capability_unavailable", str(exc)) from exc
+        except ValidationError as exc:
+            # A rule only the served stack checks; its locations name that stack,
+            # not this document, so report the reasons against the whole document.
+            raise _invalid([{**error, "path": ""} for error in validation_errors(exc)]) from exc
         try:
             return stack, self._validate(text)
         except ControlError as exc:

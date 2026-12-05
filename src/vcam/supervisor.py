@@ -533,6 +533,13 @@ class ApplyError(SupervisorError):
         super().__init__("; ".join(f"{name}: {error}" for name, error in failures.items()))
 
 
+def _held(process: object) -> bool:
+    """Whether a publisher is stopped on purpose: by itself or with its clock."""
+    if isinstance(process, SyncMember):
+        return process.held or process.group.held
+    return bool(getattr(process, "held", False))
+
+
 class Supervisor:
     """Owns the whole lifecycle: servers, publishers, health and shutdown.
 
@@ -1251,14 +1258,20 @@ class Supervisor:
         self, stack: CameraStack, *, full: bool, admission: MediaAdmission | None = None
     ) -> dict[str, Any]:
         stack = CameraStack.model_validate(stack.model_dump())
-        self.held_keys &= {camera_key(stack, c) for c in stack.enabled_cameras}
-        self.held_groups &= {c.sync_group for c in stack.enabled_cameras if c.sync_group}
+
+        def forget_dropped_holds() -> None:
+            # Only once the change is accepted: a refused apply keeps every hold.
+            self.held_keys &= {camera_key(stack, c) for c in stack.enabled_cameras}
+            self.held_groups &= {c.sync_group for c in stack.enabled_cameras if c.sync_group}
+
         if self.engine_state == "failed":
+            forget_dropped_holds()
             self.stack = stack
             self._engine_start(admission)
             return {"mode": "recovered", "engine": self.engine_state}
         if self.engine_state != "running":
             # Nothing is serving: the next engine start picks the stack up.
+            forget_dropped_holds()
             self.stack = stack
             return {"mode": "stored", "engine": self.engine_state}
         plan = plan_changes(self.stack, stack)
@@ -1289,6 +1302,7 @@ class Supervisor:
                 raise SupervisorError(
                     "change needs a full apply: " + "; ".join(plan.engine_reasons)
                 )
+            forget_dropped_holds()
             self._engine_stop()
             self.stack = stack
             self._engine_start(admission)
@@ -1298,6 +1312,7 @@ class Supervisor:
             raise SupervisorError(
                 "change needs a confirmed apply: " + "; ".join(plan.disruptive_reasons)
             )
+        forget_dropped_holds()
         failures: dict[str, str] = {}
         current = {camera_key(stack, c): c for c in stack.enabled_cameras}
         reformed = set(plan.reformed)
@@ -1573,9 +1588,7 @@ class Supervisor:
     def _verify_streams(self, timeout: float = 20.0) -> None:
         deadline = time.monotonic() + timeout
         pending = {
-            runtime.camera.name: runtime
-            for runtime in self.runtimes
-            if not getattr(runtime.process, "held", False)
+            runtime.camera.name: runtime for runtime in self.runtimes if not _held(runtime.process)
         }
 
         while pending and time.monotonic() < deadline and not self._stop.is_set():

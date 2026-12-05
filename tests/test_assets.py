@@ -1,6 +1,8 @@
 """Camera model v2 phase 3a: media roots, asset listing and probe (/api/v2/assets)."""
 
+import json
 import os
+import sys
 from fractions import Fraction
 from pathlib import Path
 
@@ -209,6 +211,29 @@ def test_media_roots_config_is_validated_and_needs_no_restart(tmp_path: Path) ->
     assert v2.control.media_roots == ["media"]
 
 
+def test_listing_skips_names_that_are_not_utf8_and_files_that_vanish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    media = _tree(tmp_path)
+    try:
+        (Path(os.fsdecode(bytes(media / "day1") + b"/caf\xe9.mp4"))).write_bytes(b"x")
+    except OSError:
+        # Filesystems that store names as Unicode (APFS) refuse such a name.
+        assert not sys.platform.startswith("linux")
+    original = Path.stat
+
+    def stat(self: Path, *args, **kwargs):
+        if self.name == "b.MOV":
+            raise FileNotFoundError(self)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stat)
+    listed = assets.list_directory(_roots(tmp_path), "media", "day1")
+    names = [e["name"] for e in listed["entries"]]
+    assert names == ["gate.mp4", "lane.pcapng"]
+    json.dumps(listed).encode("utf-8")  # What the API sends must encode.
+
+
 pytest.importorskip("fastapi")
 
 
@@ -266,3 +291,23 @@ def test_api_lists_and_probes_assets(
         finally:
             for _ in range(taken):
                 owner.media_slots.release()
+
+
+def test_api_applies_a_media_roots_change_without_a_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from test_control_v2_writes import _applied, _client, _owner
+
+    _tree(tmp_path)
+    text = "version: 2\ncontrol: {enabled: true, port: 0}\ncameras: []\n"
+    owner = _owner(tmp_path, monkeypatch, text)
+    with _client(owner) as client:
+        assert client.get("assets").json() == {"roots": []}
+        roots = text.replace("port: 0}", "port: 0, media_roots: [media]}")
+        plan = client.post("config/plan", json={"text": roots}).json()
+        assert plan["restart_required"] == [], plan
+        _applied(owner, client, client.post("config/apply", json={"plan_id": plan["plan_id"]}))
+        assert client.get("assets").json() == {"roots": [{"root": "media", "available": True}]}
+        # Other control settings still only take effect on the next `vcam run`.
+        moved = roots.replace("port: 0", "port: 1")
+        assert client.post("config/plan", json={"text": moved}).json()["restart_required"]
