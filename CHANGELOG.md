@@ -49,6 +49,13 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   details and whether it can play on a camera clock or in a scene. Paths
   outside a root, hidden entries and symbolic links leaving the root are
   refused or left out.
+- `vcam replay --shared-timeline` plays one looping timeline for every reader
+  instead of one copy per reader from packet 0, so readers that connect at
+  different times see the same moment. A reader that connects mid-loop joins
+  at the next H.264 IDR or H.265 IRAP keyframe, parameter sets included, and
+  the `PLAY` response's `RTP-Info` gives that packet's sequence number and
+  timestamp. Captures without such a keyframe are joined at the next loop
+  start. It requires `--loop` and `--rewrite-on-loop`.
 
 ### Changed
 
