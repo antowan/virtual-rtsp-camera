@@ -421,7 +421,7 @@ engine without the field serves v1 only.
 | `GET /config`, `POST /config/plan`, `/config/reload`, `/config/apply` | As v1, with v2 documents |
 | `GET /operations/{id}`, `/logs`, `/events` | As v1 |
 | `POST /diagnostics/doctor`, `/diagnostics/probe` | Probe accepts `{"source":…}` or `{"camera":id,"sensor":id}` |
-| `GET /assets`, `POST /assets/probe` | Files under configured media roots (capability `assets`; phase 3, not served yet) |
+| `GET /assets`, `POST /assets/probe` | Files under configured media roots (capability `assets`; see [Assets](#assets)) |
 
 ### Changes from v1
 

@@ -27,73 +27,104 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-05
+
 ### Added
 
-- `ControlClientV2` (`vcam.control_client_v2`): a Python client for control API
-  v2 with one method per resource and action, version discovery, dry runs, and
-  disruption plans in errors. Reads record the config revision they saw
-  (`seen_revision`) so a change can be made against exactly what was read.
+- **Camera model v2 (preview).** A `version: 2` configuration file describes
+  cameras with several sensors and streams, scenes and replays. See
+  [docs/camera-model.md](docs/camera-model.md). Version 1 files keep working
+  unchanged.
+  - A camera can have several sensors, such as visible and thermal, and several
+    streams, such as main and sub. Each stream is published at its own path,
+    `<camera>/<stream>` by default.
+  - The streams of a file camera with more than one source share one clock and
+    stay frame-locked. A scene puts several cameras on one clock.
+    `sync_sensors: false` runs every stream independently.
+  - `vcam config migrate [--dry-run]` rewrites a version 1 file as version 2.
+    It keeps every RTSP URL, keeps the original as `<file>.v1.bak`, and refuses
+    to write unless the result serves exactly the same cameras.
+- **Control API v2** at `/api/v2`, next to v1. `GET /api/v1/status` lists the
+  versions in `api_versions`, and `GET /api/v2/status` lists the capabilities
+  the engine supports.
+  - Read cameras, scenes, replays and stream URLs, and follow their changes on
+    `/api/v2/events`.
+  - Create, edit and delete cameras and scenes. Edits keep the file's comments.
+    Every change can be previewed with `dry_run=true`. A change that restarts
+    more than it edits needs `allow_disruption=true`. The plan says why each
+    camera restarts, such as `scene lane forms`, `re-forms` or `dissolves`.
+  - A rejected media file returns `422 admission_failed` with one reason code
+    for each camera, sensor and stream that failed.
+  - Start, stop or restart one camera's clock, a whole scene, or a single
+    camera inside a running scene, while everything else keeps playing. A
+    stopped clock or scene member stays stopped across engine restarts until
+    it is started again.
+  - Browse media without filesystem access (capability `assets`).
+    `control.media_roots` names the directories a client may list; a change to
+    it needs no restart. `GET /api/v2/assets` lists the roots, or one directory
+    of one root with each file's size, modification time and the `source` to
+    put in a camera. `POST /api/v2/assets/probe` reports a video file's media
+    details and whether it can play on a camera clock or in a scene. Paths
+    outside a root, hidden entries and symbolic links leaving the root are
+    refused or left out.
+  - A scene change on an engine without PyAV fails with
+    `501 capability_unavailable` naming `vcam[sync]`.
+- **A Python client and CLI for control API v2.**
+  - `ControlClientV2` (`vcam.control_client_v2`) has one method per resource
+    and action, discovers whether the engine serves v2, and returns dry-run and
+    disruption plans. Reads and completed changes record the config revision
+    (`seen_revision`), so a change can be made against exactly what was read.
+  - Changes are safe to resend: each takes an `idempotency_key`, and resending
+    it returns the original operation. Writes wait up to 60 s for an answer; a
+    write with no answer fails with `outcome_unknown`. A failed operation
+    raises `OperationFailed`.
+  - On an engine that serves v2 and owns a `version: 2` config, `vcam camera`
+    and `vcam config` use `/api/v2`: cameras by ID, `--dry-run` and
+    `--allow-disruption` on changes. A change is sent against the revision the
+    command read, so a concurrent edit fails instead of being overwritten.
+  - A new `vcam scene` group lists, sets, removes, starts, stops and restarts
+    scenes. `vcam status` shows the API versions the engine serves and counts
+    v2 cameras and their streams. If the config file on disk cannot be read,
+    the CLI warns and falls back to v1 instead of failing.
+- `vcam replay --shared-timeline` (with `--loop` and `--rewrite-on-loop`)
+  plays one looping timeline for every reader. A reader that joins late starts
+  at the next keyframe and gets the same packets as the others.
+- A replay can be a member of a scene (or a v1 `sync_group`), playing the
+  scene's timeline so it never drifts from the cameras (capability
+  `replay-scenes`). Replays join or leave a running scene without re-forming
+  it. A scene whose members' loop lengths differ by more than one frame, or
+  whose capture is too short, is rejected as `loop_period_mismatch` or
+  `loop_too_short`, naming the replay. `POST /api/v2/assets/probe` also
+  describes `.pcap` and `.pcapng` captures: tracks, loop length, frame
+  interval and the keyframes late readers can join at.
 - The `vcam` package ships `py.typed`, so type checkers see its annotations.
-- On an engine that serves v2 and owns a `version: 2` config, `vcam camera` and
-  `vcam config` use `/api/v2`: cameras by ID, `--dry-run` and
-  `--allow-disruption` on changes. A new `vcam scene` group lists, sets,
-  removes, starts, stops and restarts scenes. `vcam status` shows the API
-  versions the engine serves. A v2 change is sent against the revision the
-  command read, so a concurrent edit fails instead of being overwritten.
-- Control API v2 lists and inspects media files (capability `assets`), so a
-  client can pick a source without access to the engine's filesystem.
-  `control.media_roots` names the directories it may list; a change to it
-  needs no restart. `GET /api/v2/assets` lists the roots, or one directory of
-  one root with each file's size, modification time and the `source` to put
-  in a camera. `POST /api/v2/assets/probe` reports a video file's media
-  details and whether it can play on a camera clock or in a scene. Paths
-  outside a root, hidden entries and symbolic links leaving the root are
-  refused or left out.
-- `vcam replay --shared-timeline` plays one looping timeline for every reader
-  instead of one copy per reader from packet 0, so readers that connect at
-  different times see the same moment. A reader that connects mid-loop joins
-  at the next H.264 IDR or H.265 IRAP keyframe, parameter sets included, and
-  the `PLAY` response's `RTP-Info` gives that packet's sequence number and
-  timestamp. Captures without such a keyframe are joined at the next loop
-  start. It requires `--loop` and `--rewrite-on-loop`.
 
 ### Changed
 
+- Applying a configuration change restarts only what it affects. Editing a
+  camera with its own clock restarts that camera; changing a scene re-forms
+  that scene on a new epoch; changing a replay restarts that replay. Only
+  server and ingest settings still restart the whole engine. Plans from v1 and
+  v2 report the scoped footprint.
+- Version 1 camera writes, `vcam add` and v1 config plans return
+  `409 config_version_mismatch` on a version 2 file instead of rewriting it in
+  version 1 format.
+- The streams of a sensor outside a clock run as one ffmpeg with one output per
+  stream: one read, one decode and, for a live source, one upstream session.
+  A 1080p25 sensor with a copy main and two transcoded streams used 12–38 %
+  less CPU and about half the memory. Editing or stopping one of those streams
+  restarts or stops the sensor's other streams.
 - Waiting for an operation polls every 0.2 s at first, then backs off to once a
-  second, instead of polling every 0.2 s until it settles.
+  second.
 
 ### Fixed
 
-- `ControlClientV2`:
-  - Writes wait up to 60 s for an answer, since a change can probe media
-    first. Before, a write that took more than 5 s was reported as
-    "cannot reach control endpoint" although the engine went on to make it.
-    Now a write with no answer fails with `outcome_unknown`.
-  - Every change and action takes `idempotency_key=`, so a resent change
-    returns the original operation instead of being made twice.
-  - A change the client waited for records its new revision in
-    `seen_revision`, so changes can be chained. The revision read just before
-    a change sent without one is no longer recorded.
-  - A failed or cancelled operation raises `OperationFailed`, a subclass of
-    `ControlClientError`.
-  - `probe()` refuses a source together with a camera, and `plan()` refuses a
-    revision without a document.
-- The `vcam` CLI:
-  - keeps working on a config file that is broken on disk, with a warning,
-    instead of failing every command;
-  - counts v2 cameras in `vcam status`, and their streams separately;
-  - refuses `vcam scene set --replay` up front, since this engine cannot put
-    replays in scenes.
-- Control API v2: when a scene needs PyAV and it is not installed, a change
-  fails with `501 capability_unavailable` naming `vcam[sync]`, instead of
-  `422 admission_failed` with "cannot read media".
+- A YAML key holding a mapping or a list is reported as invalid YAML instead of
+  a traceback.
 - An action on one camera no longer reports every camera and stream on the same
   server as `unknown` and then reports them again. Only a publisher that was
   replaced is `unknown` until MediaMTX is read again; the others keep their
   state and send no event.
-- A plan's reason for a camera that restarts with a scene now follows the
-  scene's effect: `scene lane forms`, `scene lane re-forms` or `scene lane
-  dissolves`. It used to say `re-forms` in all three cases.
 
 ## [0.7.0] - 2026-11-25
 
@@ -392,7 +423,8 @@ separate qualification; these results are not a universal synchronization SLA.
 ---
 
 <!-- version diff links ────────────────────────────────────────────────────── -->
-[Unreleased]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.4.1...v0.5.0
