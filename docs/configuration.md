@@ -173,7 +173,7 @@ file keeps its comments.
 ## How `start_offset` behaves
 
 To align rather than de-sync a set of cameras, assign the same `sync_group` to
-at least two enabled cameras. Synchronized groups require compatible H.264
+at least two enabled cameras or replays. Synchronized groups require compatible H.264
 constant-frame-rate assets, matching rate/frame count, looping copy mode over
 TCP, and no offset, audio, encoding overrides or simulations. Configuration is
 validated again after CLI overrides. See [Synchronized playback](synchronized-playback.md)
@@ -287,9 +287,10 @@ frame-locked sub stream, or set `sync_sensors: false` to run every stream on its
 own. A camera with one source can mix copy and transcoded streams; they are not
 frame-locked.
 
-Not yet: replays in scenes, multi-segment replay paths, and v2 writes. `vcam
-add` and v1 camera changes through the control API refuse to edit a v2 file;
-edit it and run `vcam config reload --apply` instead. The v1 API lists every
+An active scene can also list capture replays, which play its shared timeline.
+Not yet: multi-segment replay paths. `vcam add` and v1 camera changes through
+the control API refuse to edit a v2 file; edit it, change it through
+`/api/v2`, or run `vcam config reload --apply` instead. The v1 API lists every
 stream as a camera named by its path, but its per-camera routes cannot address
 a multi-segment path; use `/api/v2`.
 

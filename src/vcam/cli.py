@@ -1513,6 +1513,22 @@ def replay(
             ),
         ),
     ] = False,
+    epoch_ns: Annotated[
+        int | None,
+        typer.Option(
+            "--epoch-ns",
+            hidden=True,
+            help="Shared timeline start on time.monotonic_ns (set by vcam run for scenes).",
+        ),
+    ] = None,
+    loop_period: Annotated[
+        float | None,
+        typer.Option(
+            "--loop-period",
+            hidden=True,
+            help="Seconds per loop on the shared timeline (set by vcam run for scenes).",
+        ),
+    ] = None,
     username: Annotated[
         str | None, typer.Option("--username", help="Require basic auth with this username.")
     ] = None,
@@ -1576,7 +1592,14 @@ def replay(
             loop=loop,
             speed=speed,
             rewrite_on_loop=rewrite_on_loop,
-            epoch_ns=time.monotonic_ns() if shared_timeline else None,
+            epoch_ns=(
+                epoch_ns
+                if epoch_ns is not None
+                else time.monotonic_ns()
+                if shared_timeline
+                else None
+            ),
+            loop_period=loop_period,
         )
     except OSError as exc:
         raise _fail(f"could not bind RTSP port {port}: {exc}") from exc

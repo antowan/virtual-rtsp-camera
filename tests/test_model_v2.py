@@ -343,14 +343,6 @@ def test_clocked_paths_unique_across_ports() -> None:
             {"replays": [{"id": "r", "source": "c.pcap", "port": 8600, "path": "a/b"}]},
             "multi-segment path 'a/b'",
         ),
-        (
-            {
-                "cameras": [camera("a")],
-                "replays": [{"id": "r", "source": "c.pcap", "port": 8600}],
-                "scenes": [{"id": "s", "cameras": ["a"], "replays": ["r"]}],
-            },
-            "capability replay-scenes",
-        ),
     ],
 )
 def test_runtime_rejects_what_the_engine_cannot_serve(

@@ -7,13 +7,14 @@ plus an addition.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 from .errors import ProbeError, SupervisorError, VcamError
 from .mediamtx import _port_is_free
-from .models import CameraSpec, CameraStack
+from .models import CameraSpec, CameraStack, ReplaySpec
 from .probe import MediaInfo, probe
 from .synchronized import CopySource
 
@@ -36,7 +37,9 @@ class ChangePlan:
     restart alone, and a clock (``sync_group``) with a changed member re-forms
     on a new epoch, restarting its unchanged members (``restarted``) with it.
     A shared sensor restarts its unchanged streams (``restarted``) too: one
-    ffmpeg publishes them all. Everything else keeps playing.
+    ffmpeg publishes them all. Replays on a re-formed scene restart on its new
+    epoch (``replays_restarted``); a replay joins, leaves or changes on a
+    running scene without re-forming it. Everything else keeps playing.
     ``engine_reasons`` lists changes only a full engine restart applies;
     ``disruptive_reasons`` lists every reason a change restarts more than it
     edits; ``restart_required`` lists settings only a new ``vcam run`` picks up.
@@ -53,6 +56,7 @@ class ChangePlan:
     replays_added: tuple[CameraKey, ...] = ()
     replays_removed: tuple[CameraKey, ...] = ()
     replays_updated: tuple[CameraKey, ...] = ()
+    replays_restarted: tuple[CameraKey, ...] = ()
 
     @property
     def disruptive(self) -> bool:
@@ -93,6 +97,7 @@ class ChangePlan:
                 "added": refs(self.replays_added),
                 "removed": refs(self.replays_removed),
                 "updated": refs(self.replays_updated),
+                "restarted": refs(self.replays_restarted),
             },
         }
 
@@ -126,6 +131,12 @@ class MediaAdmission:
     stamps: dict[Path, tuple[int, int, int, int]] = field(default_factory=dict)
     media: dict[Path, MediaInfo] = field(default_factory=dict)
     synchronized: dict[Path, CopySource] = field(default_factory=dict)
+    loops: dict[tuple[Path, Path | None], tuple[float, float | None]] = field(default_factory=dict)
+    """Per capture and SDP override: loop length and frame interval in seconds."""
+
+
+#: Frame interval assumed for a scene of replays whose video timing is unknown.
+DEFAULT_FRAME_INTERVAL = 0.04
 
 
 @dataclass(frozen=True)
@@ -153,7 +164,15 @@ def preflight(target: CameraStack, plan: ChangePlan, ffprobe: str) -> MediaAdmis
     Every source is checked; :class:`AdmissionFailed` lists all rejections.
     """
     from .replay_source import load
+    from .replay_timeline import frame_interval, scene_loop_length
     from .synchronized import SourceRejected, admit_source, compatible_sources
+
+    def loop_of(replay: ReplaySpec) -> tuple[float, float | None]:
+        key = (replay.source, replay.sdp)
+        if key not in admission.loops:
+            source = load(replay.source, sdp_override=replay.sdp)
+            admission.loops[key] = (scene_loop_length(source), frame_interval(source))
+        return admission.loops[key]
 
     changed = set(plan.added + plan.updated + plan.restarted)
     groups: dict[str, list[tuple[CameraKey, CopySource]]] = {}
@@ -207,7 +226,7 @@ def preflight(target: CameraStack, plan: ChangePlan, ffprobe: str) -> MediaAdmis
                     admission.stamps[replay.source] = file_stamp(replay.source)
                 if replay.sdp and replay.sdp not in admission.stamps:
                     admission.stamps[replay.sdp] = file_stamp(replay.sdp)
-                load(replay.source, sdp_override=replay.sdp)
+                loop_of(replay)
             except (VcamError, OSError, ValueError):
                 rejections.append(
                     Rejection(
@@ -216,9 +235,83 @@ def preflight(target: CameraStack, plan: ChangePlan, ffprobe: str) -> MediaAdmis
                         replay=(replay.port, replay.name),
                     )
                 )
+    rejections += _scene_loops(target, plan, admission, changed, replays, rejections, loop_of)
     if rejections:
         raise AdmissionFailed(rejections)
     return admission
+
+
+def _scene_loops(
+    target: CameraStack,
+    plan: ChangePlan,
+    admission: MediaAdmission,
+    changed: set[CameraKey],
+    replays: set[CameraKey],
+    rejections: list[Rejection],
+    loop_of: Callable[[ReplaySpec], tuple[float, float | None]],
+) -> list[Rejection]:
+    """Every member of a changed scene with replays loops at one length, within a frame."""
+    from .synchronized import SourceRejected, admit_source
+
+    refused_cameras = {r.camera for r in rejections if r.camera is not None}
+    refused_replays = {r.replay for r in rejections if r.replay is not None}
+    scenes = {
+        c.sync_group
+        for c in target.enabled_cameras
+        if c.sync_group and (plan.full or camera_key(target, c) in changed)
+    } | {
+        r.sync_group
+        for r in target.enabled_replays
+        if r.sync_group and (plan.full or (r.port, r.name) in replays)
+    }
+    found: list[Rejection] = []
+    for name in sorted(scenes):
+        members = [r for r in target.enabled_replays if r.sync_group == name]
+        cameras = [c for c in target.enabled_cameras if c.sync_group == name]
+        if not members or any(camera_key(target, c) in refused_cameras for c in cameras):
+            continue
+        reference: tuple[float, float | None] | None = None
+        if cameras and isinstance(cameras[0].source, Path):
+            path = cameras[0].source
+            try:
+                if path not in admission.synchronized:
+                    admission.synchronized[path] = admit_source(path)
+            except SourceRejected:
+                continue  # Rejected with its camera when that camera changes.
+            clip = admission.synchronized[path]
+            reference = (float(clip.frames / clip.rate), float(1 / clip.rate))
+        for replay in members:
+            key = (replay.port, replay.name)
+            if key in refused_replays:
+                continue
+            try:
+                period, interval = loop_of(replay)
+            except (VcamError, OSError, ValueError):
+                found.append(Rejection("unreadable_source", "cannot read the capture", replay=key))
+                continue
+            if period <= 0:
+                found.append(
+                    Rejection(
+                        "loop_too_short",
+                        "a scene replay needs a capture with at least two packets",
+                        replay=key,
+                    )
+                )
+                continue
+            if reference is None:
+                reference = (period, interval)
+                continue
+            tolerance = reference[1] or interval or DEFAULT_FRAME_INTERVAL
+            if abs(period - reference[0]) > tolerance + 1e-9:
+                found.append(
+                    Rejection(
+                        "loop_period_mismatch",
+                        "scene members need the same loop length, within one frame; "
+                        "trim captures recorded together to the same time window",
+                        replay=key,
+                    )
+                )
+    return found
 
 
 def _dump(model: Any) -> Any:
@@ -290,10 +383,26 @@ def scope(plan: ChangePlan, current: CameraStack, target: CameraStack) -> Change
         for key, camera in after.items()
         if key not in changed and (camera.sync_group in reformed or camera.sensor in sensors)
     )
+    replays_changed = {*plan.replays_added, *plan.replays_updated}
+    replays_restarted = tuple(
+        (replay.port, replay.name)
+        for replay in target.enabled_replays
+        if replay.sync_group in reformed and (replay.port, replay.name) not in replays_changed
+    )
     bystanders = sorted(
-        {g for key in restarted if (g := after[key].sync_group) is not None}, key=str
+        {g for key in restarted if (g := after[key].sync_group) is not None}
+        | {
+            replay.sync_group
+            for replay in target.enabled_replays
+            if (replay.port, replay.name) in replays_restarted and replay.sync_group
+        },
+        key=str,
     )
     reasons = (*plan.engine_reasons, *(f"sync_group {group} re-forms" for group in bystanders))
     return replace(
-        plan, reformed=tuple(reformed), restarted=restarted, disruptive_reasons=tuple(reasons)
+        plan,
+        reformed=tuple(reformed),
+        restarted=restarted,
+        replays_restarted=replays_restarted,
+        disruptive_reasons=tuple(reasons),
     )

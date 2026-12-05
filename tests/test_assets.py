@@ -164,17 +164,20 @@ def test_probe_reports_media_and_scene_eligibility(
     assert assets.probe_asset(_roots(tmp_path), "media", "top.mkv", "ffprobe")["scene"] is None
 
 
-def test_probe_refuses_captures_directories_and_unreadable_files(
+def test_probe_refuses_directories_other_files_and_unreadable_media(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, probed: list[Path]
 ) -> None:
     _tree(tmp_path)
     roots = _roots(tmp_path)
-    for path in ("day1/lane.pcapng", "day1", "day1/notes.txt"):
+    for path in ("day1", "day1/notes.txt"):
         assert _error(assets.probe_asset, roots, "media", path, "ffprobe") == (
             422,
             "unsupported_asset",
         )
     assert not probed
+    with pytest.raises(assets.AssetError) as caught:
+        assets.probe_asset(roots, "media", "day1/lane.pcapng", "ffprobe")
+    assert caught.value.code == "probe_failed" and str(tmp_path) not in caught.value.message
 
     def broken(path: Path, **_: object) -> MediaInfo:
         raise ProbeError(f"ffprobe failed on {path}: invalid data")

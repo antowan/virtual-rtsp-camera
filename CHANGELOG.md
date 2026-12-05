@@ -89,6 +89,14 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `vcam replay --shared-timeline` (with `--loop` and `--rewrite-on-loop`)
   plays one looping timeline for every reader. A reader that joins late starts
   at the next keyframe and gets the same packets as the others.
+- A replay can be a member of a scene (or a v1 `sync_group`), playing the
+  scene's timeline so it never drifts from the cameras (capability
+  `replay-scenes`). Replays join or leave a running scene without re-forming
+  it. A scene whose members' loop lengths differ by more than one frame, or
+  whose capture is too short, is rejected as `loop_period_mismatch` or
+  `loop_too_short`, naming the replay. `POST /api/v2/assets/probe` also
+  describes `.pcap` and `.pcapng` captures: tracks, loop length, frame
+  interval and the keyframes late readers can join at.
 - The `vcam` package ships `py.typed`, so type checkers see its annotations.
 
 ### Changed

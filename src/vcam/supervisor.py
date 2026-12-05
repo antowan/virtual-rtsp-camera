@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .errors import ProbeError, SupervisorError
+from .errors import ProbeError, SupervisorError, VcamError
 from .ffmpeg import build_sensor_command, effective_mode
 from .mediamtx import (
     UDP_BLOCK_SIZE,
@@ -45,6 +45,7 @@ from .reconcile import (
     MediaAdmission,
     camera_key,
     enabled_by_key,
+    file_stamp,
     plan_changes,
     scope,
 )
@@ -377,8 +378,13 @@ def build_replay_command(
     *,
     host: str,
     verbose: bool = False,
+    timeline: tuple[int, float] | None = None,
 ) -> list[str]:
-    """The `vcam replay` invocation the supervisor spawns for one capture."""
+    """The `vcam replay` invocation the supervisor spawns for one capture.
+
+    ``timeline`` is a scene's ``(epoch_ns, loop_period)``: the replay plays
+    that shared timeline instead of one copy per reader.
+    """
     command = [
         *vcam_command(),
         "replay",
@@ -397,6 +403,8 @@ def build_replay_command(
         command.append("--no-rewrite-on-loop")
     if replay.sdp is not None:
         command += ["--sdp", str(replay.sdp)]
+    if timeline is not None:
+        command += ["--epoch-ns", str(timeline[0]), "--loop-period", repr(timeline[1])]
     if stack.server.auth is not None:
         # The password goes through the environment instead: see
         # build_replay_env.
@@ -565,6 +573,9 @@ class Supervisor:
         # Clocks stopped on request; like held cameras, they stay stopped
         # across engine restarts until started again.
         self.held_groups: set[str] = set()
+        # Epochs of scenes whose members are all replays, chosen on first use.
+        self.scene_epochs: dict[str, int] = {}
+        self._capture_periods: dict[tuple[Path, Path | None, tuple[int, ...]], float] = {}
         """Cameras stopped through the control API; survives engine stop/start."""
         """Controlled mode: an empty stack is valid, cameras come later."""
         self.on_tick = on_tick
@@ -648,22 +659,97 @@ class Supervisor:
         self.replays = [self._build_replay(replay) for replay in replays]
 
     def _build_replay(self, replay: ReplaySpec) -> ReplayRuntime:
+        stack = self.stack
+        verbose = logger.isEnabledFor(logging.DEBUG)
+
+        def command(timeline: tuple[int, float] | None) -> list[str]:
+            return build_replay_command(
+                replay, stack, host=stack.server.host, verbose=verbose, timeline=timeline
+            )
+
+        process = ManagedProcess(
+            name=replay.name,
+            kind="replay",
+            command=command(None),
+            env=build_replay_env(stack) or None,
+        )
+        if replay.sync_group is not None:
+            group = replay.sync_group
+
+            def refresh() -> None:
+                # Every spawn, monitor restarts included, plays the scene's
+                # current timeline.
+                timeline = self._scene_timeline(group)
+                if timeline is not None:
+                    process.command = command(timeline)
+
+            process.before_start = refresh
         return ReplayRuntime(
             replay=replay,
-            read_url=self.stack.replay_url(replay, with_credentials=False),
-            read_url_with_credentials=self.stack.replay_url(replay),
-            process=ManagedProcess(
-                name=replay.name,
-                kind="replay",
-                command=build_replay_command(
-                    replay,
-                    self.stack,
-                    host=self.stack.server.host,
-                    verbose=logger.isEnabledFor(logging.DEBUG),
-                ),
-                env=build_replay_env(self.stack) or None,
-            ),
+            read_url=stack.replay_url(replay, with_credentials=False),
+            read_url_with_credentials=stack.replay_url(replay),
+            process=process,
         )
+
+    def _capture_period(self, replay: ReplaySpec) -> float | None:
+        """A capture's own loop length, cached while the files are unchanged."""
+        from .replay_source import load
+        from .replay_timeline import scene_loop_length
+
+        try:
+            stamps = tuple(file_stamp(replay.source))
+            if replay.sdp is not None:
+                stamps += file_stamp(replay.sdp)
+            key = (replay.source, replay.sdp, stamps)
+            if key not in self._capture_periods:
+                source = load(replay.source, sdp_override=replay.sdp)
+                self._capture_periods[key] = scene_loop_length(source)
+        except (VcamError, OSError, ValueError) as exc:
+            logger.warning("%s: cannot read the capture: %s", replay.name, exc)
+            return None
+        period = self._capture_periods[key]
+        return period if period > 0 else None
+
+    def _scene_timeline(self, name: str) -> tuple[int, float] | None:
+        """``(epoch_ns, loop_period)`` that replays on scene ``name`` play.
+
+        A scene with cameras uses their clock: loop 0 starts with frame 0 of
+        the running epoch, and a loop lasts ``frames / rate``. None while that
+        clock is stopped or failed. A scene of replays alone keeps one epoch
+        from its first use until the engine stops, and loops at the length of
+        its first replay's capture.
+        """
+        group = next((g for g in self.sync_groups if g.name == name), None)
+        if group is not None:
+            if group.held or not group.epoch_ns:
+                return None
+            source = group.members[0].source
+            lead_ns = round(group.lead * 1_000_000_000 / source.rate)
+            return group.epoch_ns + lead_ns, float(source.frames / source.rate)
+        members = [r for r in self.stack.enabled_replays if r.sync_group == name]
+        if not members:
+            return None
+        period = self._capture_period(members[0])
+        if period is None:
+            return None
+        epoch = self.scene_epochs.setdefault(name, time.monotonic_ns())
+        return epoch, period
+
+    def _start_replay(self, replay: ReplayRuntime) -> bool:
+        """Start a replay; a scene replay waits, held, while its clock is not running."""
+        group = replay.replay.sync_group
+        if group is not None and self._scene_timeline(group) is None:
+            replay.process.held = True
+            return True
+        replay.process.held = False
+        return replay.process.start()
+
+    def _restart_scene_replays(self, name: str) -> None:
+        """Move the replays of scene ``name`` onto its current timeline."""
+        for replay in self.replays:
+            if replay.replay.sync_group == name:
+                replay.process.stop()
+                self._start_replay(replay)
 
     def _build_group(
         self, name: str, members: list[CameraSpec], admission: MediaAdmission | None
@@ -827,7 +913,7 @@ class Supervisor:
             group.start(service=self._tick_sync_groups)
 
         for replay in self.replays:
-            if not replay.process.start() and strict:
+            if not self._start_replay(replay) and strict:
                 raise SupervisorError(f"could not start replay {replay.replay.name}")
 
         if self.verify:
@@ -1044,6 +1130,7 @@ class Supervisor:
         finally:
             self.instances, self.servers, self.runtimes = [], [], []
             self.replays, self.sync_groups = [], []
+            self.scene_epochs = {}
             self.engine_state = "stopped"
 
     def _engine_start(self, admission: MediaAdmission | None = None) -> None:
@@ -1155,6 +1242,8 @@ class Supervisor:
             if not group.epoch_ns:
                 # Blocks the command queue for the start barrier, as an engine start does.
                 group.start(service=self._tick_sync_groups)
+        # Scene replays stop with the clock and start again on its new epoch.
+        self._restart_scene_replays(name)
         state = "stopped" if group.held else "running" if group.epoch_ns else "failed"
         return {"clock": name, "state": state, "epoch_ns": group.epoch_ns or None}
 
@@ -1246,6 +1335,9 @@ class Supervisor:
             replay.process.stop()
             self.replays.remove(replay)
         self.stack = stack
+        # A scene of replays keeps its epoch while it has replays to play it.
+        scenes = {r.sync_group for r in stack.enabled_replays if r.sync_group}
+        self.scene_epochs = {k: v for k, v in self.scene_epochs.items() if k in scenes}
         new_ports = {key[0] for key in (*plan.added, *plan.restarted)} - {
             i.rtsp_port for i in self.instances
         }
@@ -1299,11 +1391,14 @@ class Supervisor:
             except (MediaMTXAPIError, OSError, SupervisorError) as exc:
                 for label in labels:
                     failures[label] = str(exc)
+        for name in plan.reformed:
+            # Unchanged replays on a re-formed scene follow its new epoch.
+            self._restart_scene_replays(name)
         for key in (*plan.replays_updated, *plan.replays_added):
             spec = next(r for r in stack.enabled_replays if (r.port, r.name) == key)
             replay = self._build_replay(spec)
             self.replays.append(replay)
-            if not replay.process.start():
+            if not self._start_replay(replay):
                 failures[f"replay {key[1]}@{key[0]}"] = "replay failed to start"
         if failures:
             raise ApplyError(failures)
@@ -1504,6 +1599,8 @@ class Supervisor:
 
     def _verify_replays(self, timeout: float = 15.0) -> None:
         for replay in self.replays:
+            if replay.process.held:
+                continue  # Waits for its scene clock.
             if _wait_for_port(
                 "127.0.0.1",
                 replay.replay.port,
@@ -1582,6 +1679,8 @@ class Supervisor:
                     "pid": replay.process.pid,
                     "restarts": replay.process.restarts,
                     "last_exit_code": replay.process.last_exit_code,
+                    "sync_group": replay.replay.sync_group,
+                    "held": replay.process.held,
                 }
                 for replay in self.replays
             ],
