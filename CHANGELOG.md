@@ -51,7 +51,8 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     `/api/v2/events`.
   - Create, edit and delete cameras and scenes. Edits keep the file's comments.
     Every change can be previewed with `dry_run=true`. A change that restarts
-    more than it edits needs `allow_disruption=true`.
+    more than it edits needs `allow_disruption=true`. The plan says why each
+    camera restarts, such as `scene lane forms`, `re-forms` or `dissolves`.
   - A rejected media file returns `422 admission_failed` with one reason code
     for each camera, sensor and stream that failed.
   - Start, stop or restart one camera's clock, a whole scene, or a single
@@ -109,16 +110,10 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - A YAML key holding a mapping or a list is reported as invalid YAML instead of
   a traceback.
-
-### Fixed
-
 - An action on one camera no longer reports every camera and stream on the same
   server as `unknown` and then reports them again. Only a publisher that was
   replaced is `unknown` until MediaMTX is read again; the others keep their
   state and send no event.
-- A plan's reason for a camera that restarts with a scene now follows the
-  scene's effect: `scene lane forms`, `scene lane re-forms` or `scene lane
-  dissolves`. It used to say `re-forms` in all three cases.
 
 ## [0.7.0] - 2026-11-25
 
