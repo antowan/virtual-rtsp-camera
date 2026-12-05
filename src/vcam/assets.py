@@ -164,14 +164,15 @@ def list_directory(roots: list[MediaRoot], root_name: str, path: str = "") -> di
 
 
 def probe_asset(roots: list[MediaRoot], root_name: str, path: str, ffprobe: str) -> dict[str, Any]:
-    """Describe one video file and whether it can play on a clock."""
+    """Describe one media file and whether it can play in a scene."""
     resolved = _resolve(roots, root_name, path)
     root, relative, found = resolved.root, resolved.relative, resolved.path
     kind = KINDS.get(relative.suffix.lower()) if found.is_file() else None
     if not relative.parts or kind is None:
         raise AssetError(422, "unsupported_asset", "only media files can be probed")
-    if kind != "video":
-        raise AssetError(422, "unsupported_asset", "captures are not probed yet")
+    head = {"root": root.name, "path": str(relative), "source": _source(root, relative)}
+    if kind == "capture":
+        return {**head, "kind": kind, **probe_capture(found)}
     try:
         info = probe(found, ffprobe=ffprobe, timeout=20)
     except ProbeError:
@@ -179,14 +180,52 @@ def probe_asset(roots: list[MediaRoot], root_name: str, path: str, ffprobe: str)
         raise AssetError(422, "probe_failed", "cannot probe this media file") from None
     media = asdict(info)
     del media["path"]
-    return {
-        "root": root.name,
-        "path": str(relative),
-        "source": _source(root, relative),
-        "kind": kind,
-        "media": media,
-        "scene": scene_eligibility(found),
+    return {**head, "kind": kind, "media": media, "scene": scene_eligibility(found)}
+
+
+def probe_capture(path: Path) -> dict[str, Any]:
+    """Describe a capture's tracks and whether it can replay in a scene."""
+    from .replay_source import load
+    from .replay_timeline import frame_interval, keyframes, scene_loop_length
+
+    try:
+        source = load(path)
+    except (VcamError, OSError, ValueError):
+        # Loader errors can quote the path. Never forward them to clients.
+        raise AssetError(422, "probe_failed", "cannot read this capture") from None
+    loop_period = scene_loop_length(source) if source.loop_period() > 0 else 0.0
+    interval = frame_interval(source)
+    media = {
+        "duration": source.duration,
+        "loop_period": loop_period,
+        "frame_interval": interval,
+        "packets": source.packet_count,
+        "handshake": source.handshake_found,
+        "tracks": [
+            {
+                "media": track.media_type,
+                "encoding": track.media.encoding(track.payload_type),
+                "clock_rate": track.clock_rate,
+                "packets": len(track.packets),
+            }
+            for track in source.tracks
+        ],
     }
+    scene: dict[str, Any]
+    if loop_period <= 0:
+        scene = {
+            "eligible": False,
+            "code": "loop_too_short",
+            "reason": "a scene replay needs a capture with at least two packets",
+        }
+    else:
+        scene = {
+            "eligible": True,
+            "loop_period": loop_period,
+            # Late readers join at a keyframe; without one, at the next loop.
+            "keyframes": len(keyframes(source)),
+        }
+    return {"media": media, "scene": scene}
 
 
 def scene_eligibility(path: Path) -> dict[str, Any] | None:

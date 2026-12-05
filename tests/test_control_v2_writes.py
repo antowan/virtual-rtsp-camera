@@ -204,7 +204,7 @@ def test_writes_reject_conflicts_and_invalid_documents(tmp_path, monkeypatch) ->
         error(client.delete("scenes/nope"), 404, "scene_not_found")
         error(client.put("scenes/lane", json={"cameras": ["gate"]}), 422, "validation_failed")
         error(client.put("scenes/door", json={"cameras": []}), 409, "id_in_use")
-        error(client.put("scenes/lane", json={"replays": ["x"]}), 501, "capability_unavailable")
+        error(client.put("scenes/lane", json={"replays": ["x"]}), 422, "validation_failed")
         missing = client.delete("cameras/gate", headers={"If-Match": ""})
         assert missing.status_code in {412, 428}
         error(

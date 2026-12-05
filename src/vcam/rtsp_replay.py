@@ -404,14 +404,22 @@ class ReplayServer:
         speed: float = 1.0,
         rewrite_on_loop: bool = True,
         epoch_ns: int | None = None,
+        loop_period: float | None = None,
     ) -> None:
-        """``epoch_ns`` (on ``time.monotonic_ns``) makes readers share one timeline."""
+        """``epoch_ns`` (on ``time.monotonic_ns``) makes readers share one timeline.
+
+        ``loop_period`` replaces the capture's own loop length on that timeline,
+        so a scene replay loops with the rest of its scene instead of drifting
+        by the difference every loop.
+        """
         if speed <= 0:
             raise ValueError("speed must be greater than zero")
         if epoch_ns is not None and not (loop and rewrite_on_loop):
             raise ValueError("a shared timeline needs loop and rewrite_on_loop")
         if epoch_ns is not None and source.loop_period() <= 0:
             raise ValueError("a shared timeline needs a capture with at least two packets")
+        if loop_period is not None and (epoch_ns is None or loop_period <= 0):
+            raise ValueError("loop_period needs a shared timeline and must be positive")
         if (username is None) != (password is None):
             raise ValueError("username and password must be given together")
         if username is not None and not password:
@@ -434,9 +442,12 @@ class ReplayServer:
             if username is not None
             else None
         )
+        self.loop_period_override = loop_period
         self.loop_steps = self._plan_loop_steps()
         self.shared = (
-            SharedTimeline.build(source, epoch_ns, speed) if epoch_ns is not None else None
+            SharedTimeline.build(source, epoch_ns, speed, loop_period)
+            if epoch_ns is not None
+            else None
         )
         self._server = _ThreadedRtspServer((host, port), _RtspHandler)
         self._server.replay = self
@@ -521,7 +532,8 @@ class ReplayServer:
 
         source = self.source
         tracks = {track.index: track for track in source.tracks}
-        loop_period = source.loop_period()
+        override = self.loop_period_override
+        loop_period = override if override is not None else source.loop_period()
         steps: list[tuple[int, int]] = []
 
         for entry in source.timeline:
@@ -532,12 +544,21 @@ class ReplayServer:
                 continue
             span = track.ssrc_spans.get(header.ssrc)
             sequence_step = span.span if span is not None else 0
-            # Wall clock and RTP clock rarely agree exactly; take whichever
-            # advances further so the next loop can never start behind this one.
-            timestamp_step = max(
-                round(loop_period * track.clock_rate),
-                span.timestamp_step() if span is not None else 0,
-            )
+            if override is not None:
+                # A scene sets the loop length: the RTP clock follows it, so
+                # it never drifts from the wall clock, and only has to clear
+                # the last timestamp of the loop before.
+                timestamp_step = max(
+                    round(loop_period * track.clock_rate),
+                    span.timestamp_span + 1 if span is not None else 0,
+                )
+            else:
+                # Wall clock and RTP clock rarely agree exactly; take whichever
+                # advances further so the next loop can never start behind this one.
+                timestamp_step = max(
+                    round(loop_period * track.clock_rate),
+                    span.timestamp_step() if span is not None else 0,
+                )
             steps.append((sequence_step, timestamp_step))
 
         return steps
