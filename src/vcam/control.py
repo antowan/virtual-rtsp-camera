@@ -14,6 +14,7 @@ import fcntl
 import hashlib
 import json
 import logging
+import math
 import os
 import platform
 import queue
@@ -451,16 +452,31 @@ class _Plan:
         return self.plan.disruptive if self.v2_disruptive is None else self.v2_disruptive
 
 
-_PathTarget = tuple[str, int | None, tuple[tuple[str, int | None], ...]]
+_Publisher = tuple[str, int | None]
+_Listener = tuple[str, int | None]
+_PathTarget = tuple[str, int | None, tuple[_Publisher, ...]]
 
 
 class _PathReadiness:
-    """Only accept observations for the same listener and publisher generations."""
+    """Which paths are ready on each listener, for the publishers a read can speak for.
+
+    A read says nothing about a publisher that started after it, so a replaced
+    publisher is unknown until a read begun after it lands. The publishers that
+    were there before keep what the latest read begun for them found: one
+    camera restarting does not make its neighbours on the same listener
+    unknown, and an older read landing late does not undo a newer one.
+    """
+
+    RETRY_S = 0.5
+    """How long a listener that just answered, or failed to, is left alone."""
 
     def __init__(self) -> None:
         self.pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="vcam-path-status")
-        self.pending: dict[_PathTarget, Future[set[str] | None]] = {}
-        self.observed: dict[_PathTarget, tuple[float, set[str] | None]] = {}
+        self.pending: dict[_PathTarget, tuple[float, Future[set[str] | None]]] = {}
+        self.answered: dict[_Listener, float] = {}
+        # For each publisher: when the read that last spoke for it began, and
+        # the ready paths it found (None: the listener did not answer).
+        self.observed: dict[_Listener, dict[_Publisher, tuple[float, set[str] | None]]] = {}
 
     @staticmethod
     def _read(url: str) -> set[str] | None:
@@ -470,21 +486,58 @@ class _PathReadiness:
             return None
         return {name for name, path in paths.items() if path.get("ready")}
 
-    def sample(self, targets: dict[int, _PathTarget]) -> dict[int, set[str] | None]:
+    def sample(self, targets: dict[int, _PathTarget]) -> dict[int, dict[_Publisher, set[str]]]:
+        """The ready paths of each port, by the publishers they were read for.
+
+        A publisher missing from a port's mapping has not been observed yet.
+        """
         now = time.monotonic()
-        active = set(targets.values())
-        self.observed = {key: result for key, result in self.observed.items() if key in active}
-        for key, future in list(self.pending.items()):
-            if future.done():
-                del self.pending[key]
-                if key in active:
-                    self.observed[key] = now, future.result()
-        for key in sorted(targets.values(), key=lambda k: self.observed.get(k, (0, None))[0]):
-            if len(self.pending) >= 2:
-                break
-            if key not in self.pending and now - self.observed.get(key, (0, None))[0] >= 0.5:
-                self.pending[key] = self.pool.submit(self._read, key[0])
-        return {port: self.observed.get(key, (0, None))[1] for port, key in targets.items()}
+        current = {key[:2]: set(key[2]) for key in targets.values()}
+        self.answered = {k: at for k, at in self.answered.items() if k in current}
+        self.observed = {
+            listener: {p: seen for p, seen in known.items() if p in current[listener]}
+            for listener, known in self.observed.items()
+            if listener in current
+        }
+        for key, (started, future) in list(self.pending.items()):
+            if not future.done():
+                continue
+            del self.pending[key]
+            listener = key[:2]
+            if listener not in current:
+                continue
+            self.answered[listener] = now
+            ready = future.result()
+            known = self.observed.setdefault(listener, {})
+            # A read speaks for the publishers it began with that are still
+            # there, unless a read begun later has already spoken for them.
+            for publisher in current[listener].intersection(key[2]):
+                if publisher not in known or known[publisher][0] < started:
+                    known[publisher] = (started, ready)
+
+        def unseen(key: _PathTarget) -> bool:
+            return not current[key[:2]] <= self.observed.get(key[:2], {}).keys()
+
+        def due(key: _PathTarget) -> bool:
+            # A listener is read again at once for a publisher it has not
+            # spoken for; otherwise, whether it answered or not, after a pause.
+            return unseen(key) or now - self.answered.get(key[:2], -math.inf) >= self.RETRY_S
+
+        # New publishers first, then the listener read longest ago.
+        waiting = sorted(
+            (key for key in set(targets.values()) if key not in self.pending and due(key)),
+            key=lambda key: (not unseen(key), self.answered.get(key[:2], -math.inf)),
+        )
+        for key in waiting[: max(0, 2 - len(self.pending))]:
+            self.pending[key] = (now, self.pool.submit(self._read, key[0]))
+
+        result: dict[int, dict[_Publisher, set[str]]] = {}
+        for port, key in targets.items():
+            known = self.observed.get(key[:2], {})
+            result[port] = {
+                p: seen[1] for p in key[2] if (seen := known.get(p)) and seen[1] is not None
+            }
+        return result
 
     def close(self) -> None:
         self.pool.shutdown(wait=True, cancel_futures=True)
@@ -643,7 +696,10 @@ class Controller:
                 {
                     "port": port,
                     "name": name,
-                    "state": _camera_state(runtime, ready.get(port)),
+                    "state": _camera_state(
+                        runtime,
+                        ready.get(port, {}).get((runtime.generation, runtime.process.pid)),
+                    ),
                     "mode": runtime.mode.value,
                     "running": runtime.process.running,
                     "generation": runtime.generation,

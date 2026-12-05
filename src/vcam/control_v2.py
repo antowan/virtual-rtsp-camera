@@ -535,6 +535,7 @@ def impact(
     reformed = set(plan.reformed)
     scenes: list[dict[str, Any]] = []
     regrouped: dict[str, str] = {}
+    verbs = {"form": "forms", "dissolve": "dissolves", "reform": "re-forms"}
     for scene_id in [*old_scenes, *(i for i in new_scenes if i not in old_scenes)]:
         was_scene, now_scene = old_scenes.get(scene_id), new_scenes.get(scene_id)
         active_before = was_scene is not None and before.is_active(was_scene)
@@ -553,7 +554,7 @@ def impact(
         scenes.append({"id": scene_id, "effect": effect})
         if effect != "none":
             for member in members:
-                regrouped.setdefault(member, scene_id)
+                regrouped.setdefault(member, f"scene {scene_id} {verbs[effect]}")
 
     engine = "the engine restarts: " + "; ".join(plan.engine_reasons)
     cameras: list[dict[str, Any]] = []
@@ -565,7 +566,7 @@ def impact(
             if everything:
                 entry["reason"] = engine
             elif camera_id in regrouped:
-                entry["reason"] = f"scene {regrouped[camera_id]} re-forms"
+                entry["reason"] = regrouped[camera_id]
                 if entry["reason"] not in reasons:
                     reasons.append(entry["reason"])
             else:

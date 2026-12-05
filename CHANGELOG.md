@@ -110,6 +110,16 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A YAML key holding a mapping or a list is reported as invalid YAML instead of
   a traceback.
 
+### Fixed
+
+- An action on one camera no longer reports every camera and stream on the same
+  server as `unknown` and then reports them again. Only a publisher that was
+  replaced is `unknown` until MediaMTX is read again; the others keep their
+  state and send no event.
+- A plan's reason for a camera that restarts with a scene now follows the
+  scene's effect: `scene lane forms`, `scene lane re-forms` or `scene lane
+  dissolves`. It used to say `re-forms` in all three cases.
+
 ## [0.7.0] - 2026-11-25
 
 ### Added

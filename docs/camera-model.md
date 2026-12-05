@@ -522,7 +522,9 @@ from `GET /scenes/{id}` when asking for confirmation.
 Camera effects: `add`, `remove`, `restart`, `update` (no restart), `none`.
 Scene effects: `form`, `reform`, `dissolve`, `none`. Server and replay effects:
 `restart`, `none`. `reasons` lists why the plan is disruptive. A camera that
-restarts only because of something else carries a `reason`.
+restarts only because of something else carries a `reason`. For a scene, the
+reason follows the scene's effect: `scene entrance forms`, `scene entrance
+re-forms` or `scene entrance dissolves`.
 
 A dry run and a refused disruptive change both keep their plan: apply it with
 `POST /config/apply` (`plan_id`, `allow_disruption`) instead of repeating the

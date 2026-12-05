@@ -244,8 +244,8 @@ def test_disruptive_change_needs_confirmation_and_dry_run_plans(
             "front": "restart",
             "side": "restart",
         }
-        assert all(c["reason"] == "scene lane re-forms" for c in plan["cameras"])
-        assert plan["reasons"] == ["scene lane re-forms"]
+        assert all(c["reason"] == "scene lane forms" for c in plan["cameras"])
+        assert plan["reasons"] == ["scene lane forms"]
         # Scoped apply: forming the scene restarts its members, not the server.
         assert plan["servers"] == [{"port": 8554, "effect": "none"}]
         assert owner.config_path.read_bytes() == before
@@ -269,6 +269,32 @@ def test_disruptive_change_needs_confirmation_and_dry_run_plans(
         assert applied.headers["location"].startswith("/api/v2/operations/")
         accepted = client.put("scenes/lane", json=body, params={"allow_disruption": True})
         assert accepted.status_code == 202
+
+
+def test_plan_reasons_say_what_happens_to_the_scene(tmp_path, monkeypatch, media) -> None:
+    (tmp_path / "other.mp4").touch()
+    owner = _owner(
+        tmp_path, monkeypatch, ENABLED + "scenes: [{id: lane, cameras: [front, side]}]\n"
+    )
+    with _client(owner) as client:
+        # Editing one member re-forms the scene; the other restarts because of it.
+        edit = client.patch(
+            "cameras/front",
+            json={"sensors": [{"id": "cam", "source": "other.mp4"}]},
+            params={"dry_run": True},
+        ).json()
+        assert edit["scenes"] == [{"id": "lane", "effect": "reform"}]
+        assert edit["reasons"] == ["scene lane re-forms"]
+        assert [c.get("reason") for c in edit["cameras"]] == [None, "scene lane re-forms"]
+
+        # Removing the scene dissolves it, and the plan says so.
+        gone = client.delete("scenes/lane", params={"dry_run": True}).json()
+        assert gone["scenes"] == [{"id": "lane", "effect": "dissolve"}]
+        assert gone["reasons"] == ["scene lane dissolves"]
+        assert {c["id"]: c["reason"] for c in gone["cameras"]} == {
+            "front": "scene lane dissolves",
+            "side": "scene lane dissolves",
+        }
 
 
 def test_admission_reasons_name_cameras_sensors_and_streams(tmp_path, monkeypatch, media) -> None:
