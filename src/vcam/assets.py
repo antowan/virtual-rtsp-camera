@@ -116,6 +116,35 @@ def list_roots(roots: list[MediaRoot]) -> dict[str, Any]:
     return {"roots": [{"root": r.name, "available": r.available} for r in roots]}
 
 
+def _is_text(name: str) -> bool:
+    """False for a file name that is not valid UTF-8 (decoded with surrogate escapes)."""
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _entry(root: MediaRoot, child: PurePosixPath, real: Path) -> dict[str, Any] | None:
+    """One listing entry: a directory or a media file; None for anything else."""
+    if real.is_dir():
+        return {"name": child.name, "kind": "directory", "path": str(child)}
+    kind = KINDS.get(child.suffix.lower())
+    if kind is None or not real.is_file():
+        return None
+    info = real.stat()
+    return {
+        "name": child.name,
+        "kind": kind,
+        "path": str(child),
+        "size": info.st_size,
+        "modified": datetime.fromtimestamp(info.st_mtime, timezone.utc)
+        .isoformat(timespec="seconds")
+        .replace("+00:00", "Z"),
+        "source": _source(root, child),
+    }
+
+
 def list_directory(roots: list[MediaRoot], root_name: str, path: str = "") -> dict[str, Any]:
     found = _resolve(roots, root_name, path)
     root, relative, directory = found.root, found.relative, found.path
@@ -128,29 +157,17 @@ def list_directory(roots: list[MediaRoot], root_name: str, path: str = "") -> di
     except OSError as exc:
         raise AssetError(404, "asset_not_found", "cannot read this directory") from exc
     for entry in listed:
-        if entry.name.startswith(".") or "\\" in entry.name:
+        if entry.name.startswith(".") or "\\" in entry.name or not _is_text(entry.name):
             continue  # Hidden, or a name an asset path cannot address.
         real = _inside(found.base, Path(entry.path))
         if real is None:
             continue
-        child = relative / entry.name
-        if real.is_dir():
-            item: dict[str, Any] = {"name": entry.name, "kind": "directory", "path": str(child)}
-        else:
-            kind = KINDS.get(Path(entry.name).suffix.lower())
-            if kind is None or not real.is_file():
-                continue
-            info = real.stat()
-            item = {
-                "name": entry.name,
-                "kind": kind,
-                "path": str(child),
-                "size": info.st_size,
-                "modified": datetime.fromtimestamp(info.st_mtime, timezone.utc)
-                .isoformat(timespec="seconds")
-                .replace("+00:00", "Z"),
-                "source": _source(root, child),
-            }
+        try:
+            item = _entry(root, relative / entry.name, real)
+        except OSError:
+            continue  # Removed or made unreadable while listing.
+        if item is None:
+            continue
         if len(entries) == MAX_ENTRIES:
             truncated = True
             break

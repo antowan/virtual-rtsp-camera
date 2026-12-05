@@ -133,7 +133,7 @@ class _Guard:
             )
             return
         incoming = receive
-        if scope["method"] in {"POST", "PATCH", "DELETE"}:
+        if scope["method"] in {"POST", "PUT", "PATCH", "DELETE"}:
             body = bytearray()
             while True:
                 message = await receive()
