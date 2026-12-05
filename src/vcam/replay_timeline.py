@@ -86,10 +86,18 @@ def is_keyframe(encoding: str, packet: bytes) -> bool:
 def access_points(source: ReplaySource) -> tuple[int, ...]:
     """Timeline positions where a reader can start decoding.
 
+    The keyframes of :func:`keyframes`; without any, readers join at the
+    start of a loop.
+    """
+    return keyframes(source) or (0,)
+
+
+def keyframes(source: ReplaySource) -> tuple[int, ...]:
+    """Timeline positions of the access units that start with a keyframe.
+
     Each is the first packet of an access unit (packets of one track sharing
     an RTP timestamp, so parameter sets sent before the IDR come along) on the
-    first H.264 or H.265 track. Without such a track or keyframe, readers join
-    at the start of a loop.
+    first H.264 or H.265 track. Empty without such a track or keyframe.
     """
     track = next(
         (
@@ -100,7 +108,7 @@ def access_points(source: ReplaySource) -> tuple[int, ...]:
         None,
     )
     if track is None:
-        return (0,)
+        return ()
     encoding = track.media.encoding(track.payload_type) or ""
     points: list[int] = []
     unit_start: int | None = None
@@ -119,7 +127,7 @@ def access_points(source: ReplaySource) -> tuple[int, ...]:
         unit_has_key = unit_has_key or is_keyframe(encoding, entry.data)
     if unit_has_key and unit_start is not None:
         points.append(unit_start)
-    return tuple(points) or (0,)
+    return tuple(points)
 
 
 @dataclass(frozen=True)
@@ -136,15 +144,24 @@ class SharedTimeline:
     epoch_ns: int
     speed: float
     points: tuple[int, ...]
+    loop_period: float
+    """Seconds per loop at speed 1: the capture's own, or its scene's."""
 
     @classmethod
-    def build(cls, source: ReplaySource, epoch_ns: int, speed: float) -> SharedTimeline:
-        return cls(source, epoch_ns, speed, access_points(source))
+    def build(
+        cls,
+        source: ReplaySource,
+        epoch_ns: int,
+        speed: float,
+        loop_period: float | None = None,
+    ) -> SharedTimeline:
+        period = loop_period if loop_period is not None else source.loop_period()
+        return cls(source, epoch_ns, speed, access_points(source), period)
 
     @property
     def period(self) -> float:
         """Wall-clock seconds between the starts of two loops."""
-        return self.source.loop_period() / self.speed
+        return self.loop_period / self.speed
 
     def start_ns(self, join: Join) -> int:
         """When the first packet of ``join`` is due, on ``time.monotonic_ns``."""
@@ -178,4 +195,48 @@ class SharedTimeline:
         return found
 
 
-__all__ = ["Join", "SharedTimeline", "access_points", "is_keyframe"]
+def _video_span(source: ReplaySource) -> tuple[int, int, int] | None:
+    """``(timestamp_span, frame_steps, clock_rate)`` of the first video track."""
+    for track in source.tracks:
+        if track.media_type != "video" or track.clock_rate <= 0:
+            continue
+        for span in track.ssrc_spans.values():
+            if span.timestamp_steps > 0:
+                return span.timestamp_span, span.timestamp_steps, track.clock_rate
+    return None
+
+
+def frame_interval(source: ReplaySource) -> float | None:
+    """Mean seconds per frame of the first video track, from its RTP clock."""
+    found = _video_span(source)
+    if found is None:
+        return None
+    timestamps, steps, clock = found
+    return timestamps / steps / clock
+
+
+def scene_loop_length(source: ReplaySource) -> float:
+    """Seconds one loop of the capture covers, for lining it up with a scene.
+
+    A video capture of ``n`` frames covers ``n`` frame intervals, measured on
+    its RTP clock: the clock that stamps each frame, and steadier than the
+    times packets reached the capture, which jitter by up to a frame. The
+    replay's own :meth:`ReplaySource.loop_period` pads the capture's duration
+    by the mean packet gap, which is all there is to go on without video.
+    """
+    found = _video_span(source)
+    if found is None:
+        return source.loop_period()
+    timestamps, steps, clock = found
+    return timestamps * (steps + 1) / steps / clock
+
+
+__all__ = [
+    "Join",
+    "SharedTimeline",
+    "access_points",
+    "frame_interval",
+    "is_keyframe",
+    "keyframes",
+    "scene_loop_length",
+]

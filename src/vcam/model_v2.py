@@ -448,13 +448,20 @@ def migrate_v1(stack: CameraStack) -> StackV2:
         for replay in stack.replays
     ]
 
-    groups: dict[str, list[str]] = {}
+    groups: dict[str, tuple[list[str], list[str]]] = {}
     for camera, camera_id in zip(stack.cameras, camera_ids, strict=True):
         if camera.sync_group is not None:
-            groups.setdefault(camera.sync_group, []).append(camera_id)
+            groups.setdefault(camera.sync_group, ([], []))[0].append(camera_id)
+    for spec, replay in zip(stack.replays, replays, strict=True):
+        if spec.sync_group is not None:
+            groups.setdefault(spec.sync_group, ([], []))[1].append(replay.id)
     scenes = [
-        SceneSpec(id=_allocate(name, f"{name}-scene", taken), cameras=members)
-        for name, members in groups.items()
+        SceneSpec(
+            id=_allocate(name, f"{name}-scene", taken),
+            cameras=member_cameras,
+            replays=member_replays,
+        )
+        for name, (member_cameras, member_replays) in groups.items()
     ]
 
     return StackV2(
@@ -482,21 +489,26 @@ def _unservable(stack: StackV2) -> list[str]:
     for replay in stack.replays:
         if not CAMERA_NAME_RE.fullmatch(replay.effective_path):
             problems.append(f"replay {replay.id!r}: multi-segment path {replay.effective_path!r}")
-    for scene in stack.scenes:
-        if scene.replays:
-            problems.append(f"scene {scene.id!r}: replays in scenes (capability replay-scenes)")
     return problems
 
 
+def _scene_group(stack: StackV2, member: str) -> str | None:
+    """The scene clock ``member`` plays on, or ``None`` when it plays alone.
+
+    v1 rejects a group with exactly one enabled member; v2 keeps that scene
+    dormant. A group with no enabled member is valid in v1 and kept, so
+    migration round-trips.
+    """
+    scene = stack.scene_of(member)
+    if scene is not None and stack.enabled_members(scene) != 1:
+        return scene.id
+    return None
+
+
 def _sync_group(stack: StackV2, camera: CameraV2) -> str | None:
-    scene = stack.scene_of(camera.id)
-    if scene is not None:
-        enabled = {c.id for c in stack.cameras if c.enabled}
-        # v1 rejects a group with exactly one enabled camera; v2 keeps it
-        # dormant. A group with no enabled camera is valid in v1 and kept, so
-        # migration round-trips.
-        if len(enabled.intersection(scene.cameras)) != 1:
-            return scene.id
+    group = _scene_group(stack, camera.id)
+    if group is not None:
+        return group
     return camera.id if camera.has_own_clock else None
 
 
@@ -553,6 +565,7 @@ def to_v1(stack: StackV2) -> CameraStack:
             speed=replay.speed,
             rewrite_on_loop=replay.rewrite_on_loop,
             sdp=replay.sdp,
+            sync_group=_scene_group(stack, replay.id),
         )
         for replay in stack.replays
     ]

@@ -279,6 +279,26 @@ class ReplaySpec(BaseModel):
         default=None,
         description="Override the session description when the capture has no DESCRIBE",
     )
+    sync_group: str | None = Field(
+        default=None,
+        description=(
+            "Play on the shared timeline of this scene clock, with the synchronized "
+            "cameras or replays naming it."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _check_sync_group(self) -> ReplaySpec:
+        if self.sync_group is None:
+            return self
+        if not CAMERA_NAME_RE.fullmatch(self.sync_group):
+            raise ValueError("sync_group must be a valid nonempty group name")
+        if not (self.loop and self.speed == 1 and self.rewrite_on_loop):
+            raise ValueError(
+                "a replay on a scene clock (sync_group) needs loop: true, speed: 1 "
+                "and rewrite_on_loop: true"
+            )
+        return self
 
     @field_validator("name")
     @classmethod
@@ -492,9 +512,16 @@ class CameraStack(BaseModel):
         for camera in self.enabled_cameras:
             if camera.sync_group is not None:
                 groups.setdefault(camera.sync_group, []).append(camera)
-        for name, members in groups.items():
-            if len(members) < 2:
-                raise ValueError(f"sync_group {name!r} requires at least two enabled cameras")
+        replay_groups: dict[str, int] = {}
+        for replay in self.enabled_replays:
+            if replay.sync_group is not None:
+                replay_groups[replay.sync_group] = replay_groups.get(replay.sync_group, 0) + 1
+        for name in {*groups, *replay_groups}:
+            if len(groups.get(name, [])) + replay_groups.get(name, 0) < 2:
+                raise ValueError(
+                    f"sync_group {name!r} requires at least two enabled cameras or replays"
+                )
+        for members in groups.values():
             for member in members:
                 if sum(camera.name == member.name for camera in self.enabled_cameras) != 1:
                     raise ValueError("synchronized camera names must be unique across all ports")

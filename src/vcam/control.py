@@ -750,9 +750,17 @@ class Controller:
                     "name": replay.replay.name,
                     "port": replay.replay.port,
                     "url": replay.read_url,
-                    "state": "running" if replay.process.running else "failed",
+                    "state": (
+                        "running"
+                        if replay.process.running
+                        # A scene replay waits, held, while its clock is stopped.
+                        else "stopped"
+                        if replay.process.held
+                        else "failed"
+                    ),
                     "pid": replay.process.pid,
                     "restarts": replay.process.restarts,
+                    "sync_group": replay.replay.sync_group,
                 }
                 for replay in supervisor.replays
             ],
@@ -767,6 +775,22 @@ class Controller:
                     "frame_count": group.members[0].source.frames if group.members else None,
                 }
                 for group in supervisor.sync_groups
+            ]
+            + [
+                # A scene of replays alone runs no publisher clock, only an epoch.
+                {
+                    "name": name,
+                    "members": [
+                        r.replay.name for r in supervisor.replays if r.replay.sync_group == name
+                    ],
+                    "epoch_ns": epoch,
+                    "held": False,
+                    "lead_frames": 0,
+                    "fps": None,
+                    "frame_count": None,
+                }
+                for name, epoch in supervisor.scene_epochs.items()
+                if all(group.name != name for group in supervisor.sync_groups)
             ],
             "updated_at": time.time(),
         }
@@ -1843,10 +1867,6 @@ class Controller:
         return self._edit_v2("v2.camera.delete", {"id": camera_id}, edit, **options)
 
     def put_scene_v2(self, scene_id: str, body: dict[str, Any], **options: Any) -> dict[str, Any]:
-        if body.get("replays"):
-            raise ControlError(
-                501, "capability_unavailable", "replays in scenes need capability replay-scenes"
-            )
         if body.get("id", scene_id) != scene_id:
             raise _invalid(
                 [{"path": "id", "code": "immutable", "message": "create a scene to change its id"}]
@@ -1859,7 +1879,9 @@ class Controller:
                     for key in unknown
                 ]
             )
-        values = {"id": scene_id, "cameras": body.get("cameras", [])}
+        values: dict[str, Any] = {"id": scene_id, "cameras": body.get("cameras", [])}
+        if body.get("replays"):
+            values["replays"] = body["replays"]
         try:
             SceneSpec.model_validate(values)
         except ValidationError as exc:
