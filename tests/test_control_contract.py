@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import Future
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -684,9 +685,9 @@ def test_slow_readiness_does_not_block_commands_or_mark_replaced_publisher_ready
         owner.supervisor._drain_commands()
         assert owner.operation(op["id"])["applied"]
         release.set()
-        reader.pending[old].result(timeout=2)
+        reader.pending[old][1].result(timeout=2)
         assert reader.sample({8554: new}) == {8554: {}}
-        reader.pending[new].result(timeout=2)
+        reader.pending[new][1].result(timeout=2)
         assert reader.sample({8554: new}) == {8554: {("new", 56): {"cam"}}}
     finally:
         release.set()
@@ -710,7 +711,7 @@ def test_one_publisher_restarting_leaves_its_neighbours_known(monkeypatch) -> No
     after = (before[0], 5, (gate, again))
     try:
         reader.sample({8554: before})
-        reader.pending[before].result(timeout=2)
+        reader.pending[before][1].result(timeout=2)
         both = {"gate", "lobby"}
         assert reader.sample({8554: before}) == {8554: {gate: both, lobby: both}}
 
@@ -719,7 +720,7 @@ def test_one_publisher_restarting_leaves_its_neighbours_known(monkeypatch) -> No
         ready["lobby"] = {"ready": False}
         assert reader.sample({8554: after}) == {8554: {gate: both}}
         # The listener is asked again at once, not after the usual pause.
-        reader.pending[after].result(timeout=2)
+        reader.pending[after][1].result(timeout=2)
         assert len(reads) == 2
         assert reader.sample({8554: after}) == {8554: {gate: {"gate"}, again: {"gate"}}}
 
@@ -745,12 +746,101 @@ def test_a_listener_that_does_not_answer_is_not_asked_on_every_tick(monkeypatch)
     target = ("http://127.0.0.1:9997", 5, (("cam-1", 10),))
     try:
         reader.sample({8554: target})
-        reader.pending[target].result(timeout=2)
+        reader.pending[target][1].result(timeout=2)
         for _ in range(5):
             assert reader.sample({8554: target}) == {8554: {}}
         assert len(calls) == 1
     finally:
         reader.close()
+
+
+class _ManualReads:
+    """A pool whose reads finish only when the test says, in any order."""
+
+    def __init__(self) -> None:
+        self.reads: list[tuple[str, Future]] = []
+
+    def submit(self, _fn, url):
+        future: Future = Future()
+        self.reads.append((url, future))
+        return future
+
+    def shutdown(self, **_kwargs) -> None:
+        pass
+
+
+def test_a_read_in_flight_still_speaks_for_the_publishers_that_stayed(monkeypatch) -> None:
+    from vcam.control import _PathReadiness
+
+    reader = _PathReadiness()
+    reads = reader.pool = _ManualReads()
+    now = [100.0]
+    monkeypatch.setattr("vcam.control.time.monotonic", lambda: now[0])
+    gate, lobby, again = ("gate-1", 10), ("lobby-1", 11), ("lobby-2", 12)
+    before = ("http://127.0.0.1:9997", 5, (gate, lobby))
+    after = (before[0], 5, (gate, again))
+
+    reader.sample({8554: before})
+    reads.reads[0][1].set_result({"gate", "lobby"})
+    assert reader.sample({8554: before})[8554] == {
+        gate: {"gate", "lobby"},
+        lobby: {"gate", "lobby"},
+    }
+
+    # gate stops being ready; the read that sees it is in flight when lobby restarts.
+    now[0] += 5
+    reader.sample({8554: before})
+    in_flight = reads.reads[1][1]
+    reader.sample({8554: after})
+    in_flight.set_result({"lobby"})
+    # What it found still holds for gate, and says nothing about the new lobby.
+    assert reader.sample({8554: after})[8554] == {gate: {"lobby"}}
+
+
+def test_an_older_read_landing_late_does_not_undo_a_newer_one(monkeypatch) -> None:
+    from vcam.control import _PathReadiness
+
+    reader = _PathReadiness()
+    reads = reader.pool = _ManualReads()
+    clock = iter(float(t) for t in range(100, 200))
+    monkeypatch.setattr("vcam.control.time.monotonic", lambda: next(clock))
+    gate, lobby, again = ("gate-1", 10), ("lobby-1", 11), ("lobby-2", 12)
+    before = ("http://127.0.0.1:9997", 5, (gate, lobby))
+    after = (before[0], 5, (gate, again))
+
+    reader.sample({8554: before})
+    reader.sample({8554: after})
+    older, newer = reads.reads[0][1], reads.reads[1][1]
+    newer.set_result(set())
+    reader.sample({8554: after})
+    older.set_result({"gate"})
+    assert reader.sample({8554: after})[8554] == {gate: set(), again: set()}
+
+
+def test_a_listener_with_a_new_publisher_is_read_before_routine_refreshes(monkeypatch) -> None:
+    from vcam.control import _PathReadiness
+
+    reader = _PathReadiness()
+    reads = reader.pool = _ManualReads()
+    now = [100.0]
+    monkeypatch.setattr("vcam.control.time.monotonic", lambda: now[0])
+    targets = {
+        8554: ("http://a", 1, (("a", 1),)),
+        8555: ("http://b", 2, (("b", 2),)),
+        8556: ("http://c", 3, (("c", 3),)),
+    }
+    while any(key[2][0] not in reader.sample(targets)[port] for port, key in targets.items()):
+        for _url, future in reads.reads:
+            if not future.done():
+                future.set_result({"cam"})
+    reads.reads.clear()
+
+    # Every listener is due for a refresh, and c's camera has just restarted.
+    now[0] += 5
+    targets[8556] = ("http://c", 3, (("c", 4),))
+    reader.sample(targets)
+    assert "http://c" in [url for url, _ in reads.reads]
+    assert len(reads.reads) == 2
 
 
 def test_identical_writes_share_one_operation_and_sse_can_resume(owner: Controller) -> None:
