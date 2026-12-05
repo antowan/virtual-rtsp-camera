@@ -76,7 +76,10 @@ def _rtcp_scene_start_offsets(
 @pytest.mark.parametrize(
     "change",
     [
-        {"mode": "transcode"},
+        {"video": {"codec": "h265"}},
+        {"video": {"encoder": "hevc_nvenc"}},
+        {"simulation": {"mode": "stutter"}},
+        {"simulation": {"mode": "frozen"}},
         {"loop": False},
         {"realtime": False},
         {"start_offset": 1},

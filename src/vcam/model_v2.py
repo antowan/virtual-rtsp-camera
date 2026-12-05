@@ -23,11 +23,11 @@ from .models import (
     IngestSpec,
     ReplaySpec,
     ServerSpec,
-    SimulationMode,
     SimulationSpec,
     StreamMode,
     Transport,
     VideoSettings,
+    render_problems,
 )
 from .sources import LIVE_READ_TIMEOUT, is_live_source, parse_source
 
@@ -308,10 +308,12 @@ class StackV2(BaseModel):
                 if problems:
                     raise ValueError(
                         f"camera {camera.id!r}: stream {stream.name!r} is on a clock, which "
-                        f"publishes copy streams only ({'; '.join(problems)}). Transcoded "
-                        "renditions and effects on synchronized sensors need capability "
-                        "sync-transcode; use a pre-encoded rendition"
-                        + ("" if camera.id in member_of else " or set sync_sensors: false")
+                        f"cannot use {'; '.join(problems)}"
+                        + (
+                            ""
+                            if camera.id in member_of
+                            else "; set sync_sensors: false to run its sensors without a clock"
+                        )
                     )
                 # The engine keys synchronized publishers by path across ports.
                 path = camera.stream_path(stream)
@@ -352,10 +354,7 @@ def _clock_problems(camera: CameraV2, stream: StreamSpec) -> list[str]:
     """Settings a stream on a clock cannot use (spec: admission rules)."""
     sensor = camera.sensor(stream.sensor)
     problems = []
-    if stream.mode not in (StreamMode.AUTO, StreamMode.COPY):
-        problems.append(f"mode {stream.mode.value}")
-    if stream.video is not None and stream.video != VideoSettings():
-        problems.append("video settings")
+    problems += render_problems(stream.video or VideoSettings(), sensor.simulation)
     if stream.audio:
         problems.append("audio")
     if stream.transport is not Transport.TCP:
@@ -366,10 +365,6 @@ def _clock_problems(camera: CameraV2, stream: StreamSpec) -> list[str]:
         problems.append(f"sensor {sensor.id!r} realtime: false")
     if sensor.start_offset:
         problems.append(f"sensor {sensor.id!r} start_offset")
-    if sensor.simulation != SimulationSpec():
-        mode = sensor.simulation.mode
-        effect = mode.value if mode is not SimulationMode.NORMAL else "filters"
-        problems.append(f"sensor {sensor.id!r} simulation {effect}")
     return problems
 
 
