@@ -44,7 +44,7 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- **Camera model v2 (preview).** A `version: 2` configuration file describes
+- **Camera model v2.** A `version: 2` configuration file describes
   cameras with several sensors and streams, scenes and replays. See
   [docs/camera-model.md](docs/camera-model.md). Version 1 files keep working
   unchanged.
@@ -59,7 +59,9 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     to write unless the result serves exactly the same cameras.
 - **Control API v2** at `/api/v2`, next to v1. `GET /api/v1/status` lists the
   versions in `api_versions`, and `GET /api/v2/status` lists the capabilities
-  the engine supports.
+  the engine supports. `/api/v2` and `version: 2` files are stable: later
+  releases only add to them, under new capabilities, and clients follow the
+  [compatibility rules](docs/camera-model.md#compatibility).
   - Read cameras, scenes, replays and stream URLs, and follow their changes on
     `/api/v2/events`.
   - Create, edit and delete cameras and scenes. Edits keep the file's comments.
