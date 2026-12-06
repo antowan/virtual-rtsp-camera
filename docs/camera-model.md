@@ -1,19 +1,11 @@
 # Camera model (v2)
 
-> **Status: preview. Phases 1 to 4 shipped in 0.8.0 (scoped apply, rejoin,
-> shared sensor pipeline, assets, scene replays, transcoding on clocks);
-> phase 5 (device features) is in progress: per-camera credentials are
-> implemented, the rest is proposed.**
-> The engine serves `version: 2` files,
-> including cameras with several sensors and streams, camera clocks and
-> pre-encoded renditions. `vcam config migrate` converts v1 files. `/api/v2`
-> reads and changes cameras and scenes, with plans, admission reason codes and
-> events, starts, stops or restarts one clock or one scene member, and applies
-> changes by restarting only what they affect. The streams of a sensor outside
-> a clock share one ffmpeg, clients can list and probe media files under
-> configured roots, capture replays can join scenes, and streams on a clock can
-> transcode or carry effects (see [Phases](#phases)). Everything else here is the
-> target contract for the engine refactor and for clients such as the web UI.
+> **Status: stable since 0.8.0.** The engine serves `version: 2` files and
+> `/api/v2` next to v1: cameras with several sensors and streams, camera clocks
+> and scenes, pre-encoded and rendered renditions, capture replays in scenes,
+> media assets, and changes that restart only what they affect. `/api/v2` and
+> the `version: 2` file format follow the [compatibility rules](#compatibility):
+> later releases only add to them, behind new [capabilities](#capabilities).
 > v1 configurations keep loading; see [Migration from v1](#migration-from-v1).
 
 ## Why a new model
@@ -263,15 +255,14 @@ repeat on every loop.
 
 Pre-encoded renditions stay the cheapest choice when the files exist.
 
-**Actions and recovery.** With capability `camera-rejoin`, starting, stopping or
+**Actions and recovery.** Starting, stopping or
 restarting one camera in a scene keeps the scene epoch: the rest of the scene
 keeps playing, and the camera rejoins the running timeline at its next IDR. A
 stopped member stays stopped, across scene and engine restarts and
 configuration changes that keep it, until it is started again; starting a
 member of a stopped scene marks it to start with the scene. Changing a scene's
 membership or a member's media re-forms the scene: every member restarts with
-a new epoch. Without `camera-rejoin`, a camera action on a scene member returns
-`409 scene_action_required` and clients act on the scene.
+a new epoch.
 
 Scene actions, and camera actions on a camera with its own clock, act on that
 one clock; every other camera, scene and server keeps playing. `stop` stops
@@ -281,10 +272,7 @@ control requests until the clock's streams line up (up to about 16 s). A
 stopped clock stays stopped, across engine restarts and configuration changes
 that keep it, until it is started again; changing its membership does not
 start it. An action on a dormant scene acts on its one enabled camera as a
-camera action would. An engine that cannot act on one clock omits capability
-`scene-actions` and answers these actions with `501 capability_unavailable`;
-clients then change the scene through a configuration plan, which reports the
-engine-wide footprint.
+camera action would.
 
 ## Relay
 
@@ -424,7 +412,9 @@ listener and has no sensors, streams or effects. A replay in a scene must keep
 ## Addressing
 
 A stream is served at `rtsp://<host>:<camera.port>/<path>`. The default path is
-`<camera-id>/<stream-name>`, for example `rtsp://host:8554/gate/main`.
+`<camera-id>/<stream-name>`, for example `rtsp://host:8554/gate/main`. Server
+authentication (`server.auth`) applies to every stream, except the streams of a
+camera with its own credentials.
 
 **Credentials** (capability `camera-credentials`). A camera with `auth` is
 read with its own username and password, like a device with its own login;
@@ -444,8 +434,8 @@ reconnect with the new ones; removing `auth` disconnects nobody.
 Paths are relative to `/api/v2`. Authentication, `ETag` / `If-Match` revisions
 (`428` when missing, `412` when stale), `Idempotency-Key`, `202` operations,
 the error envelope and authenticated SSE work as in
-[v1](control-api.md#rest-contract). `/api/v1` keeps working during the
-transition; [Changes from v1](#changes-from-v1) lists what differs.
+[v1](control-api.md#rest-contract). `/api/v1` keeps working next to v2;
+[Changes from v1](#changes-from-v1) lists what differs.
 
 **Discovery.** An engine that serves v2 also reports `api_versions: [1, 2]` in
 `GET /api/v1/status`. Clients read it there instead of probing `/api/v2`; an
@@ -469,6 +459,36 @@ engine without the field serves v1 only.
 | `POST /diagnostics/doctor`, `/diagnostics/probe` | Probe accepts `{"source":…}` or `{"camera":id,"sensor":id}` |
 | `GET /assets`, `POST /assets/probe` | Files under configured media roots (capability `assets`; see [Assets](#assets)) |
 
+### Compatibility
+
+`/api/v2` and the `version: 2` file format are stable from 0.8.0. Within v2,
+releases only **add**:
+
+- endpoints, query flags, and optional request and file fields whose default
+  keeps today's behaviour;
+- response fields, event types, and values of `status`, `effect`, `kind` and
+  other enumerations;
+- error codes, admission reason codes and capabilities.
+
+Removing or renaming a field, changing its type, meaning or default, or making
+an optional field required needs a new API version, served next to v2 so that
+clients can move at their own pace.
+
+Clients stay compatible by following four rules:
+
+1. **Ignore what you do not know:** unknown response fields and event types;
+   treat an unknown `status` as `unknown`, and an unknown error code by its HTTP
+   status.
+2. **Check `capabilities`** in `GET /status` before offering a feature, instead
+   of probing for `404`.
+3. **Edit with `PATCH`**, or `PUT` a representation read from `GET` and changed
+   in place. `PUT` replaces the whole camera: a client that rebuilds a camera
+   from its own model drops the fields that model does not know, including
+   fields added by a later release.
+4. **Send back what you read** as described in
+   [Writing back what you read](#impact-and-confirmation): read-only fields are
+   ignored, so a round trip never fails because of them.
+
 ### Changes from v1
 
 Everything not listed here behaves as in v1.
@@ -481,7 +501,7 @@ Everything not listed here behaves as in v1.
 | Disruptive camera changes refused with `409 full_apply_required`; the client re-plans through `/config/plan` and `/config/apply` | `409 disruption_required` with the plan in `error.details.plan`; repeat the request with the `allow_disruption=true` query flag |
 | Camera changes have no dry run | `dry_run=true` query flag |
 | `allow_disruption` in the body of `/config/apply` and `/engine/actions`, `409 disruption_not_acknowledged` without it | Unchanged; the query flag applies only to camera and scene changes |
-| `409 group_action_required` | `409 scene_action_required` |
+| `409 group_action_required` | None: a camera action on a scene member acts on that camera alone |
 | `422 invalid_config`, `422 invalid_camera` | `422 validation_failed`, with `details.errors` |
 | `404 sync_group_not_found` | `404 scene_not_found` |
 | `422 media_preflight_failed`, one generic message | `422 admission_failed`, with per-source reason codes |
@@ -554,7 +574,7 @@ scenes) accepts two query flags:
 A change is **disruptive** when it restarts anything other than the cameras it
 creates, edits or removes: another camera, a scene, a media server, or a replay.
 
-The plan reports the real footprint. With capability `scoped-apply`, a changed
+The plan reports the real footprint. A changed
 camera restarts alone; a clock that a camera joins, leaves or changes on
 re-forms, restarting all its members behind one barrier on a new epoch, and
 its replays with them; a changed replay restarts alone, and joins or leaves a
@@ -564,9 +584,7 @@ sensor outside a clock restarts the sensor's other streams with it (capability
 `shared-pipeline`), which is not disruptive: they belong to the edited camera.
 So editing a camera
 with its own clock is not disruptive, while forming a scene, or changing one of
-its members, is: the other members restart with it. Without `scoped-apply`, a
-change that touches a clock restarts the whole engine, as in v1, and the plan
-lists every camera, server and replay.
+its members, is: the other members restart with it.
 
 Changing a camera's `auth` alone is an `update` that restarts nothing (see
 [Addressing](#addressing)); in v1-shaped plans the camera's streams are listed
@@ -581,6 +599,7 @@ from `GET /scenes/{id}` when asking for confirmation.
   "plan_id": "c1f…",
   "base_revision": "rev-41",
   "disruptive": true,
+  "reasons": ["scene entrance re-forms"],
   "cameras": [
     {"id": "gate", "effect": "restart"},
     {"id": "door", "effect": "restart", "reason": "scene entrance re-forms"}
@@ -624,6 +643,7 @@ keep.
   "enabled": true,
   "port": 8554,
   "auth": {"username": "operator"},
+  "sync_sensors": true,
   "scene": "entrance",
   "clock": "scene",
   "sensors": [
@@ -672,6 +692,7 @@ Camera `status` is derived from its streams, first match wins:
 {
   "id": "entrance",
   "cameras": ["gate", "door"],
+  "replays": [],
   "state": {
     "status": "running",
     "epoch_ns": 1764470000000000000,
@@ -692,33 +713,64 @@ Scene `status`, first match wins: `dormant` (fewer than two enabled members),
 `forming` (no epoch yet), `running` (every member running or stopped on
 request), otherwise `rejoining`.
 
+```json
+{
+  "id": "cam1-capture",
+  "path": "cam1-capture",
+  "port": 8600,
+  "enabled": true,
+  "source": "captures/cam1.pcapng",
+  "loop": true,
+  "speed": 1.0,
+  "scene": null,
+  "url": "rtsp://host:8600/cam1-capture",
+  "state": {"status": "running", "restarts": 0}
+}
+```
+
+A replay's `scene`, `url` and `state` are read-only; replay `status` takes the
+stream values.
+
 ### Errors
+
+Errors use the v1 envelope: `{"error": {"code", "message", "request_id",
+"details"}}`. Clients act on `code` and treat an unknown code by its HTTP
+status (see [Compatibility](#compatibility)).
 
 | HTTP | Code | When |
 | --- | --- | --- |
-| 404 | `camera_not_found`, `scene_not_found`, `replay_not_found` | Unknown ID |
+| 400 | `invalid_event_cursor` | Malformed `Last-Event-ID` |
+| 401 / 403 | `unauthorized` / `host_forbidden`, `origin_forbidden` | Missing or wrong token; unexpected `Host` or `Origin` |
+| 404 | `camera_not_found`, `scene_not_found`, `replay_not_found`, `sensor_not_found` | Unknown ID |
+| 404 | `operation_not_found`, `plan_not_found` | Unknown or expired operation or plan |
 | 404 | `asset_root_not_found`, `asset_not_found` | Unknown media root; missing asset, or one outside its root |
-| 422 | `invalid_asset_path`, `unsupported_asset` | Malformed asset path; probing anything but a video file |
-| 422 / 429 | `probe_failed` / `diagnostics_busy` | The file cannot be probed; all probe workers are busy |
-| 409 | `disruption_required` | Disruptive plan without `allow_disruption=true` |
-| 409 | `scene_action_required` | Per-camera action on a scene member, on an engine without `camera-rejoin` |
+| 409 | `disruption_required` | Disruptive camera or scene change without `allow_disruption=true` |
+| 409 | `disruption_not_acknowledged` | Disruptive `/config/apply` or engine action without `allow_disruption: true` in the body |
 | 409 | `path_in_use`, `listener_unavailable`, `id_in_use` | Address or ID conflict |
-| 409 | `config_version_mismatch` | v1 `/config/plan` given a v1 document while the file is v2 |
+| 409 | `config_version_mismatch` | A camera or scene change on a v1 file; a v1 document planned while the file is v2 |
+| 409 | `reload_required`, `plan_stale` | The file changed outside the API, or since the plan; plan again |
+| 409 | `restart_required` | The change touches settings only a new `vcam run` applies (`details.reasons`) |
+| 409 | `preview_required`, `ephemeral_config` | `/config/reload` without `preview`; an engine started without a configuration file |
+| 409 | `camera_disabled`, `engine_stopped` | Action on a disabled camera or scene, or while the engine is stopped |
+| 409 | `event_cursor_expired`, `event_cursor_wrong_instance`, `log_cursor_expired` | Resume point no longer kept, or from another engine; refetch |
 | 412 / 428 | `revision_mismatch` / `precondition_required` | Stale or missing `If-Match` |
 | 422 / 409 | `idempotency_key_reused` / `idempotency_key_expired` | `Idempotency-Key` sent with a different request; its operation is no longer kept |
-| 429 | `admission_busy` | All configuration admission workers are busy |
+| 422 | `invalid_request`, `invalid_action`, `invalid_display_host` | Malformed body, unknown action, bad `host` query |
 | 422 | `validation_failed` | `details.errors: [{path, code, message}]` |
 | 422 | `redacted_input` | A submitted value contains `[REDACTED]` |
 | 422 | `admission_failed` | `details.reasons: [{camera, sensor, stream, code, message}]`, or `{replay, code, message}` for a replay |
+| 422 | `invalid_asset_path`, `unsupported_asset`, `probe_failed` | Malformed asset path; probing anything but a video file or capture; the file cannot be probed |
+| 429 | `admission_busy`, `diagnostics_busy`, `busy`, `too_many_subscribers` | All admission or probe workers, the command queue, or event subscriptions are busy; retry later |
+| 500 | `config_unreadable` | The configuration file cannot be read |
 | 501 | `capability_unavailable` | Feature not offered by this engine |
-| 503 | `engine_starting` | Before the first supervisor snapshot |
+| 503 | `engine_starting`, `shutting_down`, `cancelled` | Before the first snapshot; the engine is stopping; an operation cancelled by shutdown |
 
 Admission reason codes: `unreadable_source`, `video_track_count`, `not_h264`,
 `not_avcc`, `missing_timestamps`, `variable_frame_rate`, `fps_out_of_range`,
 `not_starting_at_zero`, `irregular_dts`, `unsupported_reordering`,
 `not_idr_start`, `open_gop`, `idr_interval_too_long`, `source_too_large`,
 `clock_too_large`, `fps_mismatch`, `frame_count_mismatch`, `source_changed`,
-`loop_period_mismatch`, `loop_too_short`, `replay_not_looping`, `render_failed`.
+`loop_period_mismatch`, `loop_too_short`, `render_failed`.
 Messages never contain credentials.
 
 ### Events
@@ -740,7 +792,7 @@ feature whose capability is missing; they do not probe for `404`.
 | Capability | Feature |
 | --- | --- |
 | `cameras` | v2 cameras, sensors and streams |
-| `v2-writes` | `POST`, `PUT`, `PATCH`, `DELETE` and actions on `/api/v2` resources (phase 1c); without it `/api/v2` is read-only |
+| `v2-writes` | `POST`, `PUT`, `PATCH`, `DELETE` and actions on `/api/v2` resources |
 | `scenes` | Scene resources |
 | `scene-actions` | Scene actions, and actions on cameras with their own clock, without restarting anything else |
 | `camera-rejoin` | Per-camera actions on scene members |
@@ -753,10 +805,10 @@ feature whose capability is missing; they do not probe for `404`.
 | `camera-credentials` | Per-camera `auth`, changed without restarting streams |
 | `network-faults`, `recordings`, `metrics` | Reserved for later phases |
 
-An engine without `sync-transcode` (before phase 4) rejects a transcoded stream
-or effect on a clock as `422 validation_failed`. An engine without
-`assets` or `replay-scenes` (before phase 3) does not route `/assets` (`404`)
-and answers a scene with replays with `501 capability_unavailable`.
+Every capability above except the reserved ones and `camera-credentials` is
+offered from 0.8.0, the first release with `/api/v2`; `camera-credentials`
+comes in the release after it. A feature added later comes with a new
+capability; a client hides it on engines that do not list it.
 
 ## Migration from v1
 
@@ -780,11 +832,12 @@ free, otherwise `<name>-<port>`, otherwise that value with `-2`, `-3` and so
 on. A camera or replay that moves to a fallback ID keeps its URL through its
 `path`.
 
-During the transition `/api/v1` serves a camera only if it has one sensor, one
-stream without `source`, and a single-segment path that is a valid v1 name;
-that path is its v1 `name`. Other cameras are omitted from v1 listings, and v1
-mutations never change them. `/api/v1/sync-groups` lists each active scene as a
-group named by the scene ID, with only its v1-visible members.
+On a v2 file, `/api/v1` lists every stream as a v1 camera named by its path;
+its per-camera routes cannot address a multi-segment path, so use `/api/v2`
+for those. `/api/v1/sync-groups` lists every running clock: a scene under its
+scene ID and a camera clock under its camera ID. v1 camera changes and
+`vcam add` refuse to edit a v2 file with `409 config_version_mismatch`; change
+it through `/api/v2` or edit it and reload.
 
 While the configuration file is v2, v1 `/config/plan` accepts only v2
 documents and rejects a v1 document with `409 config_version_mismatch`. A v1
@@ -793,102 +846,29 @@ remove them.
 
 ## Phases
 
-1. **Model and API**, in four pull requests:
-   - **1a. Model and read-only API.** v2 loader and validation, `vcam config
-     migrate`, `api_versions` in `/api/v1/status`, and read-only `/api/v2`
-     (`status`, `cameras`, `scenes`, `replays`, `urls`). While the file is v2,
-     v1 camera changes and `vcam add` refuse to edit it with
-     `409 config_version_mismatch`; edit the file and reload instead. Clients
-     can build against v2 from here.
-   - **1b. Camera clocks.** Every stream runs as its own publisher at its own
-     path, so cameras can have several sensors and streams and default
-     `<camera>/<stream>` paths. A camera clock or an active scene is one sync
-     group. Pre-encoded renditions, upstream renditions and
-     `sync_sensors: false` work. Scene `fps` and `frame_count`, stream
-     `last_error`, and `/api/v2/events` are filled in.
-   - **1c. Writes.** Camera and scene changes with `dry_run` and
-     `allow_disruption`, v2 plans (`/config/plan`, `/config/reload`), admission
-     reason codes, camera actions on cameras without a clock, the v1 endpoints
-     listed as "As v1", and `PUT` in the control API's CORS methods (capability
-     `v2-writes`). Plans report the engine-wide footprint of clock changes until
-     `scoped-apply`. `GET /config` returns the declared v2 document; CLI
-     overrides appear in `provenance.overridden`.
-   - **1d. Per-clock restart** (capability `scene-actions`). `POST
-     /scenes/{id}/actions` and camera actions on cameras with their own clock
-     stop, start or restart that clock alone, on a new epoch; a stopped clock
-     stays stopped until started.
-2. **Scoped apply, rejoin and the shared sensor pipeline**, in three pull
-   requests:
-   - **2a. Scoped apply** (capability `scoped-apply`). A change restarts only
-     what it affects: changed cameras, the clocks they are on, and changed
-     replays. Server and ingest settings still restart the engine. v1 plans
-     report `engine_restart`, `reformed_sync_groups`, `restarted` and
-     `replays`; `reset_sync_groups` and `restart_replays` list only what
-     restarts.
-   - **2b. Rejoin** (capability `camera-rejoin`). Camera actions on scene
-     members stop that camera alone or rejoin it on the scene's running epoch
-     at its next IDR; a stopped member stays stopped until started. A scene
-     with members stopped on request reports `running`.
-   - **2c. Shared sensor pipeline** (capability `shared-pipeline`). The
-     streams of a sensor outside a clock run as one ffmpeg with one output
-     per stream: one read, one decode and one upstream session. In
-     back-to-back runs on an M5 Pro, a 1080p25 sensor with a copy main and two
-     transcoded streams used 12–38 % less CPU and about half the memory (one
-     ffmpeg of 160–200 MB instead of three totalling 340–420 MB), from a file
-     or a live source, and a live sensor opened one upstream session instead
-     of three.
-     Clocked streams already cost little (about 0.5 % of a core each) and stay
-     as they are. A malformed key in the YAML file is reported as invalid
-     YAML instead of a traceback.
+The model shipped in 0.8.0 in four phases; the capability that marks each
+feature is in parentheses.
 
-   A live test runs 2a, 2b and 2c in one engine: a scene and a camera with a
-   shared sensor. Editing or stopping the shared camera leaves the scene on its
-   epoch, a scene member leaving and rejoining leaves the shared ffmpeg
-   running, and re-forming the scene leaves the shared camera playing; each
-   plan names only what it restarts.
-3. **Assets and scene replays**, in two pull requests:
-   - **3a. Assets** (capability `assets`). `control.media_roots`, `GET /assets`
-     to list roots and one directory at a time, and `POST /assets/probe` for
-     one video file, including whether it can play on a clock. Each listed
-     file carries the `source` value to use, so cameras keep plain paths.
-     Roots apply without a restart. Captures are listed, not probed.
-   - **3b. Scene replays** (capability `replay-scenes`). Replays on a shared
-     scene timeline that late readers join at a keyframe (also `vcam replay
-     --shared-timeline` for a standalone replay), anchored to the scene's
-     camera clock and loop length; admission checks that members loop at one
-     length; `POST /assets/probe` describes captures too.
-4. **Synchronized transcoding** (capability `sync-transcode`). Transcoded
-   renditions and effects on synchronized sensors play from renders made once
-   and cached; admission renders before a change applies. Rendering off the
-   request path, with progress in status and events, can follow if long clips
-   need it.
-5. **Device features.**
-   - **5a. Per-camera credentials** (capability `camera-credentials`). A
-     camera's `auth` replaces `server.auth` for its streams through
-     path-scoped MediaMTX reader permissions, changed through the MediaMTX API
-     without restarting publishers.
-   - Proposed next: ONVIF identity, network faults, recordings.
+1. **Model and API.** `version: 2` files, `vcam config migrate`, `/api/v2`
+   reads and writes with plans and admission reason codes (`cameras`,
+   `scenes`, `v2-writes`, `config-plan`), camera clocks with pre-encoded and
+   upstream renditions, and actions on one clock (`scene-actions`).
+2. **Scoped apply, rejoin and the shared sensor pipeline.** Changes restart
+   only what they affect (`scoped-apply`); one scene member stops or rejoins
+   the running epoch (`camera-rejoin`); the streams of a sensor outside a
+   clock share one ffmpeg and one upstream session (`shared-pipeline`).
+3. **Assets and scene replays.** Media roots with listing and probe
+   (`assets`); capture replays on a scene's shared timeline (`replay-scenes`).
+4. **Synchronized transcoding.** Transcoded renditions and effects on a clock,
+   rendered once and cached (`sync-transcode`).
 
-**Runtime findings (v0.7.0).** These back the phase split above:
+**5. Device features**, as additions under new capabilities:
 
-- *Camera clocks fit the existing engine.* A `SyncGroup` is a list of
-  `(member, source, publish URL)` entries with one epoch, one start barrier
-  and one rate/frame-count check (`compatible_sources`). A camera clock is a
-  group whose members are the camera's copy streams; a scene is one group with
-  the members of all its cameras. Members are keyed by camera name today, which
-  is why v1 requires synchronized camera names to be unique across ports; v2
-  keys them by stream.
-- *Per-clock restart is missing but contained.* Granular apply already adds
-  and removes MediaMTX paths one camera at a time, and a `SyncGroup` starts and
-  stops independently of the rest of the engine. What is missing: a
-  synchronized camera cannot be added granularly (`_add_camera` builds its
-  runtime without group members), and `plan_changes` marks every sync change
-  as disruptive. A group start blocks the command queue for its barrier
-  (up to 15 s, plus a 1 s epoch lead).
-- *Rejoin already exists for failures.* A failed member restarts at the group's
-  current epoch and skips to the next IDR. Exposing it as a per-camera action
-  needs a held state for members, which v0.7.0 has only for independent
-  publishers; this does not depend on synchronized transcoding.
+- **5a. Per-camera credentials** (`camera-credentials`), in the release after
+  0.8.0. A camera's `auth` replaces `server.auth` for its streams through
+  path-scoped MediaMTX reader permissions, changed in place without restarting
+  publishers.
+- Planned: recordings, network faults and ONVIF identity.
 
 ## Open questions
 

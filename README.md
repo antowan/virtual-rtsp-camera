@@ -18,11 +18,12 @@ looping files or forwarding live video without re-encoding, so video
 analytics pipelines — NVIDIA DeepStream, Frigate, or any RTSP-based CCTV/NVR software —
 can be developed and tested without physical IP cameras.
 
-For coordinated multi-view scenes, opt in to
-[synchronized H.264 copy playback](docs/synchronized-playback.md) with `sync_group`
-in your camera configuration. Compatible group members share a monotonic scene
-clock across loops and rejoin the current scene after an isolated publisher
-failure. Independent cameras remain the default.
+For devices with several streams, such as main and sub, and for cameras that
+must stay in step, use a [version 2 configuration](#devices-and-scenes-camera-model-v2):
+a camera keeps its streams frame-locked, and a scene shares one clock across
+cameras and capture replays, rejoining a member after an isolated failure.
+Version 1 files, with [`sync_group`](docs/synchronized-playback.md), keep working,
+and independent cameras remain the default.
 
 ```bash
 # no clip handy? generate a few throwaway samples first:
@@ -165,6 +166,34 @@ cameras:
 Full reference: [docs/configuration.md](docs/configuration.md) — ports, auth, health
 file, `start_offset`, legacy manifests, and the MediaMTX binary resolution order.
 
+### Devices and scenes (camera model v2)
+
+A `version: 2` file describes cameras the way IP cameras work: a camera has
+sensors (its video inputs) and streams (the renditions it publishes), and a
+scene keeps cameras that filmed the same place in step.
+
+```yaml
+version: 2
+cameras:
+  - id: gate
+    sensors: [{id: visible, source: videos/gate.mp4}]
+    streams:
+      - {name: main, sensor: visible}     # rtsp://127.0.0.1:8554/gate/main
+      - {name: sub, sensor: visible, mode: transcode, video: {resolution: 640x360}}
+  - id: door
+    sensors: [{id: cam, source: videos/door.mp4}]
+    streams: [{name: main, sensor: cam}]  # rtsp://127.0.0.1:8554/door/main
+scenes:
+  - {id: entrance, cameras: [gate, door]}
+```
+
+```bash
+uv run vcam config migrate --dry-run   # preview a v1 file as version 2; URLs stay the same
+```
+
+With `--control`, the engine also serves `/api/v2`, a stable API for cameras,
+scenes, replays and media assets. See [Camera model v2](docs/camera-model.md).
+
 ### Control cameras while they stream
 
 ```bash
@@ -209,7 +238,7 @@ for authentication, timeout and synthetic-publisher verification.
 | [Synchronized playback](docs/synchronized-playback.md) | opt-in `vcam run` shared scene groups, compatible assets, isolated recovery and Docker usage |
 | [Shared-clock experiment](docs/sync-prototype.md) | original synthetic feasibility harness and diagnostic measurements |
 | [Control API](docs/control-api.md) | opt-in `vcam run --control`: add, edit, start/stop cameras on a running engine without touching other streams |
-| [Camera model v2](docs/camera-model.md) | preview: cameras with sensors and streams, scenes, `/api/v2` and migration from v1 |
+| [Camera model v2](docs/camera-model.md) | `version: 2` files: cameras with sensors and streams, scenes, the stable `/api/v2` and its compatibility rules, migration from v1 |
 | [Running as a service](docs/service.md) | systemd (Linux) and launchd (macOS) installation |
 | [Docker](docs/docker.md) | image details, compose, multi-arch builds, aarch64/Jetson |
 | [Cheat sheet](CHEATSHEET.md) | one-page command map |
