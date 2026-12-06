@@ -124,7 +124,8 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     (`frozen`, `stutter`, `flaky`) are still refused.
   - Renders are cached in the vcam cache directory and shared by streams with
     the same settings. A render unused for 30 days is deleted after the next
-    new render.
+    new render. In Docker, a named volume on `/home/vcam/.cache/vcam/renders`
+    keeps them across containers ([Docker](docs/docker.md#keeping-renders)).
   - A change is rendered before anything restarts. A failed render is
     rejected as `render_failed`, and a filter that drops frames as
     `frame_count_mismatch`, naming the stream.
@@ -147,6 +148,14 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   restarts or stops the sensor's other streams.
 - Waiting for an operation polls every 0.2 s at first, then backs off to once a
   second.
+- The Docker image runs on Python 3.14 instead of 3.12.
+- The `sync` and `prototype` extras use PyAV 18.1 (previously 17.1). The other
+  locked dependencies are updated to their latest releases.
+
+### Removed
+
+- Support for Python 3.10, which reached end of life on 1 October 2026.
+  vcam now requires Python 3.11 or later and is tested on 3.11 through 3.15.
 
 ### Fixed
 
@@ -156,6 +165,12 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   server as `unknown` and then reports them again. Only a publisher that was
   replaced is `unknown` until MediaMTX is read again; the others keep their
   state and send no event.
+
+### Security
+
+- Update the default MediaMTX download from `v1.21.4` to `v1.22.1`. It applies
+  legacy path credentials to the matched path, so a catch-all path cannot
+  override a more specific one, and rejects credentials in RTSP redirect URLs.
 
 ## [0.7.0] - 2026-11-25
 

@@ -3,7 +3,7 @@ name = "vcam"
 version = "0.8.0"
 description = "Virtual RTSP camera CLI: serve looping video files as multiplexed RTSP feeds"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = { text = "MIT" }
 dependencies = [
     "typer>=0.29.1",
@@ -18,9 +18,9 @@ dependencies = [
 # never touch a capture file do not pay for ~12 MB of scapy.
 replay = ["scapy>=2.8.0"]
 # Standalone synchronization experiments only; not used by `vcam run`.
-prototype = ["av>=17.1.0,<18", "numpy>=1.26"]
+prototype = ["av>=18.1.1,<19", "numpy>=1.26"]
 # Opt-in shared-clock H.264 publishers; independent cameras do not import PyAV.
-sync = ["av>=17.1.0,<18"]
+sync = ["av>=18.1.1,<19"]
 control = [
     "fastapi>=0.162.5",
     "uvicorn>=0.54.0",
@@ -36,21 +36,23 @@ dev = [
     "ruff>=0.17.6",
     "mypy>=2.4.1",
     "types-pyyaml>=6.0.12.20261122",
-    "httpx>=0.29.0",
+    "httpx2>=2.18.0",
 ]
 
 [tool.ruff]
-target-version = "py310"
+target-version = "py311"
 line-length = 100
 src = ["src", "tests"]
 
 [tool.ruff.lint]
-# E/F: pyflakes + pycodestyle. I: import order. UP: keep us on the 3.10 floor
+# E/F: pyflakes + pycodestyle. I: import order. UP: keep us on the 3.11 floor
 # rather than 3.8 habits. B: bugbear. SIM: obvious simplifications.
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 # The prose in docstrings and comments uses real typographic dashes on purpose;
-# RUF00x would have us flatten them into hyphens.
-ignore = ["RUF001", "RUF002", "RUF003"]
+# RUF00x would have us flatten them into hyphens. UP042 would turn the
+# (str, Enum) classes into StrEnum, which changes what str() and f-strings
+# print for their members, so that stays a deliberate change of its own.
+ignore = ["RUF001", "RUF002", "RUF003", "UP042"]
 
 [tool.ruff.lint.per-file-ignores]
 # Typer reads defaults off the signature, so its option objects are call
@@ -58,7 +60,7 @@ ignore = ["RUF001", "RUF002", "RUF003"]
 "src/vcam/cli.py" = ["B008"]
 
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.11"
 files = ["src/vcam"]
 ignore_missing_imports = true
 warn_unused_ignores = true
