@@ -179,7 +179,7 @@ offset or audio. A member that transcodes or has a pixel effect is rendered once
 into a cached clip that keeps its frame rate and frame count. Configuration is
 validated again after CLI overrides. See [Synchronized playback](synchronized-playback.md)
 for asset admission, recovery, health reporting and examples. In a
-[version 2 file](#version-2-files-preview), scenes replace `sync_group`.
+[version 2 file](#version-2-files), scenes replace `sync_group`.
 
 `start_offset` is applied **once, at startup**: the camera skips into the file, and every
 later loop replays the file from the beginning. The feed therefore stays permanently
@@ -264,7 +264,7 @@ If a change is saved but a camera fails to start, the command says so; fix the
 cause and retry with `vcam config reload --apply` or `vcam camera start NAME`.
 A camera held with `vcam camera stop` stays stopped across `vcam engine restart`.
 
-## Version 2 files (preview)
+## Version 2 files
 
 A file that starts with `version: 2` uses the [camera model v2](camera-model.md):
 cameras with sensors and streams, scenes instead of `sync_group`, and replays
@@ -282,10 +282,10 @@ carried over.
 Each stream runs as its own publisher at its path, `<camera>/<stream>` unless
 it sets `path:`. A file camera with more than one source (sensors or
 pre-encoded renditions) runs them on one clock, and an active scene puts all
-its cameras on one clock. Streams on a clock publish their file unchanged: no
-transcoding, effects, audio or start offset. Use a pre-encoded rendition for a
-frame-locked sub stream, or set `sync_sensors: false` to run every stream on its
-own. A camera with one source can mix copy and transcoded streams; they are not
+its cameras on one clock. Streams on a clock play their file, or a render of it
+made once when they transcode or carry effects; they cannot use audio or a
+start offset. A pre-encoded rendition gives a frame-locked sub stream without
+rendering; set `sync_sensors: false` to run every stream on its own. A camera with one source can mix copy and transcoded streams; they are not
 frame-locked.
 
 An active scene can also list capture replays, which play its shared timeline.

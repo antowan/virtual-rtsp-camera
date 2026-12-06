@@ -133,7 +133,7 @@ to `/api/v1`.
 | `GET /operations/{id}`, `/logs`, `/events` | Poll completion, get recent backend logs, or subscribe to authenticated `text/event-stream` updates. |
 | `POST /diagnostics/doctor`, `/diagnostics/probe` | Read-only backend capability check or bounded source inspection. Probe accepts `{"source":"clip.mp4"}` or `{"camera":{"port":8554,"name":"lobby"}}`. No caller-chosen executable or installation. |
 
-**API v2 (preview).** `GET /api/v1/status` lists `api_versions`. When it
+**API v2.** `GET /api/v1/status` lists `api_versions`. When it
 includes `2`, `/api/v2` serves the [camera model v2](camera-model.md#control-api-v2)
 for v1 and v2 files alike: `cameras`, `scenes`, `replays`, `urls`, `config`,
 `operations`, `logs`, `diagnostics` and `events`. With capability `v2-writes` it
@@ -291,7 +291,7 @@ stdout as it arrives, including when piped. Use `--since <id>` to resume.
 Browser playback of RTSP is **not** enabled by the control API.
 
 Clients must not infer devices or stream groupings from camera names. The
-[camera model v2](camera-model.md) preview adds cameras with sensors and
+[camera model v2](camera-model.md) adds cameras with sensors and
 streams, scenes, and `/api/v2`; until `GET /api/v1/status` lists `2` in
 `api_versions`, treat each v1 camera as one device with one stream.
 

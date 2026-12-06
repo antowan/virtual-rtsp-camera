@@ -6,7 +6,7 @@ independent FFmpeg cameras and capture replays remain unchanged.
 
 A `sync_group` aligns separate cameras, for example several viewpoints of one
 scene. It is not a way to group streams of one device. In a `version: 2`
-file ([camera model v2](camera-model.md), a preview) it is a scene, which can
+file ([camera model v2](camera-model.md)) it is a scene, which can
 also hold capture replays, and camera-level clocks keep the sensors and
 streams of one multi-sensor device frame-locked.
 
