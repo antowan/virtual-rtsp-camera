@@ -238,9 +238,12 @@ for the server, credentials and REST contract. The YAML stays the source of
 truth: granular camera changes (`vcam camera add|edit|remove|enable|disable`) are
 written back with comments preserved and applied to that camera only — other
 publishers and their readers keep running. `vcam camera start|stop|restart` and
-`vcam engine …` are runtime-only. Changes to `server`, `ingest`, `replays` or
-`sync_group` members restart every stream, so they go through an explicit
-`vcam config plan FILE` / `vcam config apply FILE --allow-disruption`.
+`vcam engine …` are runtime-only. Changes to `server` or `ingest` restart every
+stream. A change to a `sync_group` member, or to who belongs to the group,
+re-forms that group only: all of its members restart together on a new epoch
+and other streams keep running. A changed replay restarts on its own, or with
+its group. A change that restarts streams you did not edit goes through an
+explicit `vcam config plan FILE` / `vcam config apply FILE --allow-disruption`.
 Hand edits are never picked up on their own: `vcam config reload` previews them
 and `--apply` applies them.
 

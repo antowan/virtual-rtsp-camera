@@ -729,3 +729,85 @@ def test_an_idempotency_key_never_outlives_its_operation(tmp_path, monkeypatch) 
         owner.engine_action("start", allow_disruption=False, idempotency_key="k1")
     assert (same.value.status, same.value.code) == (409, "idempotency_key_expired")
     assert owner.supervisor.commands.qsize() == 3
+
+
+def test_v2_engine_actions_need_acknowledgement_and_replay_by_key(tmp_path, monkeypatch) -> None:
+    owner = _owner(tmp_path, monkeypatch, ENABLED)
+    with _client(owner) as client:
+        refused = client.post("engine/actions", json={"action": "stop"})
+        assert refused.status_code == 409, refused.json()
+        assert refused.json()["error"]["code"] == "disruption_not_acknowledged"
+        assert client.post("engine/actions", json={"action": "pause"}).status_code == 422
+        assert owner.supervisor.commands.empty()
+
+        body = {"action": "stop", "allow_disruption": True}
+        first = client.post("engine/actions", json=body, headers={"Idempotency-Key": "stop-1"})
+        again = client.post("engine/actions", json=body, headers={"Idempotency-Key": "stop-1"})
+        assert again.json()["id"] == first.json()["id"]
+        operation = _applied(owner, client, first)
+        assert operation["kind"].endswith("stop"), operation
+        assert owner.supervisor.engine_state == "stopped"
+
+
+def test_v2_doctor_reports_the_engine_tools(tmp_path, monkeypatch) -> None:
+    owner = _owner(tmp_path, monkeypatch, ENABLED)
+    seen = []
+
+    def doctor(ffmpeg, ffprobe, mediamtx_binary):
+        seen.append((ffmpeg, ffprobe))
+        return {"tools": {"ffmpeg": True, "ffprobe": True, "mediamtx": False}}
+
+    monkeypatch.setattr("vcam.diagnostics.doctor", doctor)
+    with _client(owner) as client:
+        response = client.post("diagnostics/doctor")
+        assert response.status_code == 200, response.json()
+        assert response.json()["tools"]["mediamtx"] is False
+    assert seen == [(owner.supervisor.ffmpeg, owner.supervisor.ffprobe)]
+
+
+def test_v2_probe_takes_a_source_or_a_camera_sensor(tmp_path, monkeypatch) -> None:
+    from vcam.errors import ProbeError
+
+    owner = _owner(tmp_path, monkeypatch, ENABLED)
+    requested: list[Path] = []
+
+    def probe(path, ffprobe, timeout):
+        if path.name == "broken.mp4":
+            raise ProbeError("no video stream")
+        requested.append(path)
+        return MediaInfo(path=path, codec="h264")
+
+    monkeypatch.setattr("vcam.diagnostics.probe", probe)
+    for name in ("front.mp4", "side.mp4", "broken.mp4"):
+        (tmp_path / name).touch()
+    with _client(owner) as client:
+
+        def post(body: dict):
+            return client.post("diagnostics/probe", json=body)
+
+        by_source = post({"source": "front.mp4"})
+        assert by_source.status_code == 200, by_source.json()
+        assert by_source.json()["codec"] == "h264" and "path" not in by_source.json()
+        assert post({"camera": "side", "sensor": "cam"}).status_code == 200
+        assert requested == [tmp_path / "front.mp4", tmp_path / "side.mp4"]
+
+        for body, status, code in (
+            ({"camera": "nope", "sensor": "cam"}, 404, "camera_not_found"),
+            ({"camera": "side", "sensor": "nope"}, 404, "sensor_not_found"),
+            ({"source": "broken.mp4"}, 422, "probe_failed"),
+            ({"source": "front.mp4", "ffprobe": "other"}, 422, None),
+        ):
+            response = post(body)
+            assert response.status_code == status, (body, response.json())
+            if code:
+                assert response.json()["error"]["code"] == code
+
+        # Probes share two workers; a third concurrent probe is refused, not queued.
+        assert owner.media_slots.acquire(blocking=False)
+        assert owner.media_slots.acquire(blocking=False)
+        try:
+            busy = post({"source": "front.mp4"})
+            assert busy.status_code == 429 and busy.json()["error"]["code"] == "diagnostics_busy"
+        finally:
+            owner.media_slots.release()
+            owner.media_slots.release()

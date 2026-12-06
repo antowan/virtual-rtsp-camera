@@ -111,6 +111,26 @@ in `control.allowed_hosts`, and provision the control token separately.
 Opening a LAN-facing host port is a separate operator decision. Do not publish
 the private MediaMTX API as a substitute.
 
+## Keeping renders
+
+A stream on a clock that transcodes or has effects is rendered once at start,
+into `/home/vcam/.cache/vcam/renders` inside the container. With `--rm` and no
+volume, a new container renders again. To keep renders, mount a named volume
+on that directory only:
+
+```bash
+docker run --rm -p 8554:8554 \
+  -v vcam-renders:/home/vcam/.cache/vcam/renders \
+  -v "$PWD/cameras.yaml:/vcam/cameras.yaml:ro" \
+  -v "$PWD/videos:/vcam/videos:ro" \
+  konekuto/vcam:0.8.0 run --config /vcam/cameras.yaml
+```
+
+Do not mount the whole `/home/vcam/.cache/vcam`: it also holds the MediaMTX
+binary fetched at build time, which the container needs offline. A host
+directory works too if user 1000 (`vcam`) can write to it. A render unused for
+30 days is deleted after the next new render.
+
 ## aarch64 deployment
 
 On aarch64 the CLI downloads the `linux_arm64` MediaMTX build automatically. Prefer a
