@@ -2,7 +2,8 @@
 
 > **Status: preview. Phases 1 to 4 shipped in 0.8.0 (scoped apply, rejoin,
 > shared sensor pipeline, assets, scene replays, transcoding on clocks);
-> phase 5 (device features) is proposed.**
+> phase 5 (device features) is in progress: per-camera credentials are
+> implemented, the rest is proposed.**
 > The engine serves `version: 2` files,
 > including cameras with several sensors and streams, camera clocks and
 > pre-encoded renditions. `vcam config migrate` converts v1 files. `/api/v2`
@@ -336,6 +337,7 @@ cameras:
       - {name: main-ir, sensor: thermal}
 
   - id: door
+    auth: {username: operator, password: door-pass}   # readers log in like on the device
     sensors: [{id: cam, source: media/door.mp4}]
     streams: [{name: main, sensor: cam}]
 
@@ -371,6 +373,7 @@ replays:
 | `name` | `id` | Display name |
 | `enabled` | `true` | Disabled cameras publish nothing |
 | `port` | `server.rtsp_port` | RTSP port for every stream of the camera |
+| `auth` | none | `{username, password}` readers of every stream of the camera need, in place of `server.auth`; see [Addressing](#addressing) |
 | `sync_sensors` | `true` | `false` runs sensors and streams independently; see [Synchronization](#synchronization) |
 | `sensors` | required | One or more |
 | `streams` | required | One or more |
@@ -421,9 +424,20 @@ listener and has no sensors, streams or effects. A replay in a scene must keep
 ## Addressing
 
 A stream is served at `rtsp://<host>:<camera.port>/<path>`. The default path is
-`<camera-id>/<stream-name>`, for example `rtsp://host:8554/gate/main`. Server
-authentication applies to every stream; per-camera credentials are a later
-phase.
+`<camera-id>/<stream-name>`, for example `rtsp://host:8554/gate/main`.
+
+**Credentials** (capability `camera-credentials`). A camera with `auth` is
+read with its own username and password, like a device with its own login;
+the other cameras keep `server.auth`, or stay anonymous without it. Each pair
+opens only its own camera's streams, even on a shared port. Once any camera
+on a port has credentials, that port accepts publishers from loopback only,
+as it does with `server.auth`. Replays keep `server.auth`. Credentials use
+the characters `server.auth` accepts, and a version 1 file cannot set them.
+
+A credentials change restarts nothing: the media server's reader list changes
+in place and the camera's streams keep publishing. Readers connected to a
+camera whose credentials are set or changed are disconnected and must
+reconnect with the new ones; removing `auth` disconnects nobody.
 
 ## Control API v2
 
@@ -554,6 +568,10 @@ its members, is: the other members restart with it. Without `scoped-apply`, a
 change that touches a clock restarts the whole engine, as in v1, and the plan
 lists every camera, server and replay.
 
+Changing a camera's `auth` alone is an `update` that restarts nothing (see
+[Addressing](#addressing)); in v1-shaped plans the camera's streams are listed
+under `credentials_changed`, not `updated`.
+
 Actions have no plan and no `dry_run`. A camera action affects only that
 camera; a scene action affects exactly the scene's members, which clients list
 from `GET /scenes/{id}` when asking for confirmation.
@@ -589,7 +607,10 @@ through `POST /config/plan`.
 
 **Writing back what you read.** A request body may include the read-only
 fields of a response (`scene`, `clock`, `state`, sensor `kind` and
-`credentials`); they are ignored. A reported `port` equal to the server default
+`credentials`); they are ignored. Responses show `auth` without its
+password; an `auth` without `password` keeps the stored password, so a
+round-tripped `GET` keeps the camera's credentials. Send `"auth": null` (or a
+`PUT` without `auth`) to remove them. A reported `port` equal to the server default
 and a stream `path` equal to `<camera>/<stream>` stay implicit, so the camera
 keeps following those defaults. Edits keep the YAML comments on every node they
 keep.
@@ -602,6 +623,7 @@ keep.
   "name": "North gate",
   "enabled": true,
   "port": 8554,
+  "auth": {"username": "operator"},
   "scene": "entrance",
   "clock": "scene",
   "sensors": [
@@ -728,6 +750,7 @@ feature whose capability is missing; they do not probe for `404`.
 | `assets` | Media roots, file listing and asset probe |
 | `config-plan`, `diagnostics`, `sse` | As v1 |
 | `replay-scenes` | Capture replays as scene members, on one shared timeline |
+| `camera-credentials` | Per-camera `auth`, changed without restarting streams |
 | `network-faults`, `recordings`, `metrics` | Reserved for later phases |
 
 An engine without `sync-transcode` (before phase 4) rejects a transcoded stream
@@ -839,8 +862,12 @@ remove them.
    and cached; admission renders before a change applies. Rendering off the
    request path, with progress in status and events, can follow if long clips
    need it.
-5. **Device features.** Per-camera credentials, ONVIF identity, network faults,
-   recordings.
+5. **Device features.**
+   - **5a. Per-camera credentials** (capability `camera-credentials`). A
+     camera's `auth` replaces `server.auth` for its streams through
+     path-scoped MediaMTX reader permissions, changed through the MediaMTX API
+     without restarting publishers.
+   - Proposed next: ONVIF identity, network faults, recordings.
 
 **Runtime findings (v0.7.0).** These back the phase split above:
 

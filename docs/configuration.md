@@ -213,6 +213,10 @@ With `auth`, readers must present the credentials, while anonymous publishing is
 restricted to loopback — so the `ffmpeg` publishers spawned by `vcam` keep working without
 carrying a password, and nothing outside the host can inject a stream.
 
+A version 2 file can also give one camera its own login (`cameras[].auth`), in
+place of `server.auth` for that camera's streams; see
+[Addressing](camera-model.md#addressing).
+
 ## Operating the running stack
 
 ```bash
