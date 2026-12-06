@@ -2198,6 +2198,8 @@ def _redacted_spec(camera: CameraSpec) -> dict[str, Any]:
     spec = camera.model_dump(mode="json", exclude_defaults=True)
     spec["name"] = camera.name
     spec["source"] = display_source(camera.source)
+    if "auth" in spec:
+        spec["auth"] = redact(spec["auth"])
     return spec
 
 

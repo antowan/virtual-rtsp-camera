@@ -17,6 +17,7 @@ from .errors import ConfigError
 from .models import (
     CAMERA_NAME_RE,
     PATH_RE,
+    AuthSpec,
     CameraSpec,
     CameraStack,
     ControlSpec,
@@ -107,6 +108,7 @@ class CameraV2(BaseModel):
     name: str | None = None
     enabled: bool = True
     port: int | None = Field(default=None, gt=0, le=65535)
+    auth: AuthSpec | None = None
     sync_sensors: bool = True
     sensors: list[SensorSpec] = Field(min_length=1)
     streams: list[StreamSpec] = Field(min_length=1)
@@ -558,6 +560,7 @@ def to_v1(stack: StackV2) -> CameraStack:
                     simulation=sensor.simulation,
                     sync_group=group,
                     sensor=f"{camera.id}/{sensor.id}" if shared else None,
+                    auth=camera.auth,
                 )
             )
     replays = [

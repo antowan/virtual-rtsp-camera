@@ -28,6 +28,7 @@ from .mediamtx import (
     MediaMTXAPIError,
     MediaMTXClient,
     ServerInstance,
+    build_auth_users,
     plan_instances,
     write_server_config,
 )
@@ -47,6 +48,7 @@ from .reconcile import (
     enabled_by_key,
     file_stamp,
     plan_changes,
+    publishing,
     scope,
 )
 from .render import clock_input, needs_render
@@ -1299,7 +1301,11 @@ class Supervisor:
             key = (runtime.instance.rtsp_port, runtime.camera.name)
             if key not in desired and key not in plan.removed:
                 plan = dataclasses.replace(plan, removed=(*plan.removed, key))
-            elif key in desired and runtime.camera != desired[key] and key not in plan.updated:
+            elif (
+                key in desired
+                and publishing(runtime.camera) != publishing(desired[key])
+                and key not in plan.updated
+            ):
                 plan = dataclasses.replace(plan, updated=(*plan.updated, key))
         if plan.full:
             if not full:
@@ -1353,6 +1359,7 @@ class Supervisor:
         for replay in [r for r in self.replays if (r.replay.port, r.replay.name) in replaced]:
             replay.process.stop()
             self.replays.remove(replay)
+        before = self.stack
         self.stack = stack
         # A scene of replays keeps its epoch while it has replays to play it.
         scenes = {r.sync_group for r in stack.enabled_replays if r.sync_group}
@@ -1368,6 +1375,15 @@ class Supervisor:
             except (OSError, SupervisorError) as exc:
                 for camera in instance.cameras:
                     failures[f"{camera.name}@{instance.rtsp_port}"] = str(exc)
+
+        # Readers' credentials change before any new path is declared, so a
+        # protected camera is never readable with the old list: a server
+        # that refuses the new list gets no new publishers until it takes it.
+        for port, error in self._update_credentials(before, new_ports).items():
+            failures[f"server {port}"] = error
+            for key in (*plan.added, *plan.updated, *plan.restarted):
+                if key[0] == port:
+                    failures.setdefault(f"{key[1]}@{key[0]}", error)
 
         def declare(key: CameraKey) -> bool:
             # Retained paths and paths of a freshly started server (written
@@ -1463,6 +1479,50 @@ class Supervisor:
             return
         # Blocks the command queue for the start barrier, as a clock action does.
         group.start(service=self._tick_sync_groups)
+
+    def _update_credentials(self, before: CameraStack, new_ports: set[int]) -> dict[int, str]:
+        """Give each running server the readers ``self.stack`` allows, in place.
+
+        Streams keep publishing. Served cameras pick up their new credentials,
+        and readers of a camera whose credentials were set or changed are
+        disconnected, so they read on only with the new ones. Returns errors
+        by server port; a failed server is retried on the next apply.
+        """
+        old = enabled_by_key(before)
+        new = enabled_by_key(self.stack)
+        changed = {
+            key for key in new if key in old and old[key].auth != new[key].auth and new[key].auth
+        }
+        for runtime in self.runtimes:
+            key = (runtime.instance.rtsp_port, runtime.camera.name)
+            camera = new.get(key)
+            if camera is None or camera.auth == runtime.camera.auth:
+                continue
+            if publishing(camera) == publishing(runtime.camera):
+                runtime.camera = camera
+                runtime.read_url_with_credentials = self.stack.read_url(camera)
+                runtime.instance.cameras = [
+                    camera if c.name == camera.name else c for c in runtime.instance.cameras
+                ]
+        failures: dict[int, str] = {}
+        for instance in self.instances:
+            port = instance.rtsp_port
+            if instance.ingest or port in new_ports:
+                continue
+            users = build_auth_users(
+                self.stack.server, [c for key, c in new.items() if key[0] == port]
+            )
+            paths = {new[key].path_suffix() for key in changed if key[0] == port}
+            try:
+                client = MediaMTXClient(instance.api_url)
+                if users != instance.users:
+                    client.set_users(users)
+                    instance.users = users
+                if paths:
+                    client.kick_readers(paths)
+            except MediaMTXAPIError as exc:
+                failures[port] = str(exc)
+        return failures
 
     def _instance_for(self, port: int) -> ServerInstance | None:
         return next((i for i in self.instances if i.rtsp_port == port), None)

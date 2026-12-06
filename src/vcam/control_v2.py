@@ -29,6 +29,7 @@ from .sources import display_source, is_live_source, redact_text
 API_VERSIONS = [1, 2]
 CAPABILITIES = [
     "assets",
+    "camera-credentials",
     "camera-rejoin",
     "cameras",
     "config-plan",
@@ -145,6 +146,7 @@ class V2Views:
             "name": camera.display_name,
             "enabled": camera.enabled,
             "port": self.port(camera),
+            "auth": {"username": camera.auth.username} if camera.auth else None,
             "sync_sensors": camera.sync_sensors,
             "scene": scene.id if scene is not None else None,
             "clock": self.stack.clock_of(camera),
@@ -396,8 +398,9 @@ def camera_document(
 
     Read-only response fields are dropped, so a client can send back what it
     read. A sensor or stream that omits ``source`` keeps its stored source
-    (credentials and query options are never returned to clients). The
-    reported ``port`` and stream ``path`` stay implicit when they are defaults.
+    (credentials and query options are never returned to clients), and an
+    ``auth`` without ``password`` keeps the stored password. The reported
+    ``port`` and stream ``path`` stay implicit when they are defaults.
     """
     camera = {key: value for key, value in values.items() if key not in READ_ONLY["camera"]}
     camera.pop("id", None)
@@ -407,6 +410,9 @@ def camera_document(
     if camera.get("port") == default_port and not (stored or {}).get("port"):
         camera.pop("port")
     _prune(camera, CameraV2, stored)
+    auth, kept = camera.get("auth"), (stored or {}).get("auth")
+    if isinstance(auth, dict) and "password" not in auth and isinstance(kept, dict) and kept:
+        camera["auth"] = {**auth, "password": kept.get("password")}
     stored_sensors = _match((stored or {}).get("sensors"), "id")
     stored_streams = _match((stored or {}).get("streams"), "name")
     if isinstance(camera.get("sensors"), list):

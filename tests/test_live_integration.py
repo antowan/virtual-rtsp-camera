@@ -1530,3 +1530,142 @@ def test_sync_transcode_renders_streams_on_the_camera_clock(
         thread.join(timeout=20)
     assert not thread.is_alive()
     assert not errors, errors
+
+
+CREDENTIALS_CONFIG = """\
+version: 2
+server: {{host: 127.0.0.1, rtsp_port: {rtsp}, api_port: {api}, rtp_port: {rtp}}}
+control: {{enabled: true, port: 0}}
+cameras:
+  - id: gate
+    auth: {{username: op, password: pw1}}
+    sensors: [{{id: cam, source: gate.mp4}}]
+    streams: [{{name: main, sensor: cam}}, {{name: sub, sensor: cam}}]
+  - id: yard
+    sensors: [{{id: cam, source: yard.mp4}}]
+    streams: [{{name: main, sensor: cam}}]
+"""
+
+
+def test_camera_credentials_change_on_a_running_engine(tmp_path: Path) -> None:
+    """Phase 5a: a camera's own credentials, rotated and dropped while it publishes."""
+    import random
+    import sys
+
+    from vcam.control import read_token_file
+    from vcam.control_client import ControlClient, ControlClientError
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.fail("ffmpeg and ffprobe are required for VCAM_LIVE_TESTS=1")
+    resolve_binary(allow_download=False)
+    for name in ("gate", "yard"):
+        subprocess.run(
+            ["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+             "testsrc2=size=320x240:rate=25", "-frames:v", "100", "-c:v", "libx264",
+             "-pix_fmt", "yuv420p", str(tmp_path / f"{name}.mp4")],
+            check=True, timeout=60,
+        )  # fmt: skip
+    rtsp, api = _free_port(), _free_port()
+    config = tmp_path / "cameras.yaml"
+    config.write_text(
+        CREDENTIALS_CONFIG.format(rtsp=rtsp, api=api, rtp=random.randrange(20000, 40000, 8))
+    )
+    state = tmp_path / "state"
+    log_path = tmp_path / "run.log"
+
+    def url(path: str, login: str = "") -> str:
+        return f"rtsp://{login + '@' if login else ''}127.0.0.1:{rtsp}/{path}"
+
+    def readable(path: str, login: str = "") -> bool:
+        try:
+            stream_format(url(path, login))
+        except subprocess.CalledProcessError:
+            return False
+        return True
+
+    def reader(path: str, login: str = "") -> tuple[subprocess.Popen, Path]:
+        progress = tmp_path / f"{path.replace('/', '-')}-{login or 'anonymous'}.progress"
+        process = subprocess.Popen(
+            ["ffmpeg", "-v", "error", "-rtsp_transport", "tcp", "-i", url(path, login),
+             "-f", "null", "-", "-progress", str(progress)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )  # fmt: skip
+        wait_until(lambda: progress.exists() and _progress_frames(progress) > 25)
+        return process, progress
+
+    with log_path.open("w") as log:
+        engine = subprocess.Popen(
+            [sys.executable, "-m", "vcam", "run", "-c", str(config)],
+            env={**os.environ, "VCAM_STATE_DIR": str(state)},
+            stdout=log, stderr=subprocess.STDOUT, cwd=tmp_path,
+        )  # fmt: skip
+        readers: list[subprocess.Popen] = []
+        try:
+            wait_until(
+                lambda: any((state / "control").glob("*.json")) or engine.poll() is not None,
+                timeout=60,
+            )
+            assert engine.poll() is None, log_path.read_text()
+            descriptor = json.loads(next((state / "control").glob("*.json")).read_text())
+            client = ControlClient(
+                descriptor["endpoint"], token=read_token_file(Path(descriptor["token_file"]))
+            )
+            client.base_url = client.base_url.removesuffix("/api/v1") + "/api/v2"
+
+            def ready() -> bool:
+                try:
+                    return bool(client.request("GET", "ready")["ready"])
+                except ControlClientError as exc:
+                    if exc.status != 503:
+                        raise
+                    return False
+
+            def patch_gate(body: dict) -> dict:
+                revision = client.request("GET", "config")["revision"]
+                operation = client.request("PATCH", "cameras/gate", body, revision=revision)
+                return client.wait(operation["id"], timeout=60)
+
+            def generations() -> list:
+                camera = client.request("GET", "cameras/gate")["camera"]
+                return [stream["generation"] for stream in camera["state"]["streams"]]
+
+            wait_until(ready, timeout=60)
+            assert "camera-credentials" in client.request("GET", "status")["capabilities"]
+            assert client.request("GET", "cameras/gate")["camera"]["auth"] == {"username": "op"}
+            wait_until(lambda: readable("gate/sub", "op:pw1"), timeout=60)
+            assert readable("gate/main", "op:pw1") and readable("yard/main")
+            assert not readable("gate/main") and not readable("gate/main", "op:pw2")
+            assert "pw1" not in json.dumps(client.request("GET", "urls"))
+
+            gate, _ = reader("gate/main", "op:pw1")
+            yard, yard_progress = reader("yard/main")
+            readers += [gate, yard]
+            before = generations()
+            assert None not in before
+            operation = patch_gate({"auth": {"username": "op", "password": "pw2"}})
+            assert operation["status"] == "succeeded", operation
+            # The gate reader is disconnected; the publisher and other readers carry on.
+            wait_until(lambda: gate.poll() is not None, timeout=20)
+            mark = _progress_frames(yard_progress)
+            wait_until(lambda: _progress_frames(yard_progress) > mark + 25)
+            assert yard.poll() is None, "the yard reader was disconnected"
+            assert generations() == before, "the gate streams restarted"
+            assert readable("gate/main", "op:pw2") and not readable("gate/main", "op:pw1")
+
+            operation = patch_gate({"auth": None})
+            assert operation["status"] == "succeeded", operation
+            assert readable("gate/sub") and generations() == before
+            assert "auth" not in config.read_text()
+        finally:
+            for process in readers:
+                if process.poll() is None:
+                    process.terminate()
+                    process.wait(timeout=10)
+            engine.terminate()
+            try:
+                assert engine.wait(timeout=30) == 0, log_path.read_text()
+            except subprocess.TimeoutExpired:
+                engine.kill()
+                engine.wait(timeout=5)
+                raise
+    assert not list((state / "control").glob("*.json"))

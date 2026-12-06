@@ -43,6 +43,9 @@ class ChangePlan:
     ``engine_reasons`` lists changes only a full engine restart applies;
     ``disruptive_reasons`` lists every reason a change restarts more than it
     edits; ``restart_required`` lists settings only a new ``vcam run`` picks up.
+    ``credentials_changed`` cameras keep publishing: the server's reader list
+    changes in place, and their current readers are disconnected unless the
+    camera dropped its credentials.
     """
 
     added: tuple[CameraKey, ...] = ()
@@ -57,6 +60,7 @@ class ChangePlan:
     replays_removed: tuple[CameraKey, ...] = ()
     replays_updated: tuple[CameraKey, ...] = ()
     replays_restarted: tuple[CameraKey, ...] = ()
+    credentials_changed: tuple[CameraKey, ...] = ()
 
     @property
     def disruptive(self) -> bool:
@@ -77,6 +81,7 @@ class ChangePlan:
             or self.replays_added
             or self.replays_removed
             or self.replays_updated
+            or self.credentials_changed
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -93,6 +98,7 @@ class ChangePlan:
             "engine_restart": self.full,
             "reformed_sync_groups": list(self.reformed),
             "restarted": refs(self.restarted),
+            "credentials_changed": refs(self.credentials_changed),
             "replays": {
                 "added": refs(self.replays_added),
                 "removed": refs(self.replays_removed),
@@ -330,6 +336,11 @@ def _dump(model: Any) -> Any:
     return model.model_dump(mode="json") if model is not None else None
 
 
+def publishing(camera: CameraSpec) -> Any:
+    """What a camera publishes: everything but who may read it."""
+    return camera.model_dump(mode="json", exclude={"auth"})
+
+
 def plan_changes(current: CameraStack, target: CameraStack) -> ChangePlan:
     engine: list[str] = []
     restart: list[str] = []
@@ -354,7 +365,12 @@ def plan_changes(current: CameraStack, target: CameraStack) -> ChangePlan:
             added=tuple(key for key in after if key not in before),
             removed=tuple(key for key in before if key not in after),
             updated=tuple(
-                key for key in after if key in before and _dump(before[key]) != _dump(after[key])
+                key
+                for key in after
+                if key in before and publishing(before[key]) != publishing(after[key])
+            ),
+            credentials_changed=tuple(
+                key for key in after if key in before and before[key].auth != after[key].auth
             ),
             restart_required=tuple(restart),
             engine_reasons=tuple(engine),

@@ -27,6 +27,19 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Per-camera credentials (camera model v2, phase 5a).** A v2 camera can set
+  `auth: {username, password}`: readers of its streams log in with those
+  credentials in place of `server.auth`, and each pair opens only its own
+  camera, even on a shared port. Changing them restarts nothing: the media
+  server's reader list changes in place, readers of a camera whose credentials
+  are set or changed are disconnected, and plans list the camera under
+  `credentials_changed`. `/api/v2` shows `auth` without its password and keeps
+  the stored password when a client writes back what it read; capability
+  `camera-credentials`. `vcam urls` and the run summary embed each camera's
+  own credentials. Version 1 files cannot set them.
+
 ## [0.8.0] - 2026-12-06
 
 ### Added

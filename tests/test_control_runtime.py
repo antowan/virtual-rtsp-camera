@@ -16,7 +16,7 @@ import typer
 from vcam import control_cli
 from vcam import supervisor as supervisor_module
 from vcam.mediamtx import MediaMTXAPIError, MediaMTXClient
-from vcam.models import CameraSpec, CameraStack
+from vcam.models import AuthSpec, CameraSpec, CameraStack
 from vcam.reconcile import plan_changes
 from vcam.supervisor import ApplyError, ManagedProcess, Supervisor
 
@@ -92,6 +92,7 @@ def test_unchanged_stack_plans_nothing(stack: CameraStack) -> None:
 
 class _RecordingClient:
     calls: ClassVar[list[tuple[str, str]]] = []
+    refuse_users: ClassVar[bool] = False
 
     def __init__(self, api_url: str, timeout: float = 3.0) -> None:
         self.api_url = api_url
@@ -102,6 +103,15 @@ class _RecordingClient:
     def delete_path(self, name: str) -> None:
         self.calls.append(("delete", name))
 
+    def set_users(self, users: list[dict]) -> None:
+        if self.refuse_users:
+            raise MediaMTXAPIError("updating reader credentials failed (HTTP 500)")
+        self.calls.append(("users", ",".join(sorted({u["user"] for u in users}))))
+
+    def kick_readers(self, paths: set[str]) -> int:
+        self.calls.append(("kick", ",".join(sorted(paths))))
+        return 0
+
 
 @pytest.fixture
 def running(
@@ -109,6 +119,7 @@ def running(
 ) -> Iterator[tuple[Supervisor, dict[str, bool]]]:
     """A supervisor whose children are faked; ``outcomes`` forces start results."""
     _RecordingClient.calls = []
+    _RecordingClient.refuse_users = False
     outcomes: dict[str, bool] = {}
     started: list[str] = []
 
@@ -160,6 +171,66 @@ def test_apply_only_declares_new_paths_and_leaves_live_config_alone(
     # ...but a restart of that server regenerates it with the current paths.
     supervisor.servers[0].start()
     assert "cam3" in config.read_text()
+
+
+def test_camera_credentials_change_in_place_and_disconnect_its_readers(
+    running: tuple[Supervisor, dict[str, bool]],
+) -> None:
+    supervisor, _ = running
+    original = supervisor.stack
+    publisher = supervisor.runtime_for((8554, "cam2"))
+    assert publisher is not None
+    instance = supervisor.instances[0]
+    config = instance.config_path
+    assert config is not None and instance.users is not None
+    auth = AuthSpec(username="op", password="pw1")
+    cameras = [original.cameras[0], original.cameras[1].model_copy(update={"auth": auth})]
+    protected = original.model_copy(update={"cameras": cameras})
+
+    result = supervisor._apply(protected, full=False)
+
+    plan = result["plan"]
+    assert plan["credentials_changed"] == [{"port": 8554, "name": "cam2"}]
+    assert not plan["updated"] and not plan["disruptive"]
+    # The reader list changes in place and only cam2's readers are disconnected.
+    assert _RecordingClient.calls == [("users", "any,op"), ("kick", "cam2")]
+    assert supervisor.runtime_for((8554, "cam2")) is publisher  # still publishing
+    assert publisher.camera.auth == auth
+    assert "op:pw1@" in publisher.read_url_with_credentials
+    assert {"action": "read", "path": "cam2"} in instance.users[2]["permissions"]
+    # A restart of that server regenerates its config with the new readers.
+    supervisor.servers[0].start()
+    assert "pw1" in config.read_text()
+
+    # Dropping the credentials reopens cam2 without disconnecting anybody.
+    _RecordingClient.calls = []
+    supervisor._apply(original, full=False)
+    assert _RecordingClient.calls == [("users", "any")]
+    assert publisher.camera.auth is None and supervisor.runtime_for((8554, "cam2")) is publisher
+    _RecordingClient.calls = []
+    supervisor._apply(original, full=False)
+    assert _RecordingClient.calls == []
+
+
+def test_a_server_refusing_new_credentials_gets_no_new_camera(
+    running: tuple[Supervisor, dict[str, bool]], video_file: Path
+) -> None:
+    supervisor, _ = running
+    protected = CameraSpec(
+        name="cam3", source=video_file, auth=AuthSpec(username="op", password="p")
+    )
+    target = supervisor.stack.model_copy(update={"cameras": [*supervisor.stack.cameras, protected]})
+    _RecordingClient.refuse_users = True
+    with pytest.raises(ApplyError) as raised:
+        supervisor._apply(target, full=False)
+    assert {"server 8554", "cam3@8554"} <= set(raised.value.failures)
+    # Declaring cam3 under the old, anonymous list would publish it to anybody.
+    assert ("add", "cam3") not in _RecordingClient.calls
+    assert supervisor.runtime_for((8554, "cam3")) is None
+    _RecordingClient.refuse_users = False
+    supervisor._apply(target, full=False)  # retried: the list first, then the path
+    assert _RecordingClient.calls[-2:] == [("users", "any,op"), ("add", "cam3")]
+    assert supervisor.runtime_for((8554, "cam3")) is not None
 
 
 def test_failed_camera_start_is_reported_not_applied(

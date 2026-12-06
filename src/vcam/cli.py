@@ -841,7 +841,7 @@ def _print_ready(stack: CameraStack, runtimes: list[CameraRuntime]) -> None:
             table.add_row(*row, display_source(runtime.camera.source))
         console.print(table)
     _print_replay_table(stack)
-    if stack.server.auth is not None:
+    if stack.server.auth is not None or any(c.auth for c in stack.enabled_cameras):
         console.print("[dim]readers must authenticate; credentials are embedded above[/]")
     console.print("[dim]press Ctrl-C to stop[/]")
 

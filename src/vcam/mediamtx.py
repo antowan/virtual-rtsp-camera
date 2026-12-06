@@ -6,6 +6,7 @@ import json
 import os
 import socket
 import tempfile
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -41,6 +42,8 @@ class ServerInstance:
     cameras: list[CameraSpec] = field(default_factory=list)
     config_path: Path | None = None
     ingest: bool = False
+    users: list[dict[str, Any]] | None = None
+    """The ``authInternalUsers`` the server was last given."""
 
     @property
     def label(self) -> str:
@@ -162,12 +165,20 @@ def _listen_address(host: str, port: int) -> str:
     return f"{host}:{port}"
 
 
-def build_auth_users(server: ServerSpec) -> list[dict[str, Any]]:
+def build_auth_users(
+    server: ServerSpec, cameras: Iterable[CameraSpec] = ()
+) -> list[dict[str, Any]]:
     """Return the ``authInternalUsers`` entries for the requested auth mode.
 
     Without credentials everything is anonymous. With credentials, readers must
     authenticate while anonymous publishing stays allowed from loopback only, so
     the locally spawned ffmpeg publishers never need to carry a password.
+
+    A camera with its own ``auth`` (``cameras`` are the ones this server
+    serves) is read with those credentials instead of the server's. Read
+    permissions are then scoped to paths: the server's credentials, or
+    anonymous readers without them, reach only the other cameras, and
+    publishing is allowed from loopback only.
     """
     admin_user: dict[str, Any] = {
         "user": "any",
@@ -175,6 +186,49 @@ def build_auth_users(server: ServerSpec) -> list[dict[str, Any]]:
         "ips": list(LOCALHOST_IPS),
         "permissions": [{"action": "api"}, {"action": "metrics"}, {"action": "pprof"}],
     }
+    local_publisher: dict[str, Any] = {
+        "user": "any",
+        "pass": "",
+        "ips": list(LOCALHOST_IPS),
+        "permissions": [{"action": "publish"}],
+    }
+    open_paths: list[str] = []
+    protected: dict[tuple[str, str], list[str]] = {}
+    for camera in cameras:
+        if camera.auth is None:
+            open_paths.append(camera.path_suffix())
+        else:
+            key = (camera.auth.username, camera.auth.password)
+            protected.setdefault(key, []).append(camera.path_suffix())
+
+    if protected:
+
+        def on(actions: tuple[str, ...], paths: list[str]) -> list[dict[str, str]]:
+            return [{"action": a, "path": p} for p in sorted(set(paths)) for a in actions]
+
+        users = [local_publisher]
+        if open_paths:
+            users.append(
+                {
+                    "user": server.auth.username if server.auth else "any",
+                    "pass": server.auth.password if server.auth else "",
+                    "ips": [],
+                    "permissions": on(
+                        ("publish", "read", "playback") if server.auth else ("read", "playback"),
+                        open_paths,
+                    ),
+                }
+            )
+        users += [
+            {
+                "user": user,
+                "pass": password,
+                "ips": [],
+                "permissions": on(("read", "playback"), paths),
+            }
+            for (user, password), paths in sorted(protected.items())
+        ]
+        return [*users, admin_user]
 
     if server.auth is None:
         anonymous: dict[str, Any] = {
@@ -189,12 +243,6 @@ def build_auth_users(server: ServerSpec) -> list[dict[str, Any]]:
         }
         return [anonymous, admin_user]
 
-    local_publisher: dict[str, Any] = {
-        "user": "any",
-        "pass": "",
-        "ips": list(LOCALHOST_IPS),
-        "permissions": [{"action": "publish"}],
-    }
     reader: dict[str, Any] = {
         "user": server.auth.username,
         "pass": server.auth.password,
@@ -240,7 +288,7 @@ def render_server_config(
         "srt": False,
         "moq": False,
         "authMethod": "internal",
-        "authInternalUsers": build_auth_users(server),
+        "authInternalUsers": build_auth_users(server, instance.cameras),
         "paths": {camera.path_suffix(): {} for camera in instance.cameras},
     }
     if instance.ingest:
@@ -289,18 +337,20 @@ def write_server_config(
     """Write the generated config for *instance* and record its path."""
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / f"mediamtx-{instance.rtsp_port}.yml"
+    config = render_server_config(instance, server, stack)
     # Replaced atomically: MediaMTX watches this file and would otherwise be
     # able to reload a half-written config while serving.
     fd, temporary = tempfile.mkstemp(dir=directory, prefix=f".{path.name}.")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             os.fchmod(stream.fileno(), 0o600)
-            stream.write(render_server_config_yaml(instance, server, stack))
+            stream.write(yaml.safe_dump(config, sort_keys=False, default_flow_style=False))
         os.replace(temporary, path)
     except BaseException:
         Path(temporary).unlink(missing_ok=True)
         raise
     instance.config_path = path
+    instance.users = config["authInternalUsers"]
     return path
 
 
@@ -361,6 +411,33 @@ class MediaMTXClient:
         if status == 200 or (status == 400 and "already exists" in _api_error(payload)):
             return
         raise MediaMTXAPIError(f"adding path {name!r} failed (HTTP {status})")
+
+    def set_users(self, users: list[dict[str, Any]]) -> None:
+        """Replace ``authInternalUsers``; sessions already open stay connected."""
+        status, _ = self._call("PATCH", "/v3/config/global/patch", {"authInternalUsers": users})
+        if status != 200:
+            raise MediaMTXAPIError(f"updating reader credentials failed (HTTP {status})")
+
+    def kick_readers(self, paths: set[str]) -> int:
+        """Disconnect the RTSP sessions reading ``paths``; returns how many."""
+        status, payload = self._call("GET", "/v3/rtspsessions/list?itemsPerPage=10000")
+        if (
+            status != 200
+            or not isinstance(payload, dict)
+            or not isinstance(payload.get("items"), list)
+        ):
+            raise MediaMTXAPIError(f"listing RTSP sessions failed (HTTP {status})")
+        kicked = 0
+        for item in payload["items"]:
+            if not isinstance(item, dict) or item.get("path") not in paths:
+                continue
+            if item.get("state") != "read" or not isinstance(item.get("id"), str):
+                continue
+            status, _ = self._call("POST", f"/v3/rtspsessions/kick/{quote(item['id'], safe='')}")
+            if status not in (200, 404):
+                raise MediaMTXAPIError(f"disconnecting a reader failed (HTTP {status})")
+            kicked += status == 200
+        return kicked
 
     def delete_path(self, name: str) -> None:
         """Remove a path and disconnect its clients; idempotent."""

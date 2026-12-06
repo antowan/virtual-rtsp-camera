@@ -184,6 +184,25 @@ def render_problems(video: VideoSettings, simulation: SimulationSpec) -> list[st
     return problems
 
 
+class AuthSpec(BaseModel):
+    """Credentials required from RTSP readers."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    username: str = Field(min_length=1)
+    password: str = Field(min_length=1)
+
+    @field_validator("username", "password")
+    @classmethod
+    def _check_credential(cls, value: str) -> str:
+        if not CREDENTIAL_RE.match(value):
+            raise ValueError(
+                "credentials may only contain the characters accepted by MediaMTX: "
+                f"{CREDENTIAL_CHARS}"
+            )
+        return value
+
+
 class CameraSpec(BaseModel):
     """A single virtual camera fed by a video file or live RTSP/UDP source."""
 
@@ -214,6 +233,13 @@ class CameraSpec(BaseModel):
         default=None,
         description=(
             "Cameras naming the same sensor share one ffmpeg reading their source once. "
+            "Set by version 2 configurations; version 1 files cannot use it."
+        ),
+    )
+    auth: AuthSpec | None = Field(
+        default=None,
+        description=(
+            "Credentials readers of this camera need, in place of the server's. "
             "Set by version 2 configurations; version 1 files cannot use it."
         ),
     )
@@ -343,25 +369,6 @@ class ReplaySpec(BaseModel):
 
     def path_suffix(self) -> str:
         return self.name
-
-
-class AuthSpec(BaseModel):
-    """Credentials required from RTSP readers."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    username: str = Field(min_length=1)
-    password: str = Field(min_length=1)
-
-    @field_validator("username", "password")
-    @classmethod
-    def _check_credential(cls, value: str) -> str:
-        if not CREDENTIAL_RE.match(value):
-            raise ValueError(
-                "credentials may only contain the characters accepted by MediaMTX: "
-                f"{CREDENTIAL_CHARS}"
-            )
-        return value
 
 
 class ServerSpec(BaseModel):
@@ -646,13 +653,15 @@ class CameraStack(BaseModel):
         """
         display_host = host or self.display_host()
         credentials = ""
-        if with_credentials and self.server.auth is not None:
-            credentials = (
-                f"{quote(self.server.auth.username, safe='')}:"
-                f"{quote(self.server.auth.password, safe='')}@"
-            )
+        auth = self.reader_auth(camera)
+        if with_credentials and auth is not None:
+            credentials = f"{quote(auth.username, safe='')}:{quote(auth.password, safe='')}@"
         port = self.effective_port(camera)
         return f"rtsp://{credentials}{display_host}:{port}/{camera.path_suffix()}"
+
+    def reader_auth(self, camera: CameraSpec) -> AuthSpec | None:
+        """Credentials a reader of ``camera`` needs: its own, else the server's."""
+        return camera.auth or self.server.auth
 
     def display_host(self) -> str:
         """Hostname to use in URLs (127.0.0.1 if server is bound to all interfaces)."""

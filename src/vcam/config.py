@@ -96,11 +96,18 @@ def migrate_text(text: str, path: Path | None) -> str:
 
 
 def _reject_sensors(stack: CameraStack, path: Path | None) -> None:
+    """Refuse camera settings only version 2 files can carry."""
     shared = [camera.name for camera in stack.cameras if camera.sensor is not None]
     if shared:
         raise ConfigError(
             f"{path}: sensor is not a version 1 camera setting: {shared}; "
             "use a version 2 file to publish several streams from one sensor"
+        )
+    protected = [camera.name for camera in stack.cameras if camera.auth is not None]
+    if protected:
+        raise ConfigError(
+            f"{path}: auth is not a version 1 camera setting: {protected}; "
+            "use a version 2 file for per-camera credentials, or server.auth for all cameras"
         )
 
 
