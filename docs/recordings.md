@@ -22,13 +22,16 @@ Out of scope for 5b:
 
 ## How it works
 
-MediaMTX v1.21.4 already records and plays back. vcam turns it on per path and
-manages the disk. A probe against the bundled binary showed that:
+MediaMTX v1.22.1, the version vcam downloads, already records and plays back.
+vcam turns it on per path and manages the disk. A probe against that binary
+showed that:
 
 - `record: true` on a path writes fragmented MP4 segments
   (`recordFormat: fmp4`) with no re-encoding, so recording costs disk, not CPU.
 - Turning `record` on or off through `PATCH /v3/config/paths/patch/{path}`
   takes effect at once, and the path's publisher and readers stay connected.
+  Since v1.22, `GET /v3/paths/get/{path}` reports whether a recorder is active
+  in its `recording` field.
 - `GET /v3/recordings/list` and `/v3/recordings/get/{path}` list segments with
   start time and duration, and `DELETE /v3/recordings/deletesegment` removes one.
 - The playback server (`playback: true`) returns any time range as a decodable
@@ -128,8 +131,10 @@ Capability `recordings`. Paths are relative to `/api/v2`.
   need the same bearer token as every other request. The response is never
   cached.
 - **Stream state** gains a `recording` object in `state.streams[]`:
-  `{"enabled": true, "since": "…", "bytes": 1234, "last_error": null}`.
-  `enabled` follows the configuration; the rest comes from disk and MediaMTX.
+  `{"enabled": true, "active": true, "since": "…", "bytes": 1234, "last_error": null}`.
+  `enabled` follows the configuration. `active` is MediaMTX's own `recording`
+  flag for the path, so a stream that is enabled but not publishing reads
+  `active: false`. The rest comes from disk.
 - **Events.** A `recording` event (`{camera, stream, status}`) reports
   `recording`, `stopped` or `failed`, for example when the disk is full.
 - **Plans.** A change to `record` alone is an `update` with no restart. Changes
