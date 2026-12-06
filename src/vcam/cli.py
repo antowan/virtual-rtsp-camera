@@ -1826,8 +1826,9 @@ def config_migrate(
 ) -> None:
     """Rewrite a v1 config as camera model v2, keeping every RTSP URL.
 
-    The original is kept beside it as `<file>.v1.bak`. YAML comments are not
-    carried over. See docs/camera-model.md.
+    The original is kept beside it as `<file>.v1.bak` (`.v1.bak.2`, `.3`… when
+    an older, different backup is there). YAML comments are not carried over.
+    See docs/camera-model.md.
     """
     path = config or find_default_config()
     if path is None:
@@ -1840,17 +1841,44 @@ def config_migrate(
     if dry_run:
         print(migrated, end="")
         return
-    backup = path.with_name(f"{path.name}.v1.bak")
     with _offline_write(path):
+        if not (path.stat().st_mode & 0o222 and os.access(path, os.W_OK)):
+            raise _fail(f"{path} is read-only; nothing was written")
         try:
-            ConfigStore(backup).commit(document.text, expected_revision=None)
-        except ConfigError as exc:
-            raise _fail(f"cannot keep a backup at {backup}: {exc}") from exc
+            backup = _keep_backup(path, document.text)
+        except OSError as exc:
+            raise _fail(f"cannot keep a backup beside {path}: {exc.strerror or exc}") from exc
         try:
             ConfigStore(path).commit(migrated, expected_revision=document.revision)
         except ConfigError as exc:
             raise _fail(f"{exc}; the original is unchanged and copied to {backup}") from exc
     console.print(f"Migrated {path} to version 2; the original is kept at {backup}.")
+
+
+def _keep_backup(path: Path, text: str) -> Path:
+    """Copy the original beside ``path`` with its permissions; reuse an identical copy."""
+    content = text.encode("utf-8")
+    mode = path.stat().st_mode & 0o777
+    for index in range(1, 1000):
+        backup = path.with_name(f"{path.name}.v1.bak" + (f".{index}" if index > 1 else ""))
+        try:
+            handle = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+        except FileExistsError:
+            with contextlib.suppress(OSError):
+                if backup.read_bytes() == content:
+                    return backup  # An earlier, interrupted migration kept it already.
+            continue
+        try:
+            with os.fdopen(handle, "wb") as stream:
+                stream.write(content)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.chmod(backup, mode)  # O_CREAT applies the umask.
+        except BaseException:
+            backup.unlink(missing_ok=True)
+            raise
+        return backup
+    raise OSError(f"no free backup name beside {path}")
 
 
 _NameOption = Annotated[

@@ -88,13 +88,14 @@ def test_recipe_keeps_every_frame_and_closes_gops() -> None:
     camera = _stream(Path("clip.mp4"), video={"resolution": "640x360", "bitrate": "800k"})
     recipe = render_recipe(camera, Fraction(25))
     filters = recipe[recipe.index("-vf") + 1]
-    assert filters == "scale=640:360,setpts=N/FRAME_RATE/TB"
-    assert recipe[recipe.index("-fps_mode") + 1] == "passthrough"
+    assert filters == "scale=640:360,settb=1/25,setpts=N"
+    assert recipe[recipe.index("-fps_mode") + 1 : recipe.index("-r") + 2] == ["cfr", "-r", "25/1"]
     assert recipe[recipe.index("-g") + 1] == "50"  # two seconds at 25 fps
     assert recipe[recipe.index("-bf") + 1] == "0"
     assert "+cgop" in recipe and "-b:v" in recipe
     degraded = _stream(Path("clip.mp4"), simulation={"mode": "degraded"})
     recipe = render_recipe(degraded, Fraction(30000, 1001))
+    assert "settb=1001/30000,setpts=N" in recipe[recipe.index("-vf") + 1]
     assert recipe[recipe.index("-g") + 1] == "299"  # the longest admissible GOP
     assert recipe[recipe.index("-b:v") + 1] == "150k"
 

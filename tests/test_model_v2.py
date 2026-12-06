@@ -170,8 +170,10 @@ def test_migration_turns_sync_groups_into_scenes(video_file: Path) -> None:
         ]
     )
     migrated = migrate_v1(v1)
-    assert [(s.id, s.cameras) for s in migrated.scenes] == [("scene-scene", ["scene", "rear"])]
-    assert {c.sync_group for c in to_v1(migrated).cameras} == {"scene-scene"}
+    # The scene keeps the group's name; the camera keeps its URL under a new ID.
+    assert [(s.id, s.cameras) for s in migrated.scenes] == [("scene", ["scene-8554", "rear"])]
+    assert [c.stream_path(c.streams[0]) for c in migrated.cameras] == ["scene", "rear"]
+    assert to_v1(migrated).model_dump() == v1.model_dump()
 
 
 # ---------------------------------------------------------------------------

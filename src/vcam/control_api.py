@@ -905,6 +905,7 @@ def _v2_router(controller: Controller) -> APIRouter:
                 if_match=if_match,
                 allow_disruption=body.allow_disruption,
                 idempotency_key=idempotency_key,
+                v2=True,
             )
         )
 

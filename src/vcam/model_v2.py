@@ -389,9 +389,19 @@ def _allocate(preferred: str, fallback: str, taken: set[str]) -> str:
 def migrate_v1(stack: CameraStack) -> StackV2:
     """Convert a v1 stack losslessly, keeping every RTSP URL.
 
-    IDs are allocated over cameras in file order, then replays, then scenes.
+    IDs are allocated over scenes first, then cameras in file order, then
+    replays. A scene keeps its group's name, which the served stack uses;
+    cameras and replays keep their URLs through explicit paths, so they are
+    the ones that move to a fallback ID on a clash.
     """
     taken: set[str] = set()
+    group_names = [
+        *(c.sync_group for c in stack.cameras if c.sync_group is not None),
+        *(r.sync_group for r in stack.replays if r.sync_group is not None),
+    ]
+    scene_ids = {
+        name: _allocate(name, f"{name}-scene", taken) for name in dict.fromkeys(group_names)
+    }
     cameras: list[CameraV2] = []
     camera_ids: list[str] = []
     for camera in stack.cameras:
@@ -452,7 +462,7 @@ def migrate_v1(stack: CameraStack) -> StackV2:
             groups.setdefault(spec.sync_group, ([], []))[1].append(replay.id)
     scenes = [
         SceneSpec(
-            id=_allocate(name, f"{name}-scene", taken),
+            id=scene_ids[name],
             cameras=member_cameras,
             replays=member_replays,
         )

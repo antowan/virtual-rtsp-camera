@@ -589,3 +589,143 @@ def test_a_document_the_engine_cannot_serve_is_invalid_not_an_error(
             assert error["details"]["errors"] and all(
                 e["path"] == "" for e in error["details"]["errors"]
             )
+
+
+class _SlowAdmission:
+    """Holds the first admission until released; later ones run at once."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import threading
+
+        from vcam import control
+
+        self.entered, self.release = threading.Event(), threading.Event()
+        self.calls = 0
+        real = control.preflight
+
+        def preflight(*args, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                self.entered.set()
+                assert self.release.wait(10)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(control, "preflight", preflight)
+
+    def run(self, write) -> tuple[object, dict]:
+        import threading
+
+        outcome: dict = {}
+
+        def target() -> None:
+            try:
+                outcome["result"] = write()
+            except Exception as exc:
+                outcome["error"] = exc
+
+        thread = threading.Thread(target=target, daemon=True)
+        thread.start()
+        assert self.entered.wait(10)
+        return thread, outcome
+
+
+def test_slow_admission_does_not_hold_up_other_writes(tmp_path, monkeypatch, media) -> None:
+    import time
+
+    owner = _owner(tmp_path, monkeypatch, ENABLED)
+    slow = _SlowAdmission(monkeypatch)
+    options = {"idempotency_key": None, "dry_run": False, "allow_disruption": True}
+    thread, outcome = slow.run(
+        lambda: owner.put_scene_v2(
+            "lane", {"cameras": ["front", "side"]}, if_match=owner.expected_revision, **options
+        )
+    )
+    # The scene write is inside admission; an engine stop is accepted at once.
+    started = time.monotonic()
+    stop = owner.engine_action("stop", allow_disruption=True, idempotency_key=None)
+    assert stop["status"] == "queued"
+    assert time.monotonic() - started < 1
+    slow.release.set()
+    thread.join(10)
+    assert outcome["result"]["status"] == "queued", outcome
+
+
+def test_a_write_admitted_against_an_older_file_is_refused(tmp_path, monkeypatch, media) -> None:
+    from vcam.control import ControlError
+
+    owner = _owner(tmp_path, monkeypatch, ENABLED)
+    slow = _SlowAdmission(monkeypatch)
+    options = {"idempotency_key": None, "dry_run": False, "allow_disruption": True}
+    read = owner.expected_revision
+    thread, outcome = slow.run(
+        lambda: owner.put_scene_v2("lane", {"cameras": ["front", "side"]}, if_match=read, **options)
+    )
+    # Another write lands while the first one is in admission.
+    owner.patch_camera_v2("side", {"port": 8555}, if_match=read, **options)
+    owner.supervisor._drain_commands()
+    slow.release.set()
+    thread.join(10)
+    # The first write was prepared again, saw the newer file and was refused
+    # instead of committing over the second one.
+    error = outcome.get("error")
+    assert isinstance(error, ControlError) and error.status == 412, outcome
+    text = (tmp_path / "cameras.yaml").read_text()
+    assert "8555" in text and "lane" not in text
+
+
+def test_v2_apply_reports_admission_failures_by_v2_id(tmp_path, monkeypatch, media) -> None:
+    owner = _owner(tmp_path, monkeypatch, ENABLED)
+    text = ENABLED.replace("side.mp4", "door.mp4")
+    with _client(owner) as client:
+        plan = client.post("config/plan", json={"text": text})
+        assert plan.status_code == 200, plan.json()
+        (tmp_path / "door.mp4").unlink()  # the source disappears after the plan
+        refused = client.post("config/apply", json={"plan_id": plan.json()["plan_id"]})
+        assert refused.status_code == 422, refused.json()
+        error = refused.json()["error"]
+        assert error["code"] == "admission_failed"
+        assert error["details"]["reasons"] == [
+            {
+                "camera": "side",
+                "sensor": "cam",
+                "stream": "main",
+                "code": "unreadable_source",
+                "message": "cannot read the source",
+            }
+        ]
+
+
+def test_busy_probes_do_not_refuse_config_changes(tmp_path, monkeypatch, media) -> None:
+    owner = _owner(tmp_path, monkeypatch, ENABLED)
+    taken = 0
+    while owner.media_slots.acquire(blocking=False):
+        taken += 1
+    try:
+        with _client(owner) as client:
+            # Every probe worker is taken; config admission has its own.
+            change = client.put(
+                "scenes/lane", json={"cameras": ["front", "side"]}, params={"dry_run": True}
+            )
+            assert change.status_code == 200, change.json()
+    finally:
+        for _ in range(taken):
+            owner.media_slots.release()
+
+
+def test_an_idempotency_key_never_outlives_its_operation(tmp_path, monkeypatch) -> None:
+    from vcam import control
+    from vcam.control import ControlError
+
+    monkeypatch.setattr(control, "MAX_OPERATIONS", 2)
+    owner = _owner(tmp_path, monkeypatch, ENABLED)
+    original = owner.engine_action("start", allow_disruption=False, idempotency_key="k1")
+    assert owner.engine_action("start", allow_disruption=False, idempotency_key="k1") == original
+    for _ in range(2):  # evict the keyed operation
+        owner.engine_action("start", allow_disruption=False, idempotency_key=None)
+    with pytest.raises(ControlError) as other:
+        owner.engine_action("stop", allow_disruption=True, idempotency_key="k1")
+    assert (other.value.status, other.value.code) == (422, "idempotency_key_reused")
+    with pytest.raises(ControlError) as same:
+        owner.engine_action("start", allow_disruption=False, idempotency_key="k1")
+    assert (same.value.status, same.value.code) == (409, "idempotency_key_expired")
+    assert owner.supervisor.commands.qsize() == 3

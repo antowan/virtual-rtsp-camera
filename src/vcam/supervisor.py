@@ -1434,19 +1434,29 @@ class Supervisor:
         """Serve a re-formed clock and start it on a new epoch, unless it is held.
 
         A clock that fails its start barrier stays registered as failed, so a
-        clock action can start it again.
+        clock action can start it again. A clock whose members cannot all be
+        served is not registered: the members already added are removed again,
+        so no runtime is left on an unregistered clock and the next apply adds
+        the whole clock back.
         """
         group = self._build_group(name, members, admission)
         by_name = {member.name: member for member in group.members}
-        for camera in members:
-            key = camera_key(self.stack, camera)
-            self._add_camera(
-                camera,
-                key,
-                declare_path=key not in kept and key[0] not in new_ports,
-                admission=admission,
-                sync_members=by_name,
-            )
+        added: list[tuple[CameraKey, bool]] = []
+        try:
+            for camera in members:
+                key = camera_key(self.stack, camera)
+                declare = key not in kept and key[0] not in new_ports
+                self._add_camera(
+                    camera, key, declare_path=declare, admission=admission, sync_members=by_name
+                )
+                added.append((key, declare))
+        except BaseException:
+            for key, declared in reversed(added):
+                try:
+                    self._remove_camera(key, keep_path=not declared)
+                except (MediaMTXAPIError, OSError, SupervisorError) as exc:
+                    logger.warning("sync_group %s: cannot remove %s: %s", name, key[1], exc)
+            raise
         self.sync_groups.append(group)
         if name in self.held_groups:
             group.held = True
