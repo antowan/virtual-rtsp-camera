@@ -1,8 +1,11 @@
 # Synchronized scene playback
 
-`vcam run` supports opt-in groups of looping H.264 copy publishers. Each group
-has one monotonic scene epoch and one isolated process per camera. Existing
-independent FFmpeg cameras and capture replays remain unchanged.
+`vcam run` supports opt-in groups of looping publishers that play on one shared
+timeline. Each group has one monotonic scene epoch and one isolated process per
+camera. Members publish their H.264 files unchanged, or play a clip rendered
+once when they transcode or have effects. Capture replays can join a group too
+([Replays in a group](#replays-in-a-group)). Cameras and replays outside a
+group are unchanged.
 
 A `sync_group` aligns separate cameras, for example several viewpoints of one
 scene. It is not a way to group streams of one device. In a `version: 2`
@@ -50,18 +53,41 @@ the same config, video mounts, ports and `run` entrypoint as independent cameras
 docker run --rm -p 8554:8554 \
   -v "$PWD/cameras.yaml:/vcam/cameras.yaml:ro" \
   -v "$PWD/videos:/vcam/videos:ro" \
-  konekuto/vcam:<new-tag> run --config /vcam/cameras.yaml
+  konekuto/vcam:0.8.0 run --config /vcam/cameras.yaml
 ```
 
-`<new-tag>` is a future image built from this implementation, not an assertion
-that an existing published tag contains it. Controlled local application
-integration validates this change. Deployment environments require separate
-qualification using an image built from the implementation.
+Renders of transcoded members are cached in the container
+(`/home/vcam/.cache/vcam/renders`); see [Docker](docker.md#keeping-renders) to
+keep them across container restarts.
+
+### Replays in a group
+
+A capture replay joins a group by naming it in `sync_group`. It plays the
+group's timeline: each loop starts with frame 0 of the group's cameras and lasts
+as long as theirs.
+
+```yaml
+replays:
+  - name: lane-front
+    source: captures/lane-front.pcap
+    port: 8600
+    loop: true
+    rewrite_on_loop: true
+    sync_group: scene
+```
+
+A replay in a group needs `loop: true`, `speed: 1` and `rewrite_on_loop: true`.
+Its capture must loop within one frame of the other members: a replay whose
+loop is longer or shorter is refused as `loop_period_mismatch`, and one with
+fewer than two packets as `loop_too_short`. Trim captures recorded together to
+the same time window. See [Capture replay](capture-replay.md).
 
 ## Supported source profile
 
 Admission runs before any server or publisher is started. Every enabled member
-of a group must have:
+published as a copy must have the profile below. A rendered member (see the end
+of this section) needs less from its source, but its render must still match
+its peers' frame rate and frame count.
 
 - One H.264 video track in MP4-style four-byte AVCC format.
 - Constant rational frame rate from 1 through 120 fps; integral PTS/DTS on that

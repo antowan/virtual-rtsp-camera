@@ -111,7 +111,8 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     (`frozen`, `stutter`, `flaky`) are still refused.
   - Renders are cached in the vcam cache directory and shared by streams with
     the same settings. A render unused for 30 days is deleted after the next
-    new render.
+    new render. In Docker, a named volume on `/home/vcam/.cache/vcam/renders`
+    keeps them across containers ([Docker](docs/docker.md#keeping-renders)).
   - A change is rendered before anything restarts. A failed render is
     rejected as `render_failed`, and a filter that drops frames as
     `frame_count_mismatch`, naming the stream.
