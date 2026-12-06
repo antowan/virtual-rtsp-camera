@@ -870,7 +870,8 @@ feature is in parentheses.
   0.8.0. A camera's `auth` replaces `server.auth` for its streams through
   path-scoped MediaMTX reader permissions, changed in place without restarting
   publishers.
-- Planned: recordings, network faults and ONVIF identity.
+- **5b. Recordings** (`recordings`), proposed in [Recordings](recordings.md).
+- Planned next: network faults and ONVIF identity.
 
 ## Open questions
 
