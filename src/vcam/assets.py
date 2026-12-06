@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -138,7 +138,7 @@ def _entry(root: MediaRoot, child: PurePosixPath, real: Path) -> dict[str, Any] 
         "kind": kind,
         "path": str(child),
         "size": info.st_size,
-        "modified": datetime.fromtimestamp(info.st_mtime, timezone.utc)
+        "modified": datetime.fromtimestamp(info.st_mtime, UTC)
         .isoformat(timespec="seconds")
         .replace("+00:00", "Z"),
         "source": _source(root, child),
