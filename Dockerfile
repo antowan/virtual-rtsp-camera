@@ -80,8 +80,10 @@ RUN chmod +x /opt/vcam/entrypoint.sh
 
 # Pre-fetch the MediaMTX binary for this image's architecture so `vcam run`
 # works offline. Runs as the vcam user, so it caches in /home/vcam/.cache/vcam.
+# The renders directory is created here, owned by vcam, so a named volume
+# mounted on it to keep renders starts out writable by the vcam user.
 USER vcam
-RUN vcam install-server
+RUN vcam install-server && mkdir -p /home/vcam/.cache/vcam/renders
 
 # RTSP listener + MediaMTX HTTP API (the API is loopback-only).
 EXPOSE 8554 9997

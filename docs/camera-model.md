@@ -724,12 +724,14 @@ status (see [Compatibility](#compatibility)).
 | 409 | `disruption_not_acknowledged` | Disruptive `/config/apply` or engine action without `allow_disruption: true` in the body |
 | 409 | `path_in_use`, `listener_unavailable`, `id_in_use` | Address or ID conflict |
 | 409 | `config_version_mismatch` | A camera or scene change on a v1 file; a v1 document planned while the file is v2 |
+| 409 | `config_migration_required` | The file's layout cannot take a granular edit (YAML aliases, or `cameras` not a list of mappings); send a full document through `/config/plan` |
 | 409 | `reload_required`, `plan_stale` | The file changed outside the API, or since the plan; plan again |
 | 409 | `restart_required` | The change touches settings only a new `vcam run` applies (`details.reasons`) |
 | 409 | `preview_required`, `ephemeral_config` | `/config/reload` without `preview`; an engine started without a configuration file |
 | 409 | `camera_disabled`, `engine_stopped` | Action on a disabled camera or scene, or while the engine is stopped |
 | 409 | `event_cursor_expired`, `event_cursor_wrong_instance`, `log_cursor_expired` | Resume point no longer kept, or from another engine; refetch |
 | 412 / 428 | `revision_mismatch` / `precondition_required` | Stale or missing `If-Match` |
+| 413 / 415 | `body_too_large` / `unsupported_media_type` | A write body over 1 MiB; a write body that is not JSON |
 | 422 / 409 | `idempotency_key_reused` / `idempotency_key_expired` | `Idempotency-Key` sent with a different request; its operation is no longer kept |
 | 422 | `invalid_request`, `invalid_action`, `invalid_display_host` | Malformed body, unknown action, bad `host` query |
 | 422 | `validation_failed` | `details.errors: [{path, code, message}]` |

@@ -43,6 +43,8 @@ own their listener so no component can re-packetise the captured RTP.
 | `vcam status` | Instance, engine state, config revision of the running engine |
 | `vcam camera list\|get\|add\|edit\|remove` | Change one camera live; YAML updated, other streams untouched |
 | `vcam camera enable\|disable\|start\|stop\|restart` | Toggle (YAML) or hold/resume (runtime only) one camera |
+| `vcam scene list\|get\|set\|remove` | Group cameras of a `version: 2` file on one shared clock (YAML updated) |
+| `vcam scene start\|stop\|restart` | Start, stop or restart a scene's members together (runtime only) |
 | `vcam engine start\|stop\|restart` | Stop/start all streams; the API stays up (`--allow-disruption`) |
 | `vcam config show\|plan\|apply\|reload` | Preview, then explicitly apply full or hand-edited configs |
 | `vcam config migrate [--dry-run]` | Rewrite a v1 config as [camera model v2](docs/camera-model.md); keeps a `.v1.bak` |
@@ -162,6 +164,7 @@ uv run vcam replay camera.pcap --port 8600 --path cam1
 | `--no-loop` | play once and stop |
 | `--no-rewrite-on-loop` | let the rewind be visible (decoders stall — that's the point) |
 | `--speed 2.0` | replay faster than captured |
+| `--shared-timeline` | one looping timeline for every reader; late readers join at the next keyframe |
 | `--username/--password` | require basic auth (`$VCAM_REPLAY_PASSWORD` keeps the secret out of argv) |
 
 Not supported by design: `PAUSE` (answered `501` — resuming would rewind the RTP counters),
