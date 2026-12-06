@@ -867,7 +867,9 @@ remove them.
      camera's `auth` replaces `server.auth` for its streams through
      path-scoped MediaMTX reader permissions, changed through the MediaMTX API
      without restarting publishers.
-   - Proposed next: ONVIF identity, network faults, recordings.
+   - **5b. Recordings** (capability `recordings`), proposed in
+     [Recordings](recordings.md).
+   - Proposed next: network faults, ONVIF identity.
 
 **Runtime findings (v0.7.0).** These back the phase split above:
 
