@@ -1,7 +1,8 @@
 # Camera model (v2)
 
-> **Status: phases 1 to 4 shipped (scoped apply, rejoin, shared sensor
-> pipeline, assets, scene replays, transcoding on clocks), the rest proposed.**
+> **Status: preview. Phases 1 to 4 shipped in 0.8.0 (scoped apply, rejoin,
+> shared sensor pipeline, assets, scene replays, transcoding on clocks);
+> phase 5 (device features) is proposed.**
 > The engine serves `version: 2` files,
 > including cameras with several sensors and streams, camera clocks and
 > pre-encoded renditions. `vcam config migrate` converts v1 files. `/api/v2`
@@ -245,7 +246,9 @@ repeat on every loop.
   file and settings share one. A render unused for 30 days is removed when
   another render finishes.
 - A change through the API renders before anything restarts, so the request
-  takes as long as the render. A render that fails is rejected as
+  takes as long as the render. Other changes and actions, such as an engine
+  stop, do not wait for it; a change that lands meanwhile makes the rendering
+  request fail with `412` if it no longer matches the file. A render that fails is rejected as
   `render_failed`; one whose frame count differs from the clock's, for example
   through a filter that drops frames, as `frame_count_mismatch`. `vcam run`
   renders while the clock starts.
@@ -680,6 +683,8 @@ request), otherwise `rejoining`.
 | 409 | `path_in_use`, `listener_unavailable`, `id_in_use` | Address or ID conflict |
 | 409 | `config_version_mismatch` | v1 `/config/plan` given a v1 document while the file is v2 |
 | 412 / 428 | `revision_mismatch` / `precondition_required` | Stale or missing `If-Match` |
+| 422 / 409 | `idempotency_key_reused` / `idempotency_key_expired` | `Idempotency-Key` sent with a different request; its operation is no longer kept |
+| 429 | `admission_busy` | All configuration admission workers are busy |
 | 422 | `validation_failed` | `details.errors: [{path, code, message}]` |
 | 422 | `redacted_input` | A submitted value contains `[REDACTED]` |
 | 422 | `admission_failed` | `details.reasons: [{camera, sensor, stream, code, message}]`, or `{replay, code, message}` for a replay |
@@ -746,9 +751,11 @@ lossless and keeps every existing RTSP URL.
 | Replay `name` | Replay `id` (allocation below), with `path: <name>` to keep the URL |
 | Legacy top-level `streams:` list (an alias of `cameras:` in v1) | Read as v1 `cameras:`; in a `version: 2` document, `streams` exists only inside a camera |
 
-IDs are allocated over cameras in file order, then replays in file order, then
-scenes: the v1 name if still free, otherwise `<name>-<port>` (scenes:
-`<name>-scene`), otherwise that value with `-2`, `-3` and so on.
+IDs are allocated over scenes first, so a scene keeps its `sync_group` name,
+then cameras in file order, then replays in file order: the v1 name if still
+free, otherwise `<name>-<port>`, otherwise that value with `-2`, `-3` and so
+on. A camera or replay that moves to a fallback ID keeps its URL through its
+`path`.
 
 During the transition `/api/v1` serves a camera only if it has one sensor, one
 stream without `source`, and a single-segment path that is a valid v1 name;

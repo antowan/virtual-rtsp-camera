@@ -164,7 +164,9 @@ missing revision returns `428` and a stale one `412`; refetch instead of
 overwriting someone else's edit. Use `Idempotency-Key` to retry the *same*
 operation in this daemon's retained window. It is not an exactly-once guarantee
 across a restart. Reusing the same key for a different action or payload
-returns `422 idempotency_key_reused`. Configuration previews return a plan; accepted runtime work
+returns `422 idempotency_key_reused`. A key whose operation is no longer kept
+(the daemon keeps the last 1,000) returns `409 idempotency_key_expired` instead of
+running the request again. Configuration previews return a plan; accepted runtime work
 returns `202`, an operation object and a `Location` to poll. A terminal `failed`
 operation is a failure even if the initial request returned `202`.
 
@@ -289,7 +291,7 @@ stdout as it arrives, including when piped. Use `--since <id>` to resume.
 Browser playback of RTSP is **not** enabled by the control API.
 
 Clients must not infer devices or stream groupings from camera names. The
-proposed [camera model v2](camera-model.md) adds cameras with sensors and
+[camera model v2](camera-model.md) preview adds cameras with sensors and
 streams, scenes, and `/api/v2`; until `GET /api/v1/status` lists `2` in
 `api_versions`, treat each v1 camera as one device with one stream.
 

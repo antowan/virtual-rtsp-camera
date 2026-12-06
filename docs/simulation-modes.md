@@ -62,6 +62,10 @@ Notes worth knowing:
 - A simulation that has to touch pixels **forces a transcode**, even on an H.264 source
   that would otherwise be passthrough. `vcam list` and the health file report the mode
   that actually runs.
+- On a camera clock or in a scene, effects are rendered once into a cached file that
+  the clock plays, so `noise` repeats the same pattern on every loop. `frozen`,
+  `stutter` and `flaky` change timing and are refused there; see
+  [Synchronization](camera-model.md#synchronization) in the camera model.
 - `noise` is worst-case for an encoder, so it is capped at 4 Mbit/s unless the camera
   sets its own `bitrate`; `degraded` defaults to 150 kbit/s with a 300-frame GOP. Any
   explicit `video.bitrate` / `video.gop` always wins.

@@ -556,6 +556,50 @@ def test_config_migrate_keeps_urls_relative_paths_and_a_backup(tmp_path: Path) -
     assert again.exit_code == 1 and "already version 2" in again.output
 
 
+def test_config_migrate_keeps_a_group_named_like_its_camera(tmp_path: Path) -> None:
+    (tmp_path / "a.mp4").write_bytes(b"\x00" * 64)
+    path = tmp_path / "cameras.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "cameras": [
+                    {"name": "lobby", "source": "a.mp4", "sync_group": "lobby"},
+                    {"name": "hall", "source": "a.mp4", "sync_group": "lobby"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    result = invoke("config", "migrate", "--config", str(path))
+    assert result.exit_code == 0, result.output
+    migrated = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert migrated["scenes"] == [{"id": "lobby", "cameras": ["lobby-8554", "hall"]}]
+    assert [c.sync_group for c in load_stack(path).cameras] == ["lobby", "lobby"]
+
+
+def test_config_migrate_backups_never_block_a_retry(tmp_path: Path) -> None:
+    import stat
+
+    (tmp_path / "a.mp4").write_bytes(b"\x00" * 64)
+    path = tmp_path / "cameras.yaml"
+    original = yaml.safe_dump({"cameras": [{"name": "front", "source": "a.mp4"}]})
+    path.write_text(original, encoding="utf-8")
+    path.chmod(0o444)
+    refused = invoke("config", "migrate", "--config", str(path))
+    assert refused.exit_code == 1 and "read-only" in refused.output
+    assert not list(tmp_path.glob("*.bak*"))  # nothing written, so nothing blocks a retry
+
+    path.chmod(0o640)
+    (tmp_path / "cameras.yaml.v1.bak").write_text("an older backup\n", encoding="utf-8")
+    result = invoke("config", "migrate", "--config", str(path))
+    assert result.exit_code == 0, result.output
+    backup = tmp_path / "cameras.yaml.v1.bak.2"
+    assert backup.read_text(encoding="utf-8") == original
+    assert stat.S_IMODE(backup.stat().st_mode) == 0o640
+    assert (tmp_path / "cameras.yaml.v1.bak").read_text(encoding="utf-8") == "an older backup\n"
+    assert not list(tmp_path.glob(".*.bak*.vcam-lock"))
+
+
 def test_config_group_keeps_control_commands_and_migrate() -> None:
     result = invoke("config", "--help")
     assert result.exit_code == 0

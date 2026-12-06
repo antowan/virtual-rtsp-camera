@@ -908,3 +908,49 @@ def test_verifying_streams_does_not_wait_for_a_stopped_clock(
     # Members of a stopped clock are not waited for, so none is reported late.
     supervisor._verify_streams(timeout=0.5)
     assert not [r for r in caplog.records if "not publishing yet" in r.getMessage()]
+
+
+def test_a_clock_that_cannot_add_a_member_leaves_nothing_behind(
+    clip: Path, tmp_path: Path, monkeypatch
+) -> None:
+    from vcam import supervisor as supervisor_module
+    from vcam.mediamtx import MediaMTXAPIError
+    from vcam.supervisor import ApplyError
+
+    _, _, binary = _fake_engine(tmp_path, monkeypatch)
+
+    def stack(*scene: str, fps: int | None = None) -> CameraStack:
+        cameras = [CameraSpec(name=n, source=clip, sync_group="scene") for n in scene]
+        video = {"video": {"fps": fps}} if fps else {}
+        cameras.append(CameraSpec.model_validate({"name": "e", "source": clip, **video}))
+        return CameraStack(cameras=cameras)
+
+    supervisor = Supervisor(stack("a", "b"), binary, work_dir=tmp_path / "w", verify=False)
+    supervisor.prepare()
+    assert supervisor._start_engine()
+
+    client = supervisor_module.MediaMTXClient
+    failures = iter([True])
+
+    class Flaky(client):  # type: ignore[misc, valid-type]
+        def add_path(self, name: str) -> None:
+            if next(failures, False):
+                raise MediaMTXAPIError("transient")
+            super().add_path(name)
+
+    monkeypatch.setattr(supervisor_module, "MediaMTXClient", Flaky)
+    # Adding "c" fails: "a" and "b" are not left on a clock nobody tracks.
+    with pytest.raises(ApplyError):
+        supervisor._apply(stack("a", "b", "c"), full=True)
+    assert supervisor.sync_groups == []
+    assert [r.camera.name for r in supervisor.runtimes] == ["e"]
+
+    # An unrelated edit repairs the scene instead of being refused for it.
+    supervisor._apply(stack("a", "b", "c", fps=15), full=False)
+    names = sorted(r.camera.name for r in supervisor.runtimes)
+    assert names == ["a", "b", "c", "e"]
+    (group,) = supervisor.sync_groups
+    assert group.epoch_ns
+    assert all(
+        r.process.group is group for r in supervisor.runtimes if isinstance(r.process, SyncMember)
+    )

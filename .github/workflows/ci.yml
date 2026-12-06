@@ -180,6 +180,10 @@ jobs:
         timeout-minutes: 3
         run: docker run --rm --network none -i --entrypoint bash vcam:ci -s < scripts/smoke-control-container.sh
 
+      - name: Render a clock stream with the packaged ffmpeg
+        timeout-minutes: 3
+        run: docker run --rm --network none -i --entrypoint bash vcam:ci -s < scripts/smoke-render-container.sh
+
       - name: Verify packaged synchronization backend
         run: >-
           docker run --rm --entrypoint python vcam:ci -c

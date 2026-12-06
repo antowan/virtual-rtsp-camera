@@ -27,7 +27,7 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-## [0.8.0] - 2026-12-05
+## [0.8.0] - 2026-12-06
 
 ### Added
 
@@ -75,9 +75,10 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     disruption plans. Reads and completed changes record the config revision
     (`seen_revision`), so a change can be made against exactly what was read.
   - Changes are safe to resend: each takes an `idempotency_key`, and resending
-    it returns the original operation. Writes wait up to 60 s for an answer; a
-    write with no answer fails with `outcome_unknown`. A failed operation
-    raises `OperationFailed`.
+    it returns the original operation. A key whose operation the engine no
+    longer keeps is refused (`409 idempotency_key_expired`) rather than run
+    twice. Writes wait up to 60 s for an answer; a write with no answer fails
+    with `outcome_unknown`. A failed operation raises `OperationFailed`.
   - On an engine that serves v2 and owns a `version: 2` config, `vcam camera`
     and `vcam config` use `/api/v2`: cameras by ID, `--dry-run` and
     `--allow-disruption` on changes. A change is sent against the revision the

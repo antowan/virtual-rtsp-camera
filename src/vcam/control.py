@@ -102,6 +102,8 @@ MAX_EVENTS = 1000
 MAX_OPERATIONS = 1000
 MAX_LOG_RECORDS = 2000
 MAX_PLANS = 16
+#: Optimistic attempts at a write before it is prepared under the write lock.
+WRITE_ATTEMPTS = 3
 
 
 # -- discovery files ----------------------------------------------------------
@@ -446,6 +448,8 @@ class _Plan:
     created_at: float = field(default_factory=time.time)
     v2_disruptive: bool | None = None
     """Whether the v2 rendering restarts more than it edits; None for v1 plans."""
+    v2: StackV2 | None = None
+    """The v2 document the plan was rendered from; None for v1 plans."""
 
     @property
     def disruptive(self) -> bool:
@@ -584,7 +588,15 @@ class Controller:
         self.logs = LogBuffer(redact=(self.token,))
         self._lock = threading.RLock()
         self._mutation = threading.Lock()
+        """Serializes the short check-and-submit step of every write.
+
+        Slow media admission runs before it is taken, so an engine stop or a
+        camera action never waits for another request's ffprobe or render.
+        """
         self.media_slots = threading.BoundedSemaphore(2)
+        """Workers for asset and diagnostic probes."""
+        self.admission_slots = threading.BoundedSemaphore(2)
+        """Workers for configuration admission, apart from probes."""
         self._operations: collections.OrderedDict[str, Operation] = collections.OrderedDict()
         self._idempotency: collections.OrderedDict[str, tuple[str, str]] = collections.OrderedDict()
         self._plans: collections.OrderedDict[str, _Plan] = collections.OrderedDict()
@@ -1083,13 +1095,23 @@ class Controller:
         with self._lock:
             entry = self._idempotency.get(idempotency_key)
             operation = self._operations.get(entry[0]) if entry else None
-        if entry is None or operation is None:
+        if entry is None:
             return None
         if entry[1] != _fingerprint(kind, payload):
             raise ControlError(
                 422,
                 "idempotency_key_reused",
                 "Idempotency-Key was already used for a different request",
+            )
+        if operation is None:
+            # The key outlived its operation record. Running the request again
+            # would do it twice, which is what the key is there to prevent.
+            raise ControlError(
+                409,
+                "idempotency_key_expired",
+                "the operation for this Idempotency-Key is no longer kept; "
+                "read the current state before sending the change with a new key",
+                {"operation_id": entry[0]},
             )
         return operation.to_dict()
 
@@ -1284,7 +1306,7 @@ class Controller:
         self, target: CameraStack, plan: ChangePlan, v2: StackV2 | None = None
     ) -> MediaAdmission:
         """Check listeners and media; ``v2`` reports per-source reasons by v2 ID."""
-        if not self.media_slots.acquire(blocking=False):
+        if not self.admission_slots.acquire(blocking=False):
             raise ControlError(429, "admission_busy", "all media inspection workers are busy")
         try:
             snap = self._admission_snapshot()
@@ -1321,7 +1343,43 @@ class Controller:
             # Diagnostics from codecs, capture parsers or paths can contain credentials.
             raise ControlError(422, "media_preflight_failed", MEDIA_PREFLIGHT_FAILED) from exc
         finally:
-            self.media_slots.release()
+            self.admission_slots.release()
+
+    def _unchanged(self, revision: str, owner_revision: str) -> bool:
+        """Whether the file and the runtime's target are still what a change read.
+
+        Called under ``_mutation`` after admission ran without it: a change
+        prepared against an older state is prepared again.
+        """
+        return self.expected_revision == owner_revision and self._read().revision == revision
+
+    def _admitted_write(
+        self,
+        prepare: Callable[[], tuple[str, str, Callable[[], dict[str, Any]]]],
+        reuse: Callable[[], dict[str, Any] | None],
+    ) -> dict[str, Any]:
+        """Run ``prepare`` (edit, validate, admit) outside the write lock.
+
+        ``prepare`` returns the file and runtime revisions it read and a
+        ``finish`` step that submits the change. ``finish`` runs under
+        ``_mutation`` only if neither revision moved meanwhile; otherwise the
+        change is prepared again, and after a few contended attempts it is
+        prepared under the lock, so it always completes or fails on its own
+        merits. ``reuse`` replays an earlier request with the same key.
+        """
+        for _ in range(WRITE_ATTEMPTS):
+            if (reused := reuse()) is not None:
+                return reused
+            revision, owner_revision, finish = prepare()
+            with self._mutation:
+                if (reused := reuse()) is not None:
+                    return reused
+                if self._unchanged(revision, owner_revision):
+                    return finish()
+        with self._mutation:
+            if (reused := reuse()) is not None:
+                return reused
+            return prepare()[2]()
 
     def _edit_cameras(
         self,
@@ -1331,9 +1389,8 @@ class Controller:
         idempotency_key: str | None,
         edit: Callable[[CommentedMap, CameraStack], None],
     ) -> dict[str, Any]:
-        with self._mutation:
-            if (reused := self._reuse(idempotency_key, kind, payload)) is not None:
-                return reused
+        def prepare() -> tuple[str, str, Callable[[], dict[str, Any]]]:
+            owner_revision = self.expected_revision
             document = self._read()
             self._check_precondition(document, if_match)
             if config_version(document.data) == 2:
@@ -1348,7 +1405,7 @@ class Controller:
             plan = plan_changes(self.target_stack, target)
             if plan.disruptive:
                 proposal = _Plan(
-                    uuid.uuid4().hex, document.revision, self.expected_revision, text, target, plan
+                    uuid.uuid4().hex, document.revision, owner_revision, text, target, plan
                 )
                 raise ControlError(
                     409,
@@ -1356,18 +1413,26 @@ class Controller:
                     "this change restarts the engine; review the plan and apply it explicitly",
                     self._store_plan(proposal),
                 )
-            return self._commit_and_apply(
-                kind,
-                document.revision,
-                text,
-                target,
-                plan,
-                False,
-                idempotency_key,
-                payload,
-                owner_revision=document.revision,
-                document=text,
-            )
+            admission = None if plan.restart_required else self._admit(target, plan)
+
+            def finish() -> dict[str, Any]:
+                return self._commit_and_apply(
+                    kind,
+                    document.revision,
+                    text,
+                    target,
+                    plan,
+                    False,
+                    idempotency_key,
+                    payload,
+                    owner_revision=document.revision,
+                    document=text,
+                    admission=admission,
+                )
+
+            return document.revision, owner_revision, finish
+
+        return self._admitted_write(prepare, lambda: self._reuse(idempotency_key, kind, payload))
 
     def _commit_and_apply(
         self,
@@ -1557,13 +1622,16 @@ class Controller:
         allow_disruption: bool,
         if_match: str | None,
         idempotency_key: str | None,
+        v2: bool = False,
     ) -> dict[str, Any]:
-        """Commit (when proposed) and converge to a previously reviewed plan."""
+        """Commit (when proposed) and converge to a previously reviewed plan.
+
+        ``v2`` reports admission failures in the v2 shape, per v2 ID.
+        """
         _require_bool(allow_disruption, "allow_disruption")
         payload = {"plan_id": plan_id, "allow_disruption": allow_disruption}
-        with self._mutation:
-            if (reused := self._reuse(idempotency_key, "config.apply", payload)) is not None:
-                return reused
+
+        def prepare() -> tuple[str, str, Callable[[], dict[str, Any]]]:
             document = self._read()
             _match(if_match, document.revision)
             with self._lock:
@@ -1584,21 +1652,35 @@ class Controller:
                     "this plan restarts more than it changes; set allow_disruption",
                     plan.plan.to_dict(),
                 )
-            accepted = self._commit_and_apply(
-                "config.apply",
-                plan.base_revision,
-                plan.text,
-                plan.target,
-                plan.plan,
-                plan.plan.disruptive,
-                idempotency_key,
-                payload,
-                owner_revision=plan.owner_revision,
-                document=plan.document,
+            admission = (
+                None
+                if plan.plan.restart_required
+                else self._admit(plan.target, plan.plan, self._v2_of(plan) if v2 else None)
             )
-            with self._lock:
-                self._plans.pop(plan_id, None)
-            return accepted
+
+            def finish() -> dict[str, Any]:
+                accepted = self._commit_and_apply(
+                    "config.apply",
+                    plan.base_revision,
+                    plan.text,
+                    plan.target,
+                    plan.plan,
+                    plan.plan.disruptive,
+                    idempotency_key,
+                    payload,
+                    owner_revision=plan.owner_revision,
+                    document=plan.document,
+                    admission=admission,
+                )
+                with self._lock:
+                    self._plans.pop(plan_id, None)
+                return accepted
+
+            return plan.base_revision, plan.owner_revision, finish
+
+        return self._admitted_write(
+            prepare, lambda: self._reuse(idempotency_key, "config.apply", payload)
+        )
 
     def reload(self) -> dict[str, Any]:
         """Preview converging to the file as it is on disk now.
@@ -1606,8 +1688,7 @@ class Controller:
         Reloading never changes the runtime by itself: callers apply the
         returned plan with ``apply(plan_id, if_match=base_revision)``.
         """
-        with self._mutation:
-            return self._store_plan(self._reload_plan())
+        return self._store_plan(self._reload_plan())
 
     def _reload_plan(self) -> _Plan:
         if self.store is None:
@@ -1654,6 +1735,7 @@ class Controller:
             base_revision=plan.base_revision,
         )
         plan.v2_disruptive = rendered["disruptive"]
+        plan.v2 = after
         return rendered
 
     def _check_v2(self, text: str) -> tuple[StackV2, CameraStack]:
@@ -1679,12 +1761,17 @@ class Controller:
                 [{"path": "", "code": exc.code, "message": redact_text(exc.message)}]
             ) from exc
 
+    def _v2_of(self, plan: _Plan) -> StackV2:
+        """The v2 document a plan converges to, for v2 IDs in its reasons."""
+        if plan.v2 is not None:
+            return plan.v2
+        if text_version(plan.document) == 2:
+            return self._check_v2(plan.document)[0]
+        return migrate_v1(plan.target)
+
     def _v2_plan(self, plan: _Plan) -> dict[str, Any]:
         """Admit and keep a configuration plan; render it in the v2 shape."""
-        if text_version(plan.document) == 2:
-            after, _ = self._check_v2(plan.document)
-        else:
-            after = migrate_v1(plan.target)
+        after = self._v2_of(plan)
         if not plan.plan.restart_required:
             self._admit(plan.target, plan.plan, after)
         self._keep_plan(plan)
@@ -1701,8 +1788,7 @@ class Controller:
         return self._v2_plan(self._new_plan(text, if_match))
 
     def reload_v2(self) -> dict[str, Any]:
-        with self._mutation:
-            return self._v2_plan(self._reload_plan())
+        return self._v2_plan(self._reload_plan())
 
     def _edit_v2(
         self,
@@ -1722,9 +1808,9 @@ class Controller:
         _require_bool(dry_run, "dry_run")
         _require_bool(allow_disruption, "allow_disruption")
         payload = {"request": payload, "allow_disruption": allow_disruption}
-        with self._mutation:
-            if not dry_run and (reused := self._reuse(idempotency_key, kind, payload)) is not None:
-                return reused
+
+        def prepare() -> tuple[str, str, Callable[[], dict[str, Any]]]:
+            owner_revision = self.expected_revision
             document = self._read()
             self._check_precondition(document, if_match)
             if config_version(document.data) != 2:
@@ -1738,19 +1824,13 @@ class Controller:
             plan = plan_changes(self.target_stack, target)
             admission = None if plan.restart_required else self._admit(target, plan, after)
             proposal = _Plan(
-                uuid.uuid4().hex,
-                document.revision,
-                self.expected_revision,
-                text,
-                target,
-                plan,
-                text,
+                uuid.uuid4().hex, document.revision, owner_revision, text, target, plan, text
             )
             rendered = self._render_v2(proposal, after)
             if dry_run or (proposal.disruptive and not allow_disruption):
                 self._keep_plan(proposal)
             if dry_run:
-                return rendered
+                return document.revision, owner_revision, lambda: rendered
             if proposal.disruptive and not allow_disruption:
                 raise ControlError(
                     409,
@@ -1759,19 +1839,28 @@ class Controller:
                     "repeat the request with allow_disruption=true",
                     {"plan": rendered},
                 )
-            return self._commit_and_apply(
-                kind,
-                document.revision,
-                text,
-                target,
-                plan,
-                plan.disruptive,
-                idempotency_key,
-                payload,
-                owner_revision=document.revision,
-                document=text,
-                admission=admission,
-            )
+
+            def finish() -> dict[str, Any]:
+                return self._commit_and_apply(
+                    kind,
+                    document.revision,
+                    text,
+                    target,
+                    plan,
+                    plan.disruptive,
+                    idempotency_key,
+                    payload,
+                    owner_revision=document.revision,
+                    document=text,
+                    admission=admission,
+                )
+
+            return document.revision, owner_revision, finish
+
+        if dry_run:
+            # A preview changes nothing: it needs no lock and replays no key.
+            return prepare()[2]()
+        return self._admitted_write(prepare, lambda: self._reuse(idempotency_key, kind, payload))
 
     def _check_camera(
         self, values: dict[str, Any], current: StackV2, replacing: str | None

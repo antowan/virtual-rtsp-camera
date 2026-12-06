@@ -84,7 +84,12 @@ def render_recipe(camera: CameraSpec, rate: Fraction) -> list[str]:
 
     Every decoded frame becomes one output frame with timestamps renumbered
     from zero, so the render has the source's frame count and starts with an
-    IDR. Closed GOPs without B-frames keep every keyframe a clean join point.
+    IDR. The time base is set to exactly one frame and frames are numbered in
+    integers: ``setpts=N/FRAME_RATE/TB`` is computed in floating point and
+    some ffmpeg releases (7.1) truncate it a tick early, which admission
+    rejects; ``scripts/smoke-render-container.sh`` checks the packaged
+    image's ffmpeg in CI. Closed GOPs without B-frames keep every keyframe a
+    clean join point.
     """
     video = camera.video
     filters = []
@@ -92,14 +97,18 @@ def render_recipe(camera: CameraSpec, rate: Fraction) -> list[str]:
     if size is not None:
         filters.append(f"scale={size[0]}:{size[1]}")
     filters += simulation_filters(camera.model_copy(update={"video": VideoSettings()}))
-    filters.append("setpts=N/FRAME_RATE/TB")
+    filters += [f"settb={rate.denominator}/{rate.numerator}", "setpts=N"]
     gop = video.gop or (
         int(MAX_GOP_SECONDS * rate)
         if camera.simulation.mode is SimulationMode.DEGRADED
         else max(1, round(DEFAULT_GOP_SECONDS * rate))
     )
     encoder = video.ffmpeg_encoder
-    recipe = ["-map", "0:v:0", "-vf", ",".join(filters), "-fps_mode", "passthrough"]
+    # Frames already arrive one per tick, so constant-rate output neither drops
+    # nor repeats any; it makes the muxer record the exact rate, which some
+    # ffmpeg releases (7.1) otherwise derive without the last frame.
+    output_rate = f"{rate.numerator}/{rate.denominator}"
+    recipe = ["-map", "0:v:0", "-vf", ",".join(filters), "-fps_mode", "cfr", "-r", output_rate]
     recipe += ["-c:v", encoder]
     if encoder in SOFTWARE_ENCODERS:
         recipe += ["-preset", video.preset, "-tune", "zerolatency"]
