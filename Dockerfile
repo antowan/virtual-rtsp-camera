@@ -7,7 +7,7 @@
 #   test    - unit test suite      (docker build --target test)
 #   runtime - lean serving image   (default; bundles ffmpeg + MediaMTX)
 
-ARG PYTHON_VERSION=3.12
+ARG PYTHON_VERSION=3.14
 
 # ---------------------------------------------------------------------------
 # Build the wheel

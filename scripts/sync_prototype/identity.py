@@ -24,10 +24,22 @@ def identified_packet(data: bytes, view: int, generation: int, global_frame: int
     return len(nal).to_bytes(4, "big") + nal + data
 
 
+def _side_data_entries(frame) -> list:
+    # Since PyAV 18, iterating side_data yields one key per type, so the
+    # encoder's own unregistered SEI hides ours. Indexing still reaches every
+    # entry, and len() counts types, so read by position until IndexError.
+    entries = []
+    while True:
+        try:
+            entries.append(frame.side_data[len(entries)])
+        except IndexError:
+            return entries
+
+
 def decoded_identity(frame) -> tuple[int, int, int]:
     identities = [
         bytes(side)
-        for side in frame.side_data
+        for side in _side_data_entries(frame)
         if side.type.name == "SEI_UNREGISTERED" and bytes(side).startswith(IDENTITY_UUID)
     ]
     if len(identities) != 1 or len(identities[0]) != len(IDENTITY_UUID) + IDENTITY.size:

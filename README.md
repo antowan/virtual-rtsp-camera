@@ -89,7 +89,7 @@ uv run vcam run -s videos/cam1.mp4 --simulation flaky \
 docker pull konekuto/vcam:latest
 ```
 
-**Python CLI** — requires Python ≥ 3.10, [uv](https://docs.astral.sh/uv/), and
+**Python CLI** — requires Python ≥ 3.11, [uv](https://docs.astral.sh/uv/), and
 `ffmpeg`/`ffprobe` on `PATH`:
 
 ```bash
