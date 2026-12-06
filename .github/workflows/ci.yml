@@ -19,7 +19,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
 
@@ -27,7 +27,7 @@ jobs:
         run: uv sync --frozen --extra control
 
       # Style and typing are checked once, not per matrix entry: they do not
-      # vary by OS or interpreter, and ruff pins the 3.10 target itself.
+      # vary by OS or interpreter, and ruff pins the 3.11 target itself.
       - name: Ruff (lint)
         run: uv run --frozen --extra control ruff check .
 
@@ -44,13 +44,13 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
 
     steps:
       - uses: actions/checkout@v7
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
 
@@ -67,7 +67,7 @@ jobs:
         run: uv run --frozen --extra control --extra prototype --python ${{ matrix.python-version }} pytest
 
       - name: Live API, CLI, and RTSP continuity
-        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.14'
         timeout-minutes: 10
         env:
           VCAM_LIVE_TESTS: "1"

@@ -68,7 +68,7 @@ transient actions; a failed file write never changes the running streams.
 
 ## Credentials and remote clients
 
-All `/api/v1` endpoints, including readiness, OpenAPI and events, require
+All `/api/v1` and `/api/v2` endpoints, including readiness, OpenAPI and events, require
 `Authorization: Bearer <token>`. VCAM generates a private per-config token on
 first use. To supply your own, set `control.token_file` to a regular file owned
 by the service user with owner-only permissions and one random token on a
