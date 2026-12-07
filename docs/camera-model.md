@@ -805,7 +805,7 @@ feature whose capability is missing; they do not probe for `404`.
 | `config-plan`, `diagnostics`, `sse` | As v1 |
 | `replay-scenes` | Capture replays as scene members, on one shared timeline |
 | `camera-credentials` | Per-camera `auth`, changed without restarting streams |
-| `network-faults`, `recordings`, `metrics` | Reserved for later phases |
+| `network-faults`, `recordings`, `capture-cameras`, `metrics` | Reserved for later phases |
 
 Every capability above except the reserved ones and `camera-credentials` is
 offered from 0.8.0, the first release with `/api/v2`; `camera-credentials`
@@ -871,6 +871,10 @@ feature is in parentheses.
   path-scoped MediaMTX reader permissions, changed in place without restarting
   publishers.
 - **5b. Recordings** (`recordings`), proposed in [Recordings](recordings.md).
+- **Capture cameras** (`capture-cameras`), proposed in
+  [Capture cameras](capture-cameras.md) for 0.9.0: a network capture becomes a
+  sensor source next to files and live URLs, with an exact stream on a shared
+  capture port and derived streams on the camera's port.
 - Planned next: network faults and ONVIF identity.
 
 ## Open questions
