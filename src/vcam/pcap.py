@@ -39,7 +39,7 @@ def _layers() -> SimpleNamespace:
     except ImportError as exc:  # pragma: no cover - depends on the environment
         raise PcapError(
             "reading capture files requires scapy; install the replay extra with "
-            "`pip install 'vcam[replay]'` (or `uv sync --extra replay`)"
+            "`uv sync --extra replay` (or `uv tool install '.[replay]'` from a checkout)"
         ) from exc
 
     _scapy = SimpleNamespace(
