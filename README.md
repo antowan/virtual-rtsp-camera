@@ -98,23 +98,29 @@ uv run vcam --help
 uv run vcam doctor      # check your environment
 ```
 
-Or install the CLI globally:
+Or install the CLI globally, from a checkout or from the wheel attached to a
+[GitHub release](https://github.com/antowan/virtual-rtsp-camera/releases)
+(replace `0.8.0` with the release you want):
 
 ```bash
 uv tool install .
+uv tool install "vcam @ https://github.com/antowan/virtual-rtsp-camera/releases/download/v0.8.0/vcam-0.8.0-py3-none-any.whl"
 vcam --help
 ```
+
+vcam is not published on PyPI. The `vcam` package there is an unrelated
+project, so do not `pip install vcam`.
 
 Capture replay needs `scapy`, an optional extra:
 
 ```bash
-uv sync --extra replay          # or: pip install 'vcam[replay]'
+uv sync --extra replay          # or, installed globally: uv tool install '.[replay]'
 ```
 
 Synchronized playback needs `PyAV`, also an optional extra (Docker images include it):
 
 ```bash
-uv sync --extra sync            # or: pip install 'vcam[sync]'
+uv sync --extra sync            # or, installed globally: uv tool install '.[sync]'
 ```
 
 ## How it works

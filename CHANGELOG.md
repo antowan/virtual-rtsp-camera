@@ -40,6 +40,12 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `camera-credentials`. `vcam urls` and the run summary embed each camera's
   own credentials. Version 1 files cannot set them.
 
+### Fixed
+
+- The README and the error for a missing `scapy` no longer suggest
+  `pip install vcam`: vcam is not on PyPI, and the `vcam` package there is an
+  unrelated project. The README shows how to install from a release wheel.
+
 ## [0.8.0] - 2026-12-06
 
 ### Added
