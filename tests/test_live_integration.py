@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import platform
@@ -1661,6 +1662,173 @@ def test_camera_credentials_change_on_a_running_engine(tmp_path: Path) -> None:
                 if process.poll() is None:
                     process.terminate()
                     process.wait(timeout=10)
+            engine.terminate()
+            try:
+                assert engine.wait(timeout=30) == 0, log_path.read_text()
+            except subprocess.TimeoutExpired:
+                engine.kill()
+                engine.wait(timeout=5)
+                raise
+    assert not list((state / "control").glob("*.json"))
+
+
+INGEST_CONFIG = """\
+version: 2
+server: {{host: 127.0.0.1, rtsp_port: {rtsp}, api_port: {api}, rtp_port: {rtp}}}
+control: {{enabled: true, port: 0}}
+cameras: []
+"""
+
+
+def test_simulator_feed_is_listed_announced_and_played(tmp_path: Path) -> None:
+    """Input catalog step 3: a publisher on the ingest is a feed, and a camera relays it."""
+    import random
+    import sys
+
+    from vcam.control import read_token_file
+    from vcam.control_client import ControlClientError
+    from vcam.control_client_v2 import ControlClientV2
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.fail("ffmpeg and ffprobe are required for VCAM_LIVE_TESTS=1")
+    resolve_binary(allow_download=False)
+    rtsp, api, ingest_port = _free_port(), _free_port(), _free_port()
+    config = tmp_path / "cameras.yaml"
+    config.write_text(
+        INGEST_CONFIG.format(rtsp=rtsp, api=api, rtp=random.randrange(20000, 40000, 8))
+    )
+    state = tmp_path / "state"
+    log_path = tmp_path / "run.log"
+    publisher: subprocess.Popen | None = None
+
+    with log_path.open("w") as log:
+        engine = subprocess.Popen(
+            [sys.executable, "-m", "vcam", "run", "-c", str(config)],
+            env={**os.environ, "VCAM_STATE_DIR": str(state)},
+            stdout=log, stderr=subprocess.STDOUT, cwd=tmp_path,
+        )  # fmt: skip
+        try:
+            wait_until(
+                lambda: any((state / "control").glob("*.json")) or engine.poll() is not None,
+                timeout=60,
+            )
+            assert engine.poll() is None, log_path.read_text()
+            descriptor = json.loads(next((state / "control").glob("*.json")).read_text())
+            token = read_token_file(Path(descriptor["token_file"]))
+            client = ControlClientV2.connect(descriptor["endpoint"], token=token)
+
+            def ready() -> bool:
+                try:
+                    return bool(client.http.request("GET", "ready")["ready"])
+                except ControlClientError as exc:
+                    if exc.status != 503:
+                        raise
+                    return False
+
+            wait_until(ready, timeout=60)
+            client.require("ingest-feeds")
+            assert client.ingest() == {"enabled": False, "feeds": []}
+
+            # Turning the ingest on restarts the engine, and the plan says so.
+            assert client.put_ingest(rtsp_port=ingest_port, dry_run=True)["disruptive"]
+            with pytest.raises(ControlClientError) as refused:
+                client.put_ingest(rtsp_port=ingest_port)
+            assert refused.value.code == "disruption_required"
+            turned_on = client.put_ingest(rtsp_port=ingest_port, allow_disruption=True, timeout=90)
+            assert turned_on["status"] == "succeeded", turned_on
+            wait_until(ready, timeout=60)
+            quiet = client.ingest()
+            assert quiet["publish_url"] == f"rtsp://sim@127.0.0.1:{ingest_port}/sim/<camera-id>"
+            assert quiet["feeds"] == [] and not quiet["password_set"]
+
+            announced: list[dict] = []
+
+            def follow() -> None:
+                listener = ControlClientV2.connect(descriptor["endpoint"], token=token)
+                with contextlib.suppress(ControlClientError):
+                    for event in listener.events():
+                        if event.event == "ingest":
+                            announced.append({k: event.data[k] for k in ("id", "ready")})
+
+            threading.Thread(target=follow, daemon=True).start()
+
+            def feed() -> dict | None:
+                feeds = client.ingest()["feeds"]
+                return next((f for f in feeds if f["id"] == "anpr-front"), None)
+
+            publisher = subprocess.Popen(
+                ["ffmpeg", "-nostdin", "-v", "error", "-re", "-f", "lavfi", "-i",
+                 "testsrc2=size=320x240:rate=25", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                 "-preset", "veryfast", "-tune", "zerolatency", "-g", "25", "-bf", "0",
+                 "-f", "rtsp", "-rtsp_transport", "tcp",
+                 f"rtsp://sim:@127.0.0.1:{ingest_port}/sim/anpr-front"],
+                stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+            )  # fmt: skip
+            wait_until(lambda: (found := feed()) is not None and found["ready"], timeout=30)
+            assert feed() == {
+                "id": "anpr-front",
+                "path": "sim/anpr-front",
+                "source": f"rtsp://127.0.0.1:{ingest_port}/sim/anpr-front",
+                "ready": True,
+                "tracks": ["H264"],
+                "in_use_by": [],
+            }
+            wait_until(lambda: {"id": "anpr-front", "ready": True} in announced, timeout=15)
+
+            # The manifest names the address the simulator publishes to; the camera reads locally.
+            cameras = client.ingest_manifest(
+                {
+                    "schema": "eais-sim-streams/1",
+                    "cameras": [
+                        {
+                            "id": "anpr-front",
+                            "ingest_url": f"rtsp://sim-host.lan:{ingest_port}/sim/anpr-front",
+                            "codec": "h264",
+                            "width": 320,
+                            "height": 240,
+                            "fps": 25,
+                        }
+                    ],
+                }
+            )
+            assert cameras[0]["sensors"][0]["source"] == (
+                f"rtsp://127.0.0.1:{ingest_port}/sim/anpr-front"
+            )
+            assert client.cameras() == []
+            assert client.create_camera(cameras[0], timeout=90)["status"] == "succeeded"
+
+            def status() -> str:
+                return client.camera("anpr-front")["state"]["status"]
+
+            wait_until(lambda: status() == "running", timeout=60)
+            url = next(u["url"] for u in client.urls() if u.get("camera") == "anpr-front")
+
+            def decodes() -> bool:
+                try:
+                    return stream_format(url)["width"] == 320
+                except subprocess.CalledProcessError:
+                    return False
+
+            wait_until(decodes, timeout=30)
+            assert feed()["in_use_by"] == [{"camera": "anpr-front", "sensor": "cam"}]
+
+            # The simulator stops: the feed a camera reads stays listed, not publishing.
+            publisher.terminate()
+            publisher.wait(timeout=10)
+            wait_until(lambda: {"id": "anpr-front", "ready": False} in announced, timeout=30)
+            silent = feed()
+            assert silent is not None and not silent["ready"] and silent["in_use_by"]
+            wait_until(
+                lambda: (
+                    client.camera("anpr-front")["state"]["streams"][0]["status"]
+                    == "waiting-for-source"
+                ),
+                timeout=60,
+            )
+        finally:
+            if publisher is not None and publisher.poll() is None:
+                publisher.kill()
+                publisher.wait(timeout=5)
             engine.terminate()
             try:
                 assert engine.wait(timeout=30) == 0, log_path.read_text()

@@ -36,6 +36,7 @@ CAPABILITIES = [
     "capture-cameras",
     "config-plan",
     "diagnostics",
+    "ingest-feeds",
     "replay-scenes",
     "scene-actions",
     "scenes",

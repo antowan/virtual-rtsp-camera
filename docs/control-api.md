@@ -153,7 +153,12 @@ only the cameras, clocks and replays they affect. With capability
 they start, stop and restart together. With capability `assets`, `GET /assets`
 lists the media files under `control.media_roots` and `POST /assets/probe`
 describes one of them; with capability `asset-roots`, `PUT /assets/roots`
-replaces the roots. See [Assets](camera-model.md#assets). v2 events (`camera`, `stream`, `scene`, plus `engine`
+replaces the roots. See [Assets](camera-model.md#assets). With capability
+`ingest-feeds`, `GET /ingest` lists the simulator feeds publishing to the
+ingest, `POST /ingest/manifest` turns a simulator manifest into cameras
+without creating them, `PUT` and `DELETE /ingest` turn the ingest on and
+off, and an `ingest` event says when a feed starts or stops. See
+[Simulator ingest](camera-model.md#simulator-ingest). v2 events (`camera`, `stream`, `scene`, plus `engine`
 and `config`) name cameras by ID and have their own cursors; a v1
 `Last-Event-ID` returns `409 event_cursor_wrong_instance`.
 

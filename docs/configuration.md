@@ -124,6 +124,10 @@ The credential-free `ingest_url` in the manifest is still readable locally.
 An existing anonymous simulator development ingest can also be used: leave
 the VCAM `ingest` block out to avoid starting a second listener.
 
+On a running engine, `vcam ingest` lists the feeds publishing to the ingest
+and the address to publish to. The control API does the same and can turn
+the ingest on: see [Simulator ingest](camera-model.md#simulator-ingest).
+
 ### Importing `sim-streams.json`
 
 ```bash

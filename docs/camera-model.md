@@ -461,6 +461,8 @@ engine without the field serves v1 only.
 | `POST /diagnostics/doctor`, `/diagnostics/probe` | Probe accepts `{"source":…}` or `{"camera":id,"sensor":id}` |
 | `GET /assets`, `POST /assets/probe` | Files under configured media roots (capability `assets`; see [Assets](#assets)) |
 | `PUT /assets/roots` | Replace the media roots (capability `asset-roots`; see [Assets](#assets)) |
+| `GET /ingest`, `POST /ingest/manifest` | The simulator ingest, the feeds publishing to it, and the cameras a simulator manifest describes (capability `ingest-feeds`; see [Simulator ingest](#simulator-ingest)) |
+| `PUT /ingest`, `DELETE /ingest` | Turn the ingest on, change it, or turn it off (capability `ingest-feeds`) |
 
 ### Compatibility
 
@@ -574,6 +576,77 @@ roots, `GET /assets` returns an empty list.
 `path` is relative to the root, uses `/` and must not contain `..`, empty or
 hidden segments. A path that resolves outside its root, including through a
 symbolic link, is reported as not found, and listings leave such links out.
+
+### Simulator ingest
+
+Capability `ingest-feeds`. The [ingest](configuration.md#live-sources-and-simulator-ingest)
+is a separate RTSP listener the simulator publishes its cameras to, each at
+`sim/<camera-id>`. A **feed** is one of those paths. A camera plays a feed
+by naming it as a sensor `source`, like any live URL.
+
+- `GET /ingest` describes the ingest and its feeds:
+
+  ```json
+  {
+    "enabled": true,
+    "host": "127.0.0.1",
+    "rtsp_port": 8654,
+    "publish_url": "rtsp://sim@127.0.0.1:8654/sim/<camera-id>",
+    "password_set": false,
+    "feeds": [
+      {
+        "id": "anpr-front",
+        "path": "sim/anpr-front",
+        "source": "rtsp://127.0.0.1:8654/sim/anpr-front",
+        "ready": true,
+        "tracks": ["H264"],
+        "in_use_by": [{"camera": "anpr-front", "sensor": "cam"}]
+      }
+    ]
+  }
+  ```
+
+  - Without an `ingest` section the answer is `{"enabled": false, "feeds": []}`.
+  - `publish_url` is where the simulator publishes, as user `sim`. The
+    password is never returned; `password_set` says whether there is one.
+    An ingest that listens on every interface (`host: 0.0.0.0`) has no
+    address of its own: pass `?host=` with the address the simulator reaches
+    the engine at, as for `GET /urls`.
+  - `feeds` lists the paths that publish now, read from the ingest server
+    about once a second, and the feeds a camera reads even while they do
+    not publish (`ready: false`). A feed nobody reads leaves the list when
+    its publisher stops.
+  - `source` is the value to put in a sensor. It is the address the engine
+    itself reads the feed at, without credentials.
+  - `tracks` names the codecs the publisher announced. Resolution and frame
+    rate come from `POST /diagnostics/probe` with the `source`.
+  - `in_use_by` lists the sensors whose source is this feed.
+- `POST /ingest/manifest` takes the content of the simulator's
+  `sim-streams.json` (schema `eais-sim-streams/1`) and answers
+  `{"cameras": [...]}`: one version 2 camera for each camera of the
+  manifest, with one sensor `cam`, one stream `main`, and the manifest's
+  resolution, frame rate and codec as the stream's `video` settings.
+  - It creates nothing. Send the cameras to keep to `POST /cameras`.
+  - A manifest camera that publishes to `sim/<id>` on this engine's ingest
+    port gets the feed's `source`, whatever host the manifest names: the
+    simulator's address for the engine is not the one the engine reads at.
+    Other URLs are kept as written.
+  - The manifest is checked as `vcam import-sim` checks it, and camera IDs
+    must be valid and unique. Errors are `422 validation_failed` with paths
+    into the manifest (`cameras.0.width`). At most 256 cameras.
+- `PUT /ingest` with any of `{"host", "rtsp_port", "password"}` turns the
+  ingest on or changes it. A field left out keeps its value (or its default
+  when the ingest was off), so `{}` turns the ingest on with its defaults,
+  and a client that never reads the password can change the port. It is a
+  configuration change: it takes `If-Match` and `dry_run`. **Adding,
+  changing or removing the ingest restarts the engine**, so the plan is
+  disruptive and the write needs `allow_disruption=true`
+  ([Impact and confirmation](#impact-and-confirmation)).
+- `DELETE /ingest` turns the ingest off, with the same plan. Cameras that
+  read its feeds stay configured and wait for their source.
+- A feed that does not publish can be used: the stream is
+  `waiting-for-source` (its camera shows `starting`) and connects when the
+  simulator starts.
 
 ### Impact and confirmation
 
@@ -799,6 +872,7 @@ Messages never contain credentials.
 | `camera` | `{id, status}`; `removed` when deleted |
 | `stream` | `{camera, stream, status}` |
 | `scene` | `{id, status, epoch_ns}` |
+| `ingest` | `{id, ready}`: a simulator feed started or stopped publishing (capability `ingest-feeds`) |
 | `resync` | Refetch snapshots, then resubscribe |
 
 ### Capabilities
@@ -818,17 +892,18 @@ feature whose capability is missing; they do not probe for `404`.
 | `sync-transcode` | Transcoded renditions and effects on synchronized sensors |
 | `assets` | Media roots, file listing and asset probe |
 | `asset-roots` | Media roots set through the API (`PUT /assets/roots`) |
+| `ingest-feeds` | The simulator ingest and its feeds (`/ingest`), and the `ingest` event ([Simulator ingest](#simulator-ingest)) |
 | `config-plan`, `diagnostics`, `sse` | As v1 |
 | `replay-scenes` | Capture replays as scene members, on one shared timeline |
 | `camera-credentials` | Per-camera `auth`, changed without restarting streams |
 | `capture-cameras` | Network captures as sensor sources, with an exact stream on the capture port ([Capture cameras](capture-cameras.md)) |
-| `network-faults`, `recordings`, `encoders`, `device-cameras`, `destinations`, `ingest-feeds`, `network-inputs`, `metrics` | Reserved for later phases |
+| `network-faults`, `recordings`, `encoders`, `device-cameras`, `destinations`, `network-inputs`, `metrics` | Reserved for later phases |
 
-Every capability above except the reserved ones, `camera-credentials` and
-`capture-cameras` is offered from 0.8.0, the first release with `/api/v2`;
-`camera-credentials` and `capture-cameras` come in 0.9.0. A feature added
-later comes with a new capability; a client hides it on engines that do not
-list it.
+Capabilities are offered from 0.8.0, the first release with `/api/v2`, except
+the reserved ones and these: `camera-credentials` and `capture-cameras` come
+in 0.9.0, `asset-roots` and `ingest-feeds` in the release after it. A feature
+added later comes with a new capability; a client hides it on engines that do
+not list it.
 
 ## Migration from v1
 
@@ -905,9 +980,9 @@ feature is in parentheses.
 - **Input catalog** (`asset-roots`, `ingest-feeds`, `network-inputs`),
   described in [Input catalog](input-catalog.md): the engine lists the inputs
   a camera can use, so a client picks a source instead of typing it. Media
-  roots are set through the API (`asset-roots`, implemented). Still proposed:
-  simulator feeds listed from the ingest, and network cameras found with
-  ONVIF discovery and saved by name.
+  roots are set through the API (`asset-roots`) and simulator feeds are
+  listed from the ingest (`ingest-feeds`); both are implemented. Still
+  proposed: network cameras found with ONVIF discovery and saved by name.
 - Planned next: network faults and ONVIF identity.
 
 ## Open questions
