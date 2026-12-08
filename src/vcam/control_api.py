@@ -946,8 +946,9 @@ def _v2_router(controller: Controller) -> APIRouter:
     @v2.post("/diagnostics/probe")
     def probe(body: ProbeSensor | ProbeSource) -> dict[str, Any]:
         def target() -> CameraSpec:
+            # A saved input is probed at its URL, with its stored credentials.
             if isinstance(body, ProbeSource):
-                return CameraSpec(name="probe", source=body.source)
+                return CameraSpec(name="probe", source=controller.resolve_source_v2(body.source))
             stack = controller.v2_views()[0].stack
             camera = next((c for c in stack.cameras if c.id == body.camera), None)
             if camera is None:
@@ -955,7 +956,7 @@ def _v2_router(controller: Controller) -> APIRouter:
             sensor = next((s for s in camera.sensors if s.id == body.sensor), None)
             if sensor is None:
                 raise ControlError(404, "sensor_not_found", f"no sensor {body.sensor!r}")
-            return CameraSpec(name="probe", source=sensor.source)
+            return CameraSpec(name="probe", source=stack.resolve(sensor.source))
 
         return _probe(controller, target)
 
@@ -1043,6 +1044,91 @@ def _v2_router(controller: Controller) -> APIRouter:
     ) -> JSONResponse:
         return change(
             controller.delete_ingest_v2,
+            dry_run=dry_run,
+            allow_disruption=allow_disruption,
+            if_match=if_match,
+            idempotency_key=idempotency_key,
+        )
+
+    @v2.get("/inputs")
+    def inputs() -> JSONResponse:
+        found, revision = controller.inputs_v2()
+        return tagged({"revision": revision, "inputs": found}, revision)
+
+    @v2.post("/inputs", status_code=202, response_model=OperationResult)
+    def create_input(
+        body: dict[str, Any] = REQUIRED_BODY,
+        dry_run: bool = False,
+        allow_disruption: bool = False,
+        if_match: str | None = Header(default=None),
+        idempotency_key: str | None = Header(default=None),
+    ) -> JSONResponse:
+        _reject_redacted(body)
+        return change(
+            controller.create_input_v2,
+            body,
+            dry_run=dry_run,
+            allow_disruption=allow_disruption,
+            if_match=if_match,
+            idempotency_key=idempotency_key,
+        )
+
+    @v2.get("/inputs/{input_id}")
+    def saved_input(input_id: str = Path(pattern=ID_PATTERN)) -> JSONResponse:
+        found, revision = controller.input_v2(input_id)
+        return tagged({"revision": revision, "input": found}, revision)
+
+    @v2.put("/inputs/{input_id}", status_code=202, response_model=OperationResult)
+    def replace_input(
+        input_id: str = Path(pattern=ID_PATTERN),
+        body: dict[str, Any] = REQUIRED_BODY,
+        dry_run: bool = False,
+        allow_disruption: bool = False,
+        if_match: str | None = Header(default=None),
+        idempotency_key: str | None = Header(default=None),
+    ) -> JSONResponse:
+        _reject_redacted(body)
+        return change(
+            controller.replace_input_v2,
+            input_id,
+            body,
+            dry_run=dry_run,
+            allow_disruption=allow_disruption,
+            if_match=if_match,
+            idempotency_key=idempotency_key,
+        )
+
+    @v2.patch("/inputs/{input_id}", status_code=202, response_model=OperationResult)
+    def patch_input(
+        input_id: str = Path(pattern=ID_PATTERN),
+        body: dict[str, Any] = REQUIRED_BODY,
+        dry_run: bool = False,
+        allow_disruption: bool = False,
+        if_match: str | None = Header(default=None),
+        idempotency_key: str | None = Header(default=None),
+    ) -> JSONResponse:
+        _reject_redacted(body)
+        return change(
+            controller.patch_input_v2,
+            input_id,
+            body,
+            dry_run=dry_run,
+            allow_disruption=allow_disruption,
+            if_match=if_match,
+            idempotency_key=idempotency_key,
+        )
+
+    @v2.delete("/inputs/{input_id}", status_code=202, response_model=OperationResult)
+    def delete_input(
+        input_id: str = Path(pattern=ID_PATTERN),
+        dry_run: bool = False,
+        allow_disruption: bool = False,
+        if_match: str | None = Header(default=None),
+        idempotency_key: str | None = Header(default=None),
+    ) -> JSONResponse:
+        return change(
+            controller.delete_input_v2,
+            input_id,
             dry_run=dry_run,
             allow_disruption=allow_disruption,
             if_match=if_match,

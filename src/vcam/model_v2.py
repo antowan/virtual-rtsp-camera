@@ -9,9 +9,11 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic_core import PydanticCustomError
 
 from .errors import ConfigError
 from .models import (
@@ -31,7 +33,15 @@ from .models import (
     VideoSettings,
     render_problems,
 )
-from .sources import LIVE_READ_TIMEOUT, is_capture_source, is_live_source, parse_source
+from .sources import (
+    LIVE_READ_TIMEOUT,
+    is_capture_source,
+    is_input_ref,
+    is_live_source,
+    parse_input_ref,
+    parse_source,
+    with_credentials,
+)
 
 SensorKind = Literal["file", "live", "capture"]
 
@@ -43,6 +53,26 @@ DEFAULT_CAPTURE_PORT = 8600
 def _check_id(value: str, what: str) -> str:
     if not CAMERA_NAME_RE.fullmatch(value):
         raise ValueError(f"{what} {value!r} must match [A-Za-z0-9][A-Za-z0-9_.-]*")
+    return value
+
+
+def _is_live(source: Path | str) -> bool:
+    """A live URL, or a saved input, which always names one."""
+    return is_live_source(source) or is_input_ref(source)
+
+
+def _parse_v2_source(value: Path | str, *, rendition: bool) -> Path | str:
+    """A file path, a live URL or an ``input://`` reference.
+
+    A sensor names an input, a stream names one of its renditions.
+    """
+    if not is_input_ref(value):
+        return parse_source(value)
+    named = parse_input_ref(str(value))[1] is not None
+    if named and not rendition:
+        raise ValueError("a sensor names an input as input://<id>; a rendition is a stream source")
+    if rendition and not named:
+        raise ValueError("a stream names a rendition as input://<id>/<rendition>")
     return value
 
 
@@ -71,7 +101,7 @@ class SensorSpec(BaseModel):
     @field_validator("source", mode="before")
     @classmethod
     def _parse_source(cls, value: Path | str) -> Path | str:
-        return parse_source(value)
+        return _parse_v2_source(value, rendition=False)
 
     @field_validator("sdp")
     @classmethod
@@ -104,11 +134,11 @@ class SensorSpec(BaseModel):
 
     @property
     def is_live(self) -> bool:
-        return is_live_source(self.source)
+        return _is_live(self.source)
 
     @property
     def kind(self) -> SensorKind:
-        if is_live_source(self.source):
+        if _is_live(self.source):
             return "live"
         return "capture" if is_capture_source(self.source) else "file"
 
@@ -148,7 +178,7 @@ class StreamSpec(BaseModel):
     @field_validator("source", mode="before")
     @classmethod
     def _parse_source(cls, value: Path | str | None) -> Path | str | None:
-        return None if value is None else parse_source(value)
+        return None if value is None else _parse_v2_source(value, rendition=True)
 
 
 class CameraV2(BaseModel):
@@ -200,7 +230,7 @@ class CameraV2(BaseModel):
         for stream in self.streams:
             if stream.source is None:
                 continue
-            if is_live_source(stream.source) != self.is_live:
+            if _is_live(stream.source) != self.is_live:
                 kind = "an upstream URL" if self.is_live else "a file"
                 raise ValueError(
                     f"camera {self.id!r}: stream {stream.name!r} source must be {kind}, "
@@ -348,6 +378,109 @@ class ReplayV2(BaseModel):
         return self.path or self.id
 
 
+def _input_url(value: str) -> str:
+    """A live URL of a saved input: its credentials are stored apart, in ``auth``."""
+    if not isinstance(parse_source(value), str):
+        raise ValueError("an input URL must start with rtsp:// or udp://")
+    parsed = urlsplit(value)
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("write the username and password in auth, not in the URL")
+    return value
+
+
+_NO_CONTROL = r"^[^\x00-\x1f\x7f]+$"
+
+
+class InputAuth(BaseModel):
+    """What a network camera asks of its readers. Never returned by the API."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    username: str = Field(min_length=1, max_length=128, pattern=_NO_CONTROL)
+    password: str = Field(min_length=1, max_length=256, pattern=_NO_CONTROL)
+
+
+class RenditionSpec(BaseModel):
+    """Another stream of the same device, such as its sub stream."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    url: str
+
+    @field_validator("name")
+    @classmethod
+    def _check_name(cls, value: str) -> str:
+        return _check_id(value, "rendition name")
+
+    @field_validator("url")
+    @classmethod
+    def _check_url(cls, value: str) -> str:
+        return _input_url(value)
+
+
+class OnvifRef(BaseModel):
+    """Where the device was found, kept for display and for a later lookup."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    service: str = Field(max_length=2048, pattern=r"^https?://[^\s]+$")
+    uuid: str | None = Field(default=None, max_length=128, pattern=r"^[A-Za-z0-9:._-]+$")
+
+
+class InputSpec(BaseModel):
+    """A network camera the engine knows by name (docs/input-catalog.md).
+
+    A sensor reads it as ``input://<id>``, a stream reads one of its
+    renditions as ``input://<id>/<name>``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    name: str | None = Field(default=None, min_length=1, max_length=128)
+    url: str
+    auth: InputAuth | None = None
+    renditions: list[RenditionSpec] = Field(default_factory=list, max_length=16)
+    onvif: OnvifRef | None = None
+
+    @field_validator("id")
+    @classmethod
+    def _check_id(cls, value: str) -> str:
+        return _check_id(value, "input id")
+
+    @field_validator("url")
+    @classmethod
+    def _check_url(cls, value: str) -> str:
+        return _input_url(value)
+
+    @model_validator(mode="after")
+    def _check_parts(self) -> InputSpec:
+        names = [rendition.name for rendition in self.renditions]
+        if len(set(names)) != len(names):
+            raise ValueError(f"input {self.id!r}: rendition names must be unique")
+        if self.auth is not None and not self.url.startswith("rtsp://"):
+            raise ValueError(f"input {self.id!r}: auth is for an rtsp:// URL")
+        return self
+
+    @property
+    def display_name(self) -> str:
+        return self.name or self.id
+
+    def url_of(self, rendition: str | None) -> str | None:
+        """The URL of the input, or of one of its renditions; ``None`` when unknown."""
+        if rendition is None:
+            return self.url
+        return next((item.url for item in self.renditions if item.name == rendition), None)
+
+    def play_url(self, rendition: str | None) -> str | None:
+        """As :meth:`url_of`, with the credentials FFmpeg needs to read it."""
+        url = self.url_of(rendition)
+        if url is None or self.auth is None or not url.startswith("rtsp://"):
+            return url
+        return with_credentials(url, self.auth.username, self.auth.password)
+
+
 class CapturesSpec(BaseModel):
     """The capture server, which serves every capture camera's exact stream."""
 
@@ -366,6 +499,7 @@ class StackV2(BaseModel):
     ingest: IngestSpec | None = None
     control: ControlSpec = Field(default_factory=ControlSpec)
     captures: CapturesSpec = Field(default_factory=CapturesSpec)
+    inputs: list[InputSpec] = Field(default_factory=list)
     cameras: list[CameraV2] = Field(default_factory=list)
     scenes: list[SceneSpec] = Field(default_factory=list)
     replays: list[ReplayV2] = Field(default_factory=list)
@@ -380,6 +514,8 @@ class StackV2(BaseModel):
         duplicates = sorted({value for value in ids if ids.count(value) > 1})
         if duplicates:
             raise ValueError(f"camera, scene and replay ids must be unique: {duplicates}")
+
+        self._check_inputs()
 
         seen: set[tuple[int, str]] = set()
         for camera in self.cameras:
@@ -457,6 +593,71 @@ class StackV2(BaseModel):
                     )
                 clocked[path] = camera.id
         return self
+
+    def _check_inputs(self) -> None:
+        ids = [item.id for item in self.inputs]
+        duplicates = sorted({value for value in ids if ids.count(value) > 1})
+        if duplicates:
+            raise ValueError(f"input ids must be unique: {duplicates}")
+        for camera in self.cameras:
+            sources: list[tuple[str, Path | str | None]] = [
+                (f"sensor {s.id!r}", s.source) for s in camera.sensors
+            ]
+            sources += [(f"stream {s.name!r}", s.source) for s in camera.streams]
+            for where, source in sources:
+                if not is_input_ref(source):
+                    continue
+                input_id, rendition = parse_input_ref(str(source))
+                found = self.input(input_id)
+                if found is None:
+                    raise PydanticCustomError(
+                        "input_not_found",
+                        "camera {camera}: {where} names unknown input {input}",
+                        {"camera": repr(camera.id), "where": where, "input": repr(input_id)},
+                    )
+                if found.url_of(rendition) is None:
+                    raise PydanticCustomError(
+                        "input_not_found",
+                        "camera {camera}: {where} names unknown rendition {rendition} "
+                        "of input {input}",
+                        {
+                            "camera": repr(camera.id),
+                            "where": where,
+                            "input": repr(input_id),
+                            "rendition": repr(rendition),
+                        },
+                    )
+
+    def input(self, input_id: str) -> InputSpec | None:
+        return next((item for item in self.inputs if item.id == input_id), None)
+
+    def input_of(self, source: Path | str | None) -> InputSpec | None:
+        """The saved input a source references, if it references one."""
+        if source is None or not is_input_ref(source):
+            return None
+        return self.input(parse_input_ref(str(source))[0])
+
+    def resolve(self, source: Path | str) -> Path | str:
+        """What the engine reads for ``source``: a reference becomes its URL, with credentials."""
+        found = self.input_of(source)
+        if found is None:
+            return source
+        return found.play_url(parse_input_ref(str(source))[1]) or source
+
+    def input_users(self, input_id: str) -> list[dict[str, str]]:
+        """The sensors that read an input, directly or through a rendition of a stream."""
+        users: list[dict[str, str]] = []
+        for camera in self.cameras:
+            sources: list[tuple[str, Path | str | None]] = [
+                (s.id, s.source) for s in camera.sensors
+            ]
+            sources += [(s.sensor, s.source) for s in camera.streams]
+            for sensor_id, source in sources:
+                found = self.input_of(source)
+                user = {"camera": camera.id, "sensor": sensor_id}
+                if found is not None and found.id == input_id and user not in users:
+                    users.append(user)
+        return users
 
     def effective_port(self, camera: CameraV2) -> int:
         return camera.port or self.server.rtsp_port
@@ -705,7 +906,9 @@ def to_v1(stack: StackV2) -> CameraStack:
             cameras.append(
                 CameraSpec(
                     name=camera.stream_path(stream),
-                    source=stream.source if stream.source is not None else sensor.source,
+                    source=stack.resolve(
+                        stream.source if stream.source is not None else sensor.source
+                    ),
                     source_timeout=sensor.source_timeout,
                     enabled=camera.enabled,
                     loop=sensor.loop,
@@ -797,7 +1000,7 @@ def dump_v2(stack: StackV2) -> str:
     """Serialise a v2 stack to YAML, omitting defaults for readability."""
     payload = stack.model_dump(mode="json", exclude_defaults=True, exclude_none=True)
     payload = {"version": 2, **payload}
-    for key in ("server", "control", "captures", "scenes", "replays"):
+    for key in ("server", "control", "captures", "inputs", "scenes", "replays"):
         if not payload.get(key):
             payload.pop(key, None)
     payload.setdefault("cameras", [])

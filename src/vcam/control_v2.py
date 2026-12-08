@@ -21,7 +21,16 @@ from pydantic import BaseModel, ValidationError
 from ruamel.yaml.comments import CommentedMap, CommentedSeq
 
 from .config import text_version
-from .model_v2 import CameraV2, ReplayV2, SceneSpec, SensorSpec, StackV2, StreamSpec, migrate_v1
+from .model_v2 import (
+    CameraV2,
+    InputSpec,
+    ReplayV2,
+    SceneSpec,
+    SensorSpec,
+    StackV2,
+    StreamSpec,
+    migrate_v1,
+)
 from .models import CameraSpec, CameraStack, SimulationSpec, VideoSettings
 from .reconcile import CameraKey, ChangePlan, Rejection
 from .sources import display_source, is_capture_source, is_live_source, redact_text
@@ -37,6 +46,7 @@ CAPABILITIES = [
     "config-plan",
     "diagnostics",
     "ingest-feeds",
+    "network-inputs",
     "replay-scenes",
     "scene-actions",
     "scenes",
@@ -182,7 +192,7 @@ class V2Views:
             "sync_sensors": camera.sync_sensors,
             "scene": scene.id if scene is not None else None,
             "clock": self.stack.clock_of(camera),
-            "sensors": [_sensor(s) for s in camera.sensors],
+            "sensors": [_sensor(self.stack, s) for s in camera.sensors],
             "streams": [_stream(self.stack, camera, s) for s in camera.streams],
             "state": {
                 "status": camera_status(camera.enabled, [s["status"] for s in streams]),
@@ -192,6 +202,21 @@ class V2Views:
 
     def cameras(self) -> list[dict[str, Any]]:
         return [self.camera(camera) for camera in self.stack.cameras]
+
+    def input(self, spec: InputSpec) -> dict[str, Any]:
+        """A saved input, without its password, and the sensors that read it."""
+        return {
+            "id": spec.id,
+            "name": spec.display_name,
+            "url": spec.url,
+            "auth": {"username": spec.auth.username} if spec.auth else None,
+            "renditions": [{"name": item.name, "url": item.url} for item in spec.renditions],
+            "onvif": spec.onvif.model_dump(mode="json") if spec.onvif else None,
+            "in_use_by": self.stack.input_users(spec.id),
+        }
+
+    def inputs(self) -> list[dict[str, Any]]:
+        return [self.input(spec) for spec in self.stack.inputs]
 
     def scene(self, scene: SceneSpec) -> dict[str, Any]:
         cameras = {c.id: c for c in self.stack.cameras}
@@ -327,12 +352,16 @@ def _credentials(source: Path | str) -> bool:
     return is_live_source(source) and bool(urlsplit(str(source)).username)
 
 
-def _sensor(sensor: SensorSpec) -> dict[str, Any]:
+def _sensor(stack: StackV2, sensor: SensorSpec) -> dict[str, Any]:
+    saved = stack.input_of(sensor.source)
     return {
         "id": sensor.id,
-        "kind": _kind(sensor.source),
+        # A saved input is the kind of its URL; the source stays the reference.
+        "kind": _kind(saved.url if saved is not None else sensor.source),
         "source": display_source(sensor.source),
-        "credentials": _credentials(sensor.source),
+        "credentials": saved.auth is not None if saved else _credentials(sensor.source),
+        # Sensors that read a saved input only, so other sensors read exactly as before.
+        **({"input": saved.id} if saved is not None else {}),
         "loop": sensor.loop,
         "realtime": sensor.realtime,
         "start_offset": sensor.start_offset,
@@ -369,7 +398,8 @@ def _stream(stack: StackV2, camera: CameraV2, stream: StreamSpec) -> dict[str, A
 #: Response fields a client may send back unchanged; they are never stored.
 READ_ONLY = {
     "camera": {"scene", "clock", "state"},
-    "sensor": {"kind", "credentials"},
+    "sensor": {"kind", "credentials", "input"},
+    "input": {"in_use_by"},
     "stream": {"port", "exact"},
 }
 
@@ -510,6 +540,41 @@ def camera_document(
     return camera
 
 
+def input_document(
+    values: dict[str, Any], input_id: str, stored: dict[str, Any] | None
+) -> dict[str, Any]:
+    """The input mapping to store for a submitted (or merged) representation.
+
+    As for cameras: read-only fields are dropped, a ``name`` equal to the ID
+    stays implicit, and an ``auth`` without ``password`` keeps the stored one.
+    """
+    saved = {key: value for key, value in values.items() if key not in READ_ONLY["input"]}
+    saved.pop("id", None)
+    saved = {"id": input_id, **saved}
+    if saved.get("name") == input_id:
+        saved.pop("name")
+    _prune(saved, InputSpec, stored)
+    auth, kept = saved.get("auth"), (stored or {}).get("auth")
+    if isinstance(auth, dict) and "password" not in auth and isinstance(kept, dict) and kept:
+        saved["auth"] = {**auth, "password": kept.get("password")}
+    if isinstance(saved.get("onvif"), dict):
+        saved["onvif"] = _compact(saved["onvif"])
+    return saved
+
+
+def changed_inputs(before: StackV2, after: StackV2) -> dict[str, str]:
+    """Inputs that differ between two documents: ``added``, ``changed`` or ``removed``."""
+    old = {item.id: item for item in before.inputs}
+    new = {item.id: item for item in after.inputs}
+    changes = {input_id: "removed" for input_id in old if input_id not in new}
+    for input_id, item in new.items():
+        if input_id not in old:
+            changes[input_id] = "added"
+        elif item != old[input_id]:
+            changes[input_id] = "changed"
+    return changes
+
+
 def _identity(items: list[Any]) -> str | None:
     for key in ("id", "name"):
         if items and all(isinstance(item, dict) and key in item for item in items):
@@ -631,6 +696,13 @@ def impact(
             for member in members:
                 regrouped.setdefault(member, f"scene {scene_id} {verbs[effect]}")
 
+    # A camera that reads a changed input restarts without being edited itself.
+    rewired: dict[str, str] = {}
+    for input_id, change in changed_inputs(before, after).items():
+        if change == "changed":
+            for user in after.input_users(input_id):
+                rewired.setdefault(user["camera"], f"input {input_id} changes")
+
     engine = "the engine restarts: " + "; ".join(plan.engine_reasons)
     cameras: list[dict[str, Any]] = []
     reasons: list[str] = list(plan.engine_reasons)
@@ -640,6 +712,10 @@ def impact(
         if effect == "restart" and was is not None and now is not None and was == now:
             if everything:
                 entry["reason"] = engine
+            elif camera_id in rewired:
+                entry["reason"] = rewired[camera_id]
+                if entry["reason"] not in reasons:
+                    reasons.append(entry["reason"])
             elif camera_id in regrouped:
                 entry["reason"] = regrouped[camera_id]
                 if entry["reason"] not in reasons:

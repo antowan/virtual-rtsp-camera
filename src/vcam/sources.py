@@ -2,7 +2,7 @@
 
 import re
 from pathlib import Path
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 
 LIVE_READ_TIMEOUT = 5.0
 
@@ -13,6 +13,33 @@ CAPTURE_SUFFIXES = frozenset({".pcap", ".pcapng"})
 
 def is_live_source(source: Path | str) -> bool:
     return isinstance(source, str) and source.startswith(("rtsp://", "udp://"))
+
+
+#: Scheme of a reference to a saved input (docs/input-catalog.md).
+INPUT_SCHEME = "input://"
+_INPUT_REF = re.compile(
+    r"input://([A-Za-z0-9][A-Za-z0-9_.-]*)(?:/([A-Za-z0-9][A-Za-z0-9_.-]*))?", re.ASCII
+)
+
+
+def is_input_ref(source: object) -> bool:
+    """A reference to a saved input: ``input://<id>`` or ``input://<id>/<rendition>``."""
+    return isinstance(source, str) and source.startswith(INPUT_SCHEME)
+
+
+def parse_input_ref(source: str) -> tuple[str, str | None]:
+    """The input ID and the rendition name, if any, of an ``input://`` reference."""
+    match = _INPUT_REF.fullmatch(source)
+    if match is None:
+        raise ValueError("an input reference is input://<id> or input://<id>/<rendition>")
+    return match.group(1), match.group(2)
+
+
+def with_credentials(url: str, username: str, password: str) -> str:
+    """``url`` with the user info FFmpeg reads, percent-encoded."""
+    parsed = urlsplit(url)
+    userinfo = f"{quote(username, safe='')}:{quote(password, safe='')}"
+    return urlunsplit(parsed._replace(netloc=f"{userinfo}@{parsed.netloc.rsplit('@', 1)[-1]}"))
 
 
 def is_capture_source(source: Path | str) -> bool:

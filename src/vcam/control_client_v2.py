@@ -515,6 +515,112 @@ class ControlClientV2:
 
     # -- engine and whole-config changes --------------------------------------------
 
+    def inputs(self) -> list[dict[str, Any]]:
+        """The saved inputs (capability ``network-inputs``), each with ``in_use_by``."""
+        return _list(self._seen(self.http.request("GET", "inputs")), "inputs")
+
+    def input(self, input_id: str) -> dict[str, Any]:
+        data = _object(self.http.request("GET", f"inputs/{_id(input_id)}"), "input")
+        return _object(self._seen(data).get("input"), "input")
+
+    def create_input(
+        self,
+        saved: dict[str, Any],
+        *,
+        revision: str | None = None,
+        dry_run: bool = False,
+        allow_disruption: bool = False,
+        wait: bool = True,
+        timeout: float = 120,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Save a network camera; a sensor then reads it as ``input://<id>``."""
+        return self._change(
+            "POST",
+            "inputs",
+            saved,
+            revision,
+            dry_run,
+            allow_disruption,
+            wait,
+            timeout,
+            idempotency_key,
+        )
+
+    def replace_input(
+        self,
+        input_id: str,
+        saved: dict[str, Any],
+        *,
+        revision: str | None = None,
+        dry_run: bool = False,
+        allow_disruption: bool = False,
+        wait: bool = True,
+        timeout: float = 120,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Replace an input. An ``auth`` without ``password`` keeps the stored one."""
+        return self._change(
+            "PUT",
+            f"inputs/{_id(input_id)}",
+            saved,
+            revision,
+            dry_run,
+            allow_disruption,
+            wait,
+            timeout,
+            idempotency_key,
+        )
+
+    def patch_input(
+        self,
+        input_id: str,
+        patch: dict[str, Any],
+        *,
+        revision: str | None = None,
+        dry_run: bool = False,
+        allow_disruption: bool = False,
+        wait: bool = True,
+        timeout: float = 120,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """RFC 7396 merge patch. A new URL or new credentials restart the cameras that read it."""
+        return self._change(
+            "PATCH",
+            f"inputs/{_id(input_id)}",
+            patch,
+            revision,
+            dry_run,
+            allow_disruption,
+            wait,
+            timeout,
+            idempotency_key,
+        )
+
+    def delete_input(
+        self,
+        input_id: str,
+        *,
+        revision: str | None = None,
+        dry_run: bool = False,
+        allow_disruption: bool = False,
+        wait: bool = True,
+        timeout: float = 120,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Remove an input no camera reads (``409 input_in_use`` otherwise)."""
+        return self._change(
+            "DELETE",
+            f"inputs/{_id(input_id)}",
+            None,
+            revision,
+            dry_run,
+            allow_disruption,
+            wait,
+            timeout,
+            idempotency_key,
+        )
+
     def engine_action(
         self,
         action: Action,
@@ -594,7 +700,7 @@ class ControlClientV2:
         return _object(self.http.request("GET", path), "logs")
 
     def events(self, last_event_id: str | None = None) -> Iterator[ControlEvent]:
-        """v2 events: engine, config, camera, stream, scene, ingest and resync."""
+        """v2 events: engine, config, camera, stream, scene, ingest, input and resync."""
         return self.http.events(last_event_id)
 
     def doctor(self) -> dict[str, Any]:

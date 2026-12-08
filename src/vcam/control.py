@@ -57,8 +57,10 @@ from .control_v2 import (
     V2Views,
     admission_reasons,
     camera_document,
+    changed_inputs,
     declared_v2,
     impact,
+    input_document,
     merge_patch,
     plain,
     replace_node,
@@ -67,7 +69,15 @@ from .control_v2 import (
 from .errors import ConfigError, SupervisorError, VcamError
 from .ingest import ManifestError, ingest_view, manifest_cameras, published_feeds
 from .mediamtx import MediaMTXAPIError, MediaMTXClient
-from .model_v2 import CameraV2, NotServableError, SceneSpec, StackV2, migrate_v1, to_v1
+from .model_v2 import (
+    CameraV2,
+    InputSpec,
+    NotServableError,
+    SceneSpec,
+    StackV2,
+    migrate_v1,
+    to_v1,
+)
 from .models import CameraSpec, CameraStack, ControlSpec, IngestSpec
 from .reconcile import (
     AdmissionFailed,
@@ -80,7 +90,7 @@ from .reconcile import (
     plan_changes,
     preflight,
 )
-from .sources import display_source, redact_text
+from .sources import display_source, is_input_ref, redact_text
 from .supervisor import (
     ApplyCommand,
     ApplyError,
@@ -1557,6 +1567,7 @@ class Controller:
         operation.result = {"revision": revision, "plan": plan.to_dict()}
 
         def record_desired() -> None:
+            before = self._declared_v2()
             with self._lock:
                 self.expected_revision = revision
                 self.target_stack = target
@@ -1564,6 +1575,9 @@ class Controller:
                 operation.config_persisted = self.store is not None and text is not None
             self.events.publish("config", {"revision": revision})
             self.events_v2.publish("config", {"revision": revision})
+            # Saved inputs have no runtime state of their own: their changes are told here.
+            for input_id, change in changed_inputs(before, self._declared_v2()).items():
+                self.events_v2.publish("input", {"id": input_id, "change": change})
 
         def commit_on_owner() -> None:
             # Queue admission and the final version check precede every durable side effect.
@@ -2222,6 +2236,125 @@ class Controller:
             data.pop("ingest", None)
 
         return self._edit_v2("v2.ingest.delete", {}, edit, **options)
+
+    def inputs_v2(self) -> tuple[list[dict[str, Any]], str | None]:
+        """The saved inputs (capability ``network-inputs``) and the revision they are read at."""
+        views, revision = self.v2_views()
+        return views.inputs(), revision
+
+    def input_v2(self, input_id: str) -> tuple[dict[str, Any], str | None]:
+        views, revision = self.v2_views()
+        spec = views.stack.input(input_id)
+        if spec is None:
+            raise ControlError(404, "input_not_found", f"no input {input_id!r}")
+        return views.input(spec), revision
+
+    @staticmethod
+    def _check_input(values: dict[str, Any]) -> None:
+        try:
+            InputSpec.model_validate(values)
+        except ValidationError as exc:
+            raise _invalid(validation_errors(exc)) from exc
+
+    def create_input_v2(self, body: dict[str, Any], **options: Any) -> dict[str, Any]:
+        """Save a network camera, so sensors can read it as ``input://<id>``."""
+        input_id = body.get("id")
+        if not isinstance(input_id, str):
+            raise _invalid([{"path": "id", "code": "missing", "message": "an input needs an id"}])
+        values = input_document(body, input_id, None)
+        self._check_input(values)
+
+        def edit(data: CommentedMap, current: StackV2) -> None:
+            if current.input(input_id) is not None:
+                raise ControlError(409, "id_in_use", f"input {input_id!r} already exists")
+            if data.get("inputs") is None and "cameras" in data:
+                # Inputs are read by cameras: they come before them, as in a written file.
+                data.insert(list(data).index("cameras"), "inputs", CommentedSeq())
+            _section(data, "inputs").append(CommentedMap(values))
+
+        return self._edit_v2("v2.input.create", body, edit, **options)
+
+    def _edit_input(
+        self,
+        kind: str,
+        input_id: str,
+        body: dict[str, Any],
+        build: Callable[[dict[str, Any]], dict[str, Any]],
+        **options: Any,
+    ) -> dict[str, Any]:
+        if body.get("id", input_id) != input_id:
+            raise _invalid(
+                [{"path": "id", "code": "immutable", "message": "save an input to change its id"}]
+            )
+
+        def edit(data: CommentedMap, _current: StackV2) -> None:
+            nodes = _section(data, "inputs")
+            node = nodes[_index(nodes, input_id, "input")]
+            values = build(plain(node))
+            self._check_input(values)
+            replace_node(node, values)
+
+        return self._edit_v2(kind, {"id": input_id, "body": body}, edit, **options)
+
+    def replace_input_v2(
+        self, input_id: str, body: dict[str, Any], **options: Any
+    ) -> dict[str, Any]:
+        """Replace an input. The cameras that read it restart when what they read changes."""
+        return self._edit_input(
+            "v2.input.replace",
+            input_id,
+            body,
+            lambda stored: input_document(body, input_id, stored),
+            **options,
+        )
+
+    def patch_input_v2(
+        self, input_id: str, patch: dict[str, Any], **options: Any
+    ) -> dict[str, Any]:
+        if not patch:
+            raise ControlError(422, "invalid_request", "send a JSON merge patch object")
+        changes = {k: v for k, v in patch.items() if k not in READ_ONLY["input"]}
+        return self._edit_input(
+            "v2.input.patch",
+            input_id,
+            patch,
+            lambda stored: input_document(merge_patch(stored, changes), input_id, stored),
+            **options,
+        )
+
+    def delete_input_v2(self, input_id: str, **options: Any) -> dict[str, Any]:
+        """Remove an input no camera reads."""
+
+        def edit(data: CommentedMap, current: StackV2) -> None:
+            nodes = _section(data, "inputs")
+            index = _index(nodes, input_id, "input")
+            users = current.input_users(input_id)
+            if users:
+                cameras = sorted({user["camera"] for user in users})
+                raise ControlError(
+                    409,
+                    "input_in_use",
+                    f"input {input_id!r} is read by {', '.join(cameras)}",
+                    {"cameras": cameras, "in_use_by": users},
+                )
+            del nodes[index]
+            if not nodes:
+                del data["inputs"]
+
+        return self._edit_v2("v2.input.delete", {"id": input_id}, edit, **options)
+
+    def resolve_source_v2(self, source: Path | str) -> Path | str:
+        """What the engine reads for a sensor source: a saved input becomes its URL."""
+        if not is_input_ref(source):
+            return source
+        try:
+            resolved = self._declared_v2().resolve(source)
+        except ValueError:
+            # Not a reference at all: no input can answer to it.
+            resolved = source
+        if is_input_ref(resolved):
+            raise ControlError(404, "input_not_found", "no saved input or rendition by that name")
+        return resolved
 
     def camera_action_v2(
         self, camera_id: str, action: str, *, idempotency_key: str | None

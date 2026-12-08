@@ -331,6 +331,53 @@ scenes:
 
 Every source on a clock needs the same frame rate and frame count.
 
+### Saved inputs
+
+A network camera can be saved once under `inputs` and read by name
+(capability `network-inputs`). A sensor names the input with
+`input://<id>`, and a stream names one of its renditions with
+`input://<id>/<name>`:
+
+```yaml
+version: 2
+inputs:
+  - id: yard-cam
+    name: Yard
+    url: rtsp://192.0.2.20/stream1                # no user info here
+    auth: {username: operator, password: yard-pass}
+    renditions:
+      - {name: sub, url: rtsp://192.0.2.20/stream2}
+cameras:
+  - id: yard
+    sensors: [{id: cam, source: input://yard-cam}]
+    streams:
+      - {name: main, sensor: cam}
+      - {name: sub, sensor: cam, source: input://yard-cam/sub}   # the device's own sub stream
+```
+
+- `url` and the rendition URLs are `rtsp://` or `udp://`. The username and
+  password go in `auth`, which applies to the `rtsp://` URLs of the input;
+  the password may hold any printable character.
+- The password is written in this file, like `server.auth` and a camera's
+  `auth`. The API, the logs and the health file never show it.
+- A change of `url`, `auth` or a rendition restarts the cameras that read
+  the input. A typed `rtsp://` URL in a sensor keeps working; saving an
+  input is optional.
+
+On a running engine:
+
+```bash
+uv run vcam inputs add yard-cam rtsp://192.0.2.20/stream1 --name Yard \
+  --username operator --rendition sub=rtsp://192.0.2.20/stream2
+uv run vcam inputs list
+uv run vcam camera add input://yard-cam --name yard   # one stream per rendition
+uv run vcam inputs remove yard-cam                    # refused while a camera reads it
+```
+
+`vcam inputs add` asks for the password, or reads it from
+`VCAM_INPUT_PASSWORD`. See [Saved inputs](camera-model.md#saved-inputs) for
+the API.
+
 ## Server binary
 
 Resolution order: `--mediamtx-binary` → `$VCAM_MEDIAMTX_BIN` → `mediamtx` on `PATH` →
