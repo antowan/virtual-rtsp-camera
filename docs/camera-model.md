@@ -107,7 +107,9 @@ colour picture, and `gate/main-ir` shows the thermal picture.
 5. **Live sources have no timeline.** A camera's sensors are either all files or
    all live. Live cameras cannot join a scene, loop, or start at an offset:
    only looping recorded footage (files and capture replays) is synchronized.
-6. **A camera has one RTSP port.** All its streams use it; paths are unique per port.
+6. **A camera has one RTSP port.** All its streams use it, except the exact
+   streams of [capture cameras](capture-cameras.md), which are served on the
+   engine's capture port. Paths are unique per port.
 7. **Identifiers are stable.** Camera, scene and replay IDs share one
    engine-wide namespace: no two of them are equal, whatever their kind.
    Sensor IDs and stream names are unique within their camera. Display names are
@@ -805,12 +807,14 @@ feature whose capability is missing; they do not probe for `404`.
 | `config-plan`, `diagnostics`, `sse` | As v1 |
 | `replay-scenes` | Capture replays as scene members, on one shared timeline |
 | `camera-credentials` | Per-camera `auth`, changed without restarting streams |
-| `network-faults`, `recordings`, `capture-cameras`, `asset-roots`, `ingest-feeds`, `network-inputs`, `metrics` | Reserved for later phases |
+| `capture-cameras` | Network captures as sensor sources, with an exact stream on the capture port ([Capture cameras](capture-cameras.md)) |
+| `network-faults`, `recordings`, `asset-roots`, `ingest-feeds`, `network-inputs`, `metrics` | Reserved for later phases |
 
-Every capability above except the reserved ones and `camera-credentials` is
-offered from 0.8.0, the first release with `/api/v2`; `camera-credentials`
-comes in the release after it. A feature added later comes with a new
-capability; a client hides it on engines that do not list it.
+Every capability above except the reserved ones, `camera-credentials` and
+`capture-cameras` is offered from 0.8.0, the first release with `/api/v2`;
+`camera-credentials` and `capture-cameras` come in 0.9.0. A feature added
+later comes with a new capability; a client hides it on engines that do not
+list it.
 
 ## Migration from v1
 
@@ -871,8 +875,8 @@ feature is in parentheses.
   path-scoped MediaMTX reader permissions, changed in place without restarting
   publishers.
 - **5b. Recordings** (`recordings`), proposed in [Recordings](recordings.md).
-- **Capture cameras** (`capture-cameras`), proposed in
-  [Capture cameras](capture-cameras.md) for 0.9.0: a network capture becomes a
+- **Capture cameras** (`capture-cameras`), in 0.9.0, described in
+  [Capture cameras](capture-cameras.md): a network capture becomes a
   sensor source next to files and live URLs, with an exact stream on a shared
   capture port and derived streams on the camera's port.
 - **Input catalog** (`asset-roots`, `ingest-feeds`, `network-inputs`),

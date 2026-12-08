@@ -1,11 +1,49 @@
 # Capture cameras (camera model v2, 0.9.0)
 
-> **Status: proposed.** Nothing here is implemented yet. It adds to the
-> [camera model v2](camera-model.md) under the new capability
+> **Status: engine and schema implemented** for vcam 0.9.0; the console and
+> some parts below are still to come (see [Implementation status](#implementation-status)).
+> It adds to the [camera model v2](camera-model.md) under the new capability
 > `capture-cameras`, following its [compatibility rules](camera-model.md#compatibility):
 > a new `kind` value, new optional fields, no change to existing behaviour.
 > Target: vcam 0.9.0, with per-camera credentials (5a) and
 > [recordings](recordings.md) (5b).
+
+## Implementation status
+
+Implemented, with capability `capture-cameras`:
+
+- Capture sensors (`kind: "capture"`, from a `.pcap` or `.pcapng` source)
+  with `sdp` and `speed`, the stream rules, `captures.port`, and scenes of
+  exact-only capture cameras.
+- One `vcam capture-server` process per capture port, following a programs
+  file the supervisor rewrites; a change to one camera touches only its
+  program. A change to credentials alone keeps the program's timeline and its
+  readers.
+- Derived streams relayed from the loopback-only internal path, programs
+  started before the publishers that read them, and camera actions on
+  programs.
+- `/api/v2`: `exact` and `port` on streams, capture URLs, exact-stream state
+  (`status`, `readers`, `late_packets`), plans and admission rejections mapped
+  to the camera. Unreadable captures are refused with `unreadable_source`, as
+  for replays, and the existing capture size limit (`VCAM_MAX_CAPTURE_BYTES`)
+  applies.
+
+Changed from the proposal:
+
+- **Internal paths have no generated credential.** They answer loopback
+  readers only and return `404` to anyone else, as MediaMTX does for its own
+  publishers. A process on the host can read them, as it can read the
+  capture file itself.
+
+Not yet implemented, each a later addition:
+
+- `captures.host`, `captures.max_memory` and the plan's memory estimate.
+- The sensor field `track`: derived streams decode the capture's first video
+  track.
+- The reason codes `capture_too_large` and `capture_no_video`, and `loops` in
+  exact-stream state.
+- `vcam config migrate --replays-to-cameras`.
+- The console changes in [Console](#console-vcam-studio).
 
 ## Goal
 
@@ -154,8 +192,9 @@ to align them is left for later.
   process for all capture cameras, listening on the capture port. It holds
   one *program* per capture sensor: the parsed capture, its shared timeline,
   and the path of its exact stream. The supervisor adds, replaces and removes
-  programs through a loopback control channel, so a change to one capture
-  camera disconnects only that camera's readers. The server dispatches each
+  programs by rewriting a programs file (mode `0600`) that the server follows,
+  and waits for the server's status file to report each change applied, so a
+  change to one capture camera disconnects only that camera's readers. The server dispatches each
   request by its URL path. Today's `ReplayServer` serves one path per process
   (`rtsp_replay.py`); the per-program state moves into a program object, and
   the listener and dispatch stay shared.
@@ -192,7 +231,8 @@ and its derived streams on its own port. The capture server checks
 credentials per path, with Basic authentication like today's replay server,
 and changes them in place: readers of a camera whose credentials change are
 disconnected, as on MediaMTX. Without camera `auth`, `server.auth` applies.
-The internal loopback paths use a credential the engine generates at start.
+The internal loopback paths answer loopback readers only (see
+[Implementation status](#implementation-status)).
 
 ## Control API v2
 

@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .capture_server import read_json, spec_hash, write_json
 from .errors import ProbeError, SupervisorError, VcamError
 from .ffmpeg import build_sensor_command, effective_mode
 from .mediamtx import (
@@ -375,6 +376,110 @@ class ReplayRuntime:
     process: ManagedProcess
 
 
+@dataclass
+class CaptureHost:
+    """The capture server on one port: one process, the programs it serves.
+
+    The supervisor never restarts the server to change what it serves: it
+    rewrites the programs file, and the server applies the difference.
+    """
+
+    port: int
+    process: ManagedProcess
+    programs_file: Path
+    status_file: Path
+    programs: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    def write(self) -> None:
+        write_json(self.programs_file, {"programs": list(self.programs.values())})
+
+    def put(self, name: str, spec: dict[str, Any]) -> None:
+        self.programs[name] = spec
+        self.write()
+        if self.process.process is None:
+            self.process.start()
+
+    def drop(self, name: str) -> None:
+        if self.programs.pop(name, None) is not None:
+            self.write()
+
+    def status(self, name: str) -> dict[str, Any] | None:
+        """What the server reported for program ``name``'s current spec, if it has yet."""
+        spec = self.programs.get(name)
+        if spec is None or not self.process.running:
+            return None
+        report = read_json(self.status_file)
+        if report is None or report.get("pid") != self.process.pid:
+            return None
+        program = report.get("programs", {}).get(name)
+        if not isinstance(program, dict) or program.get("spec") != spec_hash(spec):
+            return None  # Not applied yet: the server still plays the previous spec.
+        return program
+
+    def wait_applied(self, names: set[str], timeout: float, stop: threading.Event) -> None:
+        """Wait until the server serves (or failed to serve) every program in ``names``.
+
+        Readers that connect sooner would get a 404 for a capture still loading.
+        """
+        deadline = time.monotonic() + timeout
+        while names and time.monotonic() < deadline and not stop.is_set():
+            names = {name for name in names if self.status(name) is None}
+            if names:
+                stop.wait(0.1)
+
+
+@dataclass
+class CaptureProgram(ManagedProcess):
+    """A capture camera's sensor, served as one program of its :class:`CaptureHost`.
+
+    It stands in for a process so the supervisor treats it like any replay:
+    starting it adds the program, stopping it removes it. A program is
+    "running" while it is declared; the host's own process is what the
+    monitor restarts if it fails.
+    """
+
+    host: CaptureHost | None = None
+    spec: Callable[[], dict[str, Any]] | None = field(default=None, repr=False)
+
+    @property
+    def running(self) -> bool:
+        return self.host is not None and self.name in self.host.programs
+
+    @property
+    def pid(self) -> int | None:
+        return self.host.process.pid if self.host is not None else None
+
+    def start(self) -> bool:
+        assert self.host is not None and self.spec is not None
+        self.host.put(self.name, self.spec())
+        self.started_at = time.monotonic()
+        return True
+
+    def stop(self, timeout: float = 5.0) -> None:
+        del timeout
+        if self.host is not None:
+            self.host.drop(self.name)
+
+    def report(self) -> dict[str, Any]:
+        """``state`` (as for streams), ``last_error``, ``readers`` and ``late_packets``."""
+        host = self.host
+        if self.held:
+            return {"state": "stopped"}
+        if host is None or not self.running:
+            return {"state": "failed"}
+        status = host.status(self.name)
+        if status is None:
+            # The server is (re)starting, or has not reported this program yet.
+            return {"state": "starting"}
+        if status.get("status") != "running":
+            return {"state": "failed", "last_error": status.get("error")}
+        return {
+            "state": "running",
+            "readers": status.get("readers", 0),
+            "late_packets": status.get("late_packets", 0),
+        }
+
+
 def build_replay_command(
     replay: ReplaySpec,
     stack: CameraStack,
@@ -506,6 +611,8 @@ class ClockCommand:
     groups: tuple[str, ...]
     action: str  # "start" | "stop" | "restart"
     streams: tuple[CameraKey, ...] = ()
+    captures: tuple[CameraKey, ...] = ()
+    """Capture programs, by port and name, that the action also reaches."""
     future: Future = field(default_factory=Future)
 
 
@@ -598,6 +705,7 @@ class Supervisor:
         self.servers: list[ManagedProcess] = []
         self.runtimes: list[CameraRuntime] = []
         self.replays: list[ReplayRuntime] = []
+        self.capture_hosts: dict[int, CaptureHost] = {}
         self.sync_groups: list[SyncGroup] = []
         self._stop = threading.Event()
 
@@ -668,7 +776,83 @@ class Supervisor:
 
         self.replays = [self._build_replay(replay) for replay in replays]
 
+    def _capture_host(self, port: int) -> CaptureHost:
+        host = self.capture_hosts.get(port)
+        if host is not None:
+            return host
+        programs_file = self.work_dir / f"capture-{port}.json"
+        status_file = self.work_dir / f"capture-{port}.status.json"
+        command = [
+            *vcam_command(),
+            "capture-server",
+            "--programs",
+            str(programs_file),
+            "--status",
+            str(status_file),
+            "--host",
+            self.stack.server.host,
+            "--port",
+            str(port),
+        ]
+        if logger.isEnabledFor(logging.DEBUG):
+            command.append("--verbose")
+        host = CaptureHost(
+            port=port,
+            process=ManagedProcess(name=f"capture server :{port}", kind="server", command=command),
+            programs_file=programs_file,
+            status_file=status_file,
+        )
+        host.process.before_start = host.write
+        self.capture_hosts[port] = host
+        return host
+
+    def _prune_capture_hosts(self) -> None:
+        """Stop capture servers left with no program, freeing their ports."""
+        for port, host in list(self.capture_hosts.items()):
+            if not host.programs:
+                host.process.stop()
+                del self.capture_hosts[port]
+
+    def _capture_program(self, replay: ReplaySpec) -> ReplayRuntime:
+        stack = self.stack
+        group = replay.sync_group
+
+        def spec() -> dict[str, Any]:
+            timeline = self._scene_timeline(group) if group is not None else None
+            routes: list[dict[str, Any]] = []
+            auth = stack.replay_auth(replay)
+            if replay.path is not None:
+                credentials = {"username": auth.username, "password": auth.password} if auth else {}
+                routes.append({"path": replay.path, **credentials})
+            if replay.internal:
+                routes.append({"path": replay.internal_path, "loopback_only": True})
+            return {
+                "name": replay.name,
+                "source": str(replay.source),
+                "sdp": str(replay.sdp) if replay.sdp is not None else None,
+                "speed": replay.speed,
+                "epoch_ns": timeline[0] if timeline is not None else None,
+                "loop_period": timeline[1] if timeline is not None else None,
+                "routes": routes,
+            }
+
+        process = CaptureProgram(
+            name=replay.name,
+            kind="capture",
+            command=[],
+            host=self._capture_host(replay.port),
+            spec=spec,
+        )
+        return ReplayRuntime(
+            replay=replay,
+            read_url=stack.replay_url(replay, with_credentials=False),
+            read_url_with_credentials=stack.replay_url(replay),
+            process=process,
+        )
+
     def _build_replay(self, replay: ReplaySpec) -> ReplayRuntime:
+        if replay.capture:
+            return self._capture_program(replay)
         stack = self.stack
         verbose = logger.isEnabledFor(logging.DEBUG)
 
@@ -747,6 +931,9 @@ class Supervisor:
 
     def _start_replay(self, replay: ReplayRuntime) -> bool:
         """Start a replay; a scene replay waits, held, while its clock is not running."""
+        if replay.replay.capture and (replay.replay.port, replay.replay.name) in self.held_keys:
+            replay.process.held = True  # Its camera was stopped through the API.
+            return True
         group = replay.replay.sync_group
         if group is not None and self._scene_timeline(group) is None:
             replay.process.held = True
@@ -913,6 +1100,11 @@ class Supervisor:
 
         if self._stop.is_set():
             return False
+        # Capture programs first: the derived streams of a capture camera read them.
+        early = [r for r in self.replays if r.replay.capture and r.replay.sync_group is None]
+        for replay in early:
+            self._start_replay(replay)
+        self._wait_for_captures()
         for process, runtimes in self._publishers():
             if any(camera_key(self.stack, r.camera) in self.held_keys for r in runtimes):
                 process.held = True
@@ -926,6 +1118,8 @@ class Supervisor:
             group.start(service=self._tick_sync_groups)
 
         for replay in self.replays:
+            if replay in early:
+                continue
             if not self._start_replay(replay) and strict:
                 raise SupervisorError(f"could not start replay {replay.replay.name}")
 
@@ -1021,9 +1215,17 @@ class Supervisor:
     def _all_processes(self) -> list[ManagedProcess]:
         return [
             *self.servers,
+            *(host.process for host in self.capture_hosts.values()),
             *(process for process, _ in self._publishers()),
             *(replay.process for replay in self.replays),
         ]
+
+    def _wait_for_captures(self, names: set[str] | None = None, timeout: float = 15.0) -> None:
+        """Wait until capture servers serve ``names`` (default: every program)."""
+        for host in self.capture_hosts.values():
+            if host.process.running:
+                wanted = set(host.programs) if names is None else names & set(host.programs)
+                host.wait_applied(wanted, timeout, self._stop)
 
     def _publishers(self) -> list[tuple[ManagedProcess, list[CameraRuntime]]]:
         """Each ffmpeg publisher once, with the runtimes it publishes (several for a sensor)."""
@@ -1051,6 +1253,7 @@ class Supervisor:
             *(process.stop for process, _ in self._publishers()),
             *(group.stop for group in self.sync_groups),
             *(server.stop for server in self.servers),
+            self._prune_capture_hosts,
         ]
         errors = []
         for action in actions:
@@ -1116,6 +1319,7 @@ class Supervisor:
             return self._camera_action(command.key, command.action)
         if isinstance(command, ClockCommand):
             clocks = [self._clock_action(name, command.action) for name in command.groups]
+            captures = [self._capture_action(key, command.action) for key in command.captures]
             streams: list[dict[str, Any]] = []
             acted: set[int] = set()
             for key in command.streams:
@@ -1128,7 +1332,10 @@ class Supervisor:
                 streams.append(self._camera_action(key, command.action))
                 if (runtime := self.runtime_for(key)) is not None:
                     acted.add(id(runtime.process))
-            return {"clocks": clocks, "streams": streams}
+            result: dict[str, Any] = {"clocks": clocks, "streams": streams}
+            if captures:
+                result["captures"] = captures
+            return result
         if command.before_apply is not None:
             command.before_apply()
         if command.renamed and command.renamed[0] in self.held_keys:
@@ -1218,6 +1425,28 @@ class Supervisor:
                 raise SupervisorError(f"camera {key[1]!r} on port {key[0]} failed to start")
         return {"camera": {"port": key[0], "name": key[1]}, "state": self._camera_state(runtime)}
 
+    def _capture_action(self, key: CameraKey, action: str) -> dict[str, Any]:
+        """Stop, start or restart one capture program: its camera's exact stream."""
+        if action not in {"start", "stop", "restart"}:
+            raise ValueError(f"unknown capture action {action!r}")
+        replay = next(
+            (r for r in self.replays if r.replay.capture and (r.replay.port, r.replay.name) == key),
+            None,
+        )
+        if replay is None:
+            raise LookupError(f"capture {key[1]!r} on port {key[0]} is not being served")
+        if action in {"stop", "restart"}:
+            self.held_keys.add(key)
+            replay.process.held = True
+            replay.process.stop()
+        if action in {"start", "restart"}:
+            self.held_keys.discard(key)
+            replay.process.held = False
+            self._start_replay(replay)
+            self._wait_for_captures({key[1]})
+        assert isinstance(replay.process, CaptureProgram)
+        return {"capture": {"port": key[0], "name": key[1]}, **replay.process.report()}
+
     def _member_action(
         self, key: CameraKey, runtime: CameraRuntime, member: SyncMember, action: str
     ) -> dict[str, Any]:
@@ -1267,7 +1496,9 @@ class Supervisor:
 
         def forget_dropped_holds() -> None:
             # Only once the change is accepted: a refused apply keeps every hold.
-            self.held_keys &= {camera_key(stack, c) for c in stack.enabled_cameras}
+            self.held_keys &= {camera_key(stack, c) for c in stack.enabled_cameras} | {
+                (r.port, r.name) for r in stack.enabled_replays if r.capture
+            }
             self.held_groups &= {c.sync_group for c in stack.enabled_cameras if c.sync_group}
 
         if self.engine_state == "failed":
@@ -1361,6 +1592,16 @@ class Supervisor:
             self.replays.remove(replay)
         before = self.stack
         self.stack = stack
+        # Capture programs first: derived streams added below read them.
+        started: set[CameraKey] = set()
+        for key in (*plan.replays_updated, *plan.replays_added):
+            spec = next(r for r in stack.enabled_replays if (r.port, r.name) == key)
+            if spec.capture and spec.sync_group is None:
+                self.replays.append(self._build_replay(spec))
+                self._start_replay(self.replays[-1])
+                started.add(key)
+        if started:
+            self._wait_for_captures({key[1] for key in started})
         # A scene of replays keeps its epoch while it has replays to play it.
         scenes = {r.sync_group for r in stack.enabled_replays if r.sync_group}
         self.scene_epochs = {k: v for k, v in self.scene_epochs.items() if k in scenes}
@@ -1430,11 +1671,14 @@ class Supervisor:
             # Unchanged replays on a re-formed scene follow its new epoch.
             self._restart_scene_replays(name)
         for key in (*plan.replays_updated, *plan.replays_added):
+            if key in started:
+                continue
             spec = next(r for r in stack.enabled_replays if (r.port, r.name) == key)
             replay = self._build_replay(spec)
             self.replays.append(replay)
             if not self._start_replay(replay):
                 failures[f"replay {key[1]}@{key[0]}"] = "replay failed to start"
+        self._prune_capture_hosts()
         if failures:
             raise ApplyError(failures)
         return {"mode": "granular", "plan": plan.to_dict(), "engine": self.engine_state}

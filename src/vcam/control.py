@@ -85,6 +85,7 @@ from .supervisor import (
     ApplyError,
     CameraCommand,
     CameraRuntime,
+    CaptureProgram,
     ClockCommand,
     ControlCommand,
     EngineCommand,
@@ -773,9 +774,17 @@ class Controller:
                     "pid": replay.process.pid,
                     "restarts": replay.process.restarts,
                     "sync_group": replay.replay.sync_group,
+                    # A capture camera's program reports what its server says.
+                    **(
+                        {"capture": True, **replay.process.report()}
+                        if isinstance(replay.process, CaptureProgram)
+                        else {}
+                    ),
                 }
                 for replay in supervisor.replays
             ],
+            # Scenes of captures and replays alone play on an epoch of their own.
+            "scene_epochs": dict(supervisor.scene_epochs),
             "sync_groups": [
                 {
                     "name": group.name,
@@ -894,7 +903,9 @@ class Controller:
                 "cameras": len(self.target_stack.cameras),
                 "enabled": len(self.target_stack.enabled_cameras),
                 "running": sum(c["state"] == "running" for c in cameras),
-                "replays": len(self.target_stack.replays),
+                # Capture cameras' programs are streams of their cameras, not replays.
+                "replays": sum(not r.capture for r in self.target_stack.replays),
+                "captures": sum(r.capture for r in self.target_stack.replays),
             },
             "servers": snap.get("servers", []),
             "updated_at": snap.get("updated_at"),
@@ -2066,13 +2077,25 @@ class Controller:
         """
         groups: list[str] = []
         streams: list[tuple[int, str]] = []
+        captures: list[tuple[int, str]] = []
         for camera in cameras:
             if stack.clock_of(camera) == "camera":
                 groups.append(camera.id)
                 continue
             port = camera.port or self.target_stack.server.rtsp_port
+            if camera.kind == "capture":
+                # Each capture sensor is a program of the capture server; its
+                # derived streams are relays like any other.
+                captures.extend(
+                    (stack.captures.port, f"{camera.id}/{sensor}")
+                    for sensor in dict.fromkeys(stream.sensor for stream in camera.streams)
+                )
+                streams.extend(
+                    (port, camera.stream_path(stream)) for stream in camera.derived_streams()
+                )
+                continue
             streams.extend((port, camera.stream_path(stream)) for stream in camera.streams)
-        return ClockCommand(tuple(groups), action, tuple(streams))
+        return ClockCommand(tuple(groups), action, tuple(streams), tuple(captures))
 
 
 # -- helpers ----------------------------------------------------------------------

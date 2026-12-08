@@ -9,6 +9,7 @@ from typing_extensions import TypedDict
 
 from .models import (
     CAMERA_NAME_RE,
+    PATH_RE,
     SimulationMode,
     StreamMode,
     Transport,
@@ -243,6 +244,9 @@ class PlanResult(BaseModel):
 
 
 class StreamLink(CameraRef):
+    # On a v2 file, v1 lists every stream as a camera named by its path
+    # (``gate/main``), so a link's name may have several segments.
+    name: str = Field(pattern=PATH_RE.pattern)
     protocol: Literal["rtsp"] = "rtsp"
     kind: Literal["camera", "replay"]
     url: str

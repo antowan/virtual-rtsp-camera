@@ -7,6 +7,10 @@ recorded packets unchanged, at the intervals they were recorded with.
 
 By default every reader gets its own copy of the capture from packet 0. With
 an epoch, readers share one timeline instead (see :mod:`vcam.replay_timeline`).
+
+One listener serves one capture (``vcam replay``) or several *programs*, each
+at its own paths (the capture server of ``vcam run``, see
+:mod:`vcam.capture_server`).
 """
 
 from __future__ import annotations
@@ -19,6 +23,8 @@ import socket
 import socketserver
 import threading
 import time
+from dataclasses import dataclass, field
+from urllib.parse import urlsplit
 
 from . import rtp
 from .replay_source import ReplaySource, ReplayTrack, TimelineEntry
@@ -109,13 +115,140 @@ class _UdpTransport(_Transport):
         self._rtcp.close()
 
 
+@dataclass(frozen=True)
+class Route:
+    """One path a program is served at, and who may read it there."""
+
+    path: str
+    credentials: str | None = None
+    """Base64 of ``username:password`` for Basic authentication, or None."""
+    loopback_only: bool = False
+    """Only readers on this host may use it (derived streams read it)."""
+
+    @classmethod
+    def build(
+        cls,
+        path: str,
+        username: str | None = None,
+        password: str | None = None,
+        *,
+        loopback_only: bool = False,
+    ) -> Route:
+        if (username is None) != (password is None):
+            raise ValueError("username and password must be given together")
+        if username is not None and not password:
+            # An empty password would disable authentication entirely, which is
+            # the opposite of what asking for it means.
+            raise ValueError("password must not be empty when a username is set")
+        credentials = (
+            base64.b64encode(f"{username}:{password}".encode()).decode("ascii")
+            if username is not None
+            else None
+        )
+        return cls(path.strip("/"), credentials, loopback_only)
+
+
+@dataclass(eq=False)
+class Program:
+    """One capture, its timeline and the paths it is served at."""
+
+    source: ReplaySource
+    name: str = "replay"
+    routes: tuple[Route, ...] = ()
+    loop: bool = True
+    speed: float = 1.0
+    rewrite_on_loop: bool = True
+    epoch_ns: int | None = None
+    """Shared timeline start on ``time.monotonic_ns``; None gives each reader its own."""
+    loop_period: float | None = None
+    """Replaces the capture's own loop length on a shared timeline (scenes)."""
+    loop_steps: list[tuple[int, int]] = field(init=False, repr=False)
+    shared: SharedTimeline | None = field(init=False, repr=False)
+    late_packets: int = field(default=0, init=False)
+    """Packets sent after their deadline, over every reader so far."""
+
+    def __post_init__(self) -> None:
+        source, loop = self.source, self.loop
+        if self.speed <= 0:
+            raise ValueError("speed must be greater than zero")
+        if self.epoch_ns is not None and not (loop and self.rewrite_on_loop):
+            raise ValueError("a shared timeline needs loop and rewrite_on_loop")
+        if self.epoch_ns is not None and source.loop_period() <= 0:
+            raise ValueError("a shared timeline needs a capture with at least two packets")
+        if self.loop_period is not None and (self.epoch_ns is None or self.loop_period <= 0):
+            raise ValueError("loop_period needs a shared timeline and must be positive")
+        self.loop_steps = self._plan_loop_steps()
+        self.shared = (
+            SharedTimeline.build(source, self.epoch_ns, self.speed, self.loop_period)
+            if self.epoch_ns is not None
+            else None
+        )
+
+    def _plan_loop_steps(self) -> list[tuple[int, int]]:
+        """Per-packet sequence and timestamp increments for each extra loop.
+
+        Precomputed because it depends only on the capture: at playback time a
+        packet's Nth-loop header is ``original + N * step``, which keeps both
+        counters monotonic without touching the payload.
+
+        Empty when no rewriting will happen, so a one-shot or deliberately raw
+        replay does not walk the whole timeline at startup.
+        """
+        if not self.loop or not self.rewrite_on_loop:
+            return []
+
+        source = self.source
+        tracks = {track.index: track for track in source.tracks}
+        override = self.loop_period
+        loop_period = override if override is not None else source.loop_period()
+        steps: list[tuple[int, int]] = []
+
+        for entry in source.timeline:
+            track = tracks.get(entry.track_index)
+            header = rtp.parse(entry.data)
+            if track is None or header is None:
+                steps.append((0, 0))
+                continue
+            span = track.ssrc_spans.get(header.ssrc)
+            sequence_step = span.span if span is not None else 0
+            if override is not None:
+                # A scene sets the loop length: the RTP clock follows it, so
+                # it never drifts from the wall clock, and only has to clear
+                # the last timestamp of the loop before.
+                timestamp_step = max(
+                    round(loop_period * track.clock_rate),
+                    span.timestamp_span + 1 if span is not None else 0,
+                )
+            else:
+                # Wall clock and RTP clock rarely agree exactly; take whichever
+                # advances further so the next loop can never start behind this one.
+                timestamp_step = max(
+                    round(loop_period * track.clock_rate),
+                    span.timestamp_step() if span is not None else 0,
+                )
+            steps.append((sequence_step, timestamp_step))
+
+        return steps
+
+    def same_playback(self, other: Program) -> bool:
+        """Whether ``other`` plays exactly what this program plays, routes aside."""
+        return (
+            self.source is other.source
+            and (self.loop, self.speed, self.rewrite_on_loop)
+            == (other.loop, other.speed, other.rewrite_on_loop)
+            and (self.epoch_ns, self.loop_period) == (other.epoch_ns, other.loop_period)
+        )
+
+
 class _Player(threading.Thread):
     """Streams the capture timeline to one reader's transports."""
 
     def __init__(self, connection: _Connection, join: Join | None = None) -> None:
         super().__init__(name="vcam-replay-player", daemon=True)
         self._connection = connection
-        self._server = connection.server
+        program = connection.program
+        assert program is not None, "a reader plays only once it is bound to a program"
+        self._program = program
         self._join = join
         self._pacer = Pacer()
 
@@ -132,18 +265,18 @@ class _Player(threading.Thread):
             self._report_pacing()
 
     def _play(self) -> None:
-        server = self._server
-        source = server.source
+        program = self._program
+        source = program.source
         timeline = source.timeline
         if not timeline:
             return
-        if server.shared is not None and self._join is not None:
-            self._play_shared(server.shared, self._join)
+        if program.shared is not None and self._join is not None:
+            self._play_shared(program.shared, self._join)
             return
 
-        steps = server.loop_steps
+        steps = program.loop_steps
         loop_period = source.loop_period() or 0.0
-        speed = server.speed
+        speed = program.speed
         iteration = 0
         base = time.perf_counter() + START_DELAY
 
@@ -156,7 +289,7 @@ class _Player(threading.Thread):
                     continue
                 transport.send_rtp(self._packet(entry, position, iteration, steps))
 
-            if not server.loop or loop_period <= 0:
+            if not program.loop or loop_period <= 0:
                 break
             iteration += 1
             base += loop_period / speed
@@ -175,7 +308,7 @@ class _Player(threading.Thread):
         A shared timeline always loops, so this only returns when stopped.
         """
         timeline = shared.source.timeline
-        steps = self._server.loop_steps
+        steps = self._program.loop_steps
         speed = shared.speed
         # The epoch is on time.monotonic_ns; the pacer waits on perf_counter.
         epoch = shared.epoch_ns / 1e9 + (time.perf_counter() - time.monotonic_ns() / 1e9)
@@ -203,6 +336,7 @@ class _Player(threading.Thread):
         late = self._pacer.late_packets
         if not late:
             return
+        self._program.late_packets += late
         logger.warning(
             "replay: %d packet(s) were sent late to %s; this machine could not "
             "keep pace with the capture",
@@ -250,6 +384,9 @@ class _Connection:
         """
         self.transports: dict[int, _Transport] = {}
         self.player: _Player | None = None
+        self.program: Program | None = server.default_program
+        """What this reader plays: bound by its first DESCRIBE or SETUP."""
+        self.route: Route | None = None
         self._write_lock = threading.Lock()
         self._close_lock = threading.Lock()
 
@@ -389,11 +526,16 @@ class _ThreadedRtspServer(socketserver.ThreadingTCPServer):
 
 
 class ReplayServer:
-    """Serve a :class:`ReplaySource` over RTSP."""
+    """Serve captures over RTSP: one :class:`ReplaySource`, or several programs.
+
+    Given a ``source``, the server plays it at ``path`` (``vcam replay``),
+    matching any URL that ends with that path. Without one it starts empty,
+    and :meth:`add_program` adds captures, each matched by its exact paths.
+    """
 
     def __init__(
         self,
-        source: ReplaySource,
+        source: ReplaySource | None = None,
         *,
         host: str = "0.0.0.0",
         port: int = 8554,
@@ -412,46 +554,116 @@ class ReplayServer:
         so a scene replay loops with the rest of its scene instead of drifting
         by the difference every loop.
         """
-        if speed <= 0:
-            raise ValueError("speed must be greater than zero")
-        if epoch_ns is not None and not (loop and rewrite_on_loop):
-            raise ValueError("a shared timeline needs loop and rewrite_on_loop")
-        if epoch_ns is not None and source.loop_period() <= 0:
-            raise ValueError("a shared timeline needs a capture with at least two packets")
-        if loop_period is not None and (epoch_ns is None or loop_period <= 0):
-            raise ValueError("loop_period needs a shared timeline and must be positive")
-        if (username is None) != (password is None):
-            raise ValueError("username and password must be given together")
-        if username is not None and not password:
-            # An empty password would disable authentication entirely, which is
-            # the opposite of what asking for it means.
-            raise ValueError("password must not be empty when a username is set")
+        self.default_program: Program | None = None
+        self._programs: dict[str, Program] = {}
+        self._programs_lock = threading.Lock()
+        if source is not None:
+            route = Route.build(path, username, password)
+            self.default_program = Program(
+                source,
+                name=route.path,
+                routes=(route,),
+                loop=loop,
+                speed=speed,
+                rewrite_on_loop=rewrite_on_loop,
+                epoch_ns=epoch_ns,
+                loop_period=loop_period,
+            )
+            self._programs[route.path] = self.default_program
 
-        self.source = source
         self.host = host
-        self.path = path.strip("/")
-        self.loop = loop
-        self.speed = speed
-        self.rewrite_on_loop = rewrite_on_loop
+        self.path = path.strip("/") if source is not None else ""
         self._stopping = threading.Event()
         self._connections: set[_Connection] = set()
         self._connections_lock = threading.Lock()
-
-        self._credentials = (
-            base64.b64encode(f"{username}:{password}".encode()).decode("ascii")
-            if username is not None
-            else None
-        )
-        self.loop_period_override = loop_period
-        self.loop_steps = self._plan_loop_steps()
-        self.shared = (
-            SharedTimeline.build(source, epoch_ns, speed, loop_period)
-            if epoch_ns is not None
-            else None
-        )
         self._server = _ThreadedRtspServer((host, port), _RtspHandler)
         self._server.replay = self
         self._thread: threading.Thread | None = None
+        self._serving = False
+
+    # -- the single program of ``vcam replay`` ---------------------------------
+
+    def _single(self) -> Program:
+        if self.default_program is None:
+            raise AttributeError("a server of several programs has no single source")
+        return self.default_program
+
+    @property
+    def source(self) -> ReplaySource:
+        return self._single().source
+
+    @property
+    def loop(self) -> bool:
+        return self._single().loop
+
+    @property
+    def speed(self) -> float:
+        return self._single().speed
+
+    @property
+    def rewrite_on_loop(self) -> bool:
+        return self._single().rewrite_on_loop
+
+    @property
+    def loop_steps(self) -> list[tuple[int, int]]:
+        return self._single().loop_steps
+
+    @property
+    def shared(self) -> SharedTimeline | None:
+        return self._single().shared
+
+    # -- programs ------------------------------------------------------------
+
+    @property
+    def programs(self) -> dict[str, Program]:
+        with self._programs_lock:
+            return dict(self._programs)
+
+    def add_program(self, program: Program) -> None:
+        """Serve ``program``, replacing any program of the same name.
+
+        A replaced program's readers are disconnected, unless only its routes
+        changed: then only readers of a route whose credentials changed or that
+        went away are, as when a camera's credentials change.
+        """
+        if self.default_program is not None:
+            raise ValueError("a single-capture server cannot take more programs")
+        paths = {route.path for route in program.routes}
+        with self._programs_lock:
+            for other in self._programs.values():
+                if other.name != program.name and paths & {r.path for r in other.routes}:
+                    raise ValueError(f"program {program.name!r} reuses a path of {other.name!r}")
+            old = self._programs.get(program.name)
+            self._programs[program.name] = program
+        if old is None:
+            return
+        if old.same_playback(program):
+            kept = set(program.routes)
+            for connection in self._connections_of(old):
+                if connection.route is not None and connection.route not in kept:
+                    connection.disconnect()
+                else:
+                    connection.program = program
+            return
+        for connection in self._connections_of(old):
+            connection.disconnect()
+
+    def remove_program(self, name: str) -> None:
+        """Stop serving program ``name`` and disconnect its readers."""
+        with self._programs_lock:
+            program = self._programs.pop(name, None)
+        if program is not None:
+            for connection in self._connections_of(program):
+                connection.disconnect()
+
+    def _connections_of(self, program: Program) -> list[_Connection]:
+        with self._connections_lock:
+            return [c for c in self._connections if c.program is program]
+
+    def readers(self, name: str) -> int:
+        """How many readers program ``name`` has."""
+        program = self.programs.get(name)
+        return len(self._connections_of(program)) if program is not None else 0
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -471,9 +683,12 @@ class ReplayServer:
     def port(self) -> int:
         return int(self._server.server_address[1])
 
-    def rtsp_url(self, host: str | None = None) -> str:
-        display = host or ("127.0.0.1" if self.host in ("0.0.0.0", "::", "") else self.host)
-        return f"rtsp://{display}:{self.port}/{self.path}"
+    def _display_host(self) -> str:
+        return "127.0.0.1" if self.host in ("0.0.0.0", "::", "") else self.host
+
+    def rtsp_url(self, host: str | None = None, path: str | None = None) -> str:
+        display = host or self._display_host()
+        return f"rtsp://{display}:{self.port}/{self.path if path is None else path}"
 
     def start(self) -> None:
         """Serve in a background thread."""
@@ -488,6 +703,7 @@ class ReplayServer:
         self._thread.start()
 
     def serve_forever(self) -> None:
+        self._serving = True
         self._server.serve_forever(poll_interval=0.2)
 
     def shutdown(self) -> None:
@@ -498,7 +714,9 @@ class ReplayServer:
         from its player thread long after this method returned.
         """
         self._stopping.set()
-        self._server.shutdown()
+        if self._thread is not None or self._serving:
+            # socketserver's shutdown waits for serve_forever: never, if it never ran.
+            self._server.shutdown()
         self._server.server_close()
         with self._connections_lock:
             connections = list(self._connections)
@@ -515,53 +733,44 @@ class ReplayServer:
     def __exit__(self, _exc_type, _exc, _tb) -> None:
         self.shutdown()
 
-    # -- loop planning -------------------------------------------------------
+    # -- request routing -----------------------------------------------------
 
-    def _plan_loop_steps(self) -> list[tuple[int, int]]:
-        """Per-packet sequence and timestamp increments for each extra loop.
+    def _resolve(self, uri: str | None) -> tuple[Program, Route, str] | None:
+        """The program and route ``uri`` names, and what follows the route's path.
 
-        Precomputed because it depends only on the capture: at playback time a
-        packet's Nth-loop header is ``original + N * step``, which keeps both
-        counters monotonic without touching the payload.
-
-        Empty when no rewriting will happen, so a one-shot or deliberately raw
-        replay does not walk the whole timeline at startup.
+        The remainder is ``""`` for the aggregate URL, else a track control.
         """
-        if not self.loop or not self.rewrite_on_loop:
-            return []
+        if not uri:
+            return None
+        if self.default_program is not None:
+            return self._resolve_single(uri, self.default_program)
+        target = urlsplit(uri).path.strip("/") if "://" in uri else uri.strip("/")
+        best: tuple[Program, Route, str] | None = None
+        for program in self.programs.values():
+            for route in program.routes:
+                if target == route.path:
+                    remainder = ""
+                elif target.startswith(f"{route.path}/"):
+                    remainder = target[len(route.path) + 1 :]
+                else:
+                    continue
+                if best is None or len(route.path) > len(best[1].path):
+                    best = (program, route, remainder)
+        return best
 
-        source = self.source
-        tracks = {track.index: track for track in source.tracks}
-        override = self.loop_period_override
-        loop_period = override if override is not None else source.loop_period()
-        steps: list[tuple[int, int]] = []
-
-        for entry in source.timeline:
-            track = tracks.get(entry.track_index)
-            header = rtp.parse(entry.data)
-            if track is None or header is None:
-                steps.append((0, 0))
-                continue
-            span = track.ssrc_spans.get(header.ssrc)
-            sequence_step = span.span if span is not None else 0
-            if override is not None:
-                # A scene sets the loop length: the RTP clock follows it, so
-                # it never drifts from the wall clock, and only has to clear
-                # the last timestamp of the loop before.
-                timestamp_step = max(
-                    round(loop_period * track.clock_rate),
-                    span.timestamp_span + 1 if span is not None else 0,
-                )
-            else:
-                # Wall clock and RTP clock rarely agree exactly; take whichever
-                # advances further so the next loop can never start behind this one.
-                timestamp_step = max(
-                    round(loop_period * track.clock_rate),
-                    span.timestamp_step() if span is not None else 0,
-                )
-            steps.append((sequence_step, timestamp_step))
-
-        return steps
+    @staticmethod
+    def _resolve_single(uri: str, program: Program) -> tuple[Program, Route, str] | None:
+        """``vcam replay`` matches any URL ending with its path, as it always has."""
+        route = program.routes[0]
+        target = uri.split("?", 1)[0].split("#", 1)[0].rstrip("/")
+        if not route.path or target.endswith(f"/{route.path}"):
+            last = target.rpartition("/")[2]
+            controls = {track.control for track in program.source.tracks}
+            return program, route, last if not route.path and last in controls else ""
+        parent, separator, last = target.rpartition("/")
+        if separator and parent.endswith(f"/{route.path}"):
+            return program, route, last
+        return None
 
     # -- request handling ----------------------------------------------------
 
@@ -572,8 +781,16 @@ class ReplayServer:
 
         cseq = message.headers.get("cseq", "0")
         method = message.method or ""
+        if method == "OPTIONS":
+            return self._options(connection, message, cseq)
 
-        if method != "OPTIONS" and not self._authorised(message):
+        resolved = self._resolve(message.uri)
+        route = resolved[1] if resolved is not None else connection.route
+        if route is None and self.default_program is not None:
+            route = self.default_program.routes[0]
+        if route is None or (route.loopback_only and not _is_loopback(connection.peer)):
+            return self._error(404, cseq), True
+        if not self._authorised(route, message):
             return (
                 build_response(
                     401,
@@ -588,7 +805,6 @@ class ReplayServer:
             )
 
         handlers = {
-            "OPTIONS": self._options,
             "DESCRIBE": self._describe,
             "SETUP": self._setup,
             "PLAY": self._play,
@@ -604,14 +820,15 @@ class ReplayServer:
             return self._error(501, cseq), True
         return handler(connection, message, cseq)
 
-    def _authorised(self, message: RtspMessage) -> bool:
-        if self._credentials is None:
+    @staticmethod
+    def _authorised(route: Route, message: RtspMessage) -> bool:
+        if route.credentials is None:
             return True
         header = message.headers.get("authorization", "")
         scheme, _, value = header.partition(" ")
         if scheme.lower() != "basic":
             return False
-        return secrets.compare_digest(value.strip(), self._credentials)
+        return secrets.compare_digest(value.strip(), route.credentials)
 
     def _error(self, status: int, cseq: str) -> bytes:
         return build_response(
@@ -624,11 +841,17 @@ class ReplayServer:
             headers["Session"] = f"{connection.session_id};timeout={SESSION_TIMEOUT}"
         return headers
 
-    def _matches_path(self, uri: str | None) -> bool:
-        if not uri or not self.path:
-            return True
-        target = uri.split("?", 1)[0].split("#", 1)[0].rstrip("/")
-        return target.endswith(f"/{self.path}")
+    def _bind(self, connection: _Connection, program: Program, route: Route) -> bool:
+        """Tie ``connection`` to ``program``; False once it set up another one."""
+        if connection.program is not program and connection.transports:
+            return False
+        connection.program, connection.route = program, route
+        return True
+
+    def _route_url(self, connection: _Connection) -> str:
+        if self.default_program is not None or connection.route is None:
+            return self.rtsp_url()
+        return self.rtsp_url(path=connection.route.path)
 
     # -- methods -------------------------------------------------------------
 
@@ -642,27 +865,26 @@ class ReplayServer:
     def _describe(
         self, connection: _Connection, message: RtspMessage, cseq: str
     ) -> tuple[bytes, bool]:
-        if not self._matches_path(message.uri):
+        resolved = self._resolve(message.uri)
+        if resolved is None or resolved[2]:
             return self._error(404, cseq), True
-        body = self.source.sdp_text().encode("utf-8")
+        program, route, _ = resolved
+        if not self._bind(connection, program, route):
+            return self._error(455, cseq), True
+        body = program.source.sdp_text().encode("utf-8")
         headers = self._base_headers(connection, cseq) | {
             "Content-Type": "application/sdp",
-            "Content-Base": f"{self.rtsp_url()}/",
+            "Content-Base": f"{self._route_url(connection)}/",
         }
         return build_response(200, _REASONS[200], headers, body), True
 
-    def _track_for(self, uri: str | None) -> ReplayTrack | None:
-        if not uri:
-            return None
-        target = uri.split("?", 1)[0].split("#", 1)[0].rstrip("/")
-        for track in self.source.tracks:
-            parent, separator, _ = target.rpartition("/")
-            if separator and target.endswith(track.control) and self._matches_path(parent):
-                return track
-        # A reader that sets up the aggregate URL gets the first track.
-        if self._matches_path(target):
-            return self.source.tracks[0] if self.source.tracks else None
-        return None
+    @staticmethod
+    def _track_for(program: Program, remainder: str) -> ReplayTrack | None:
+        tracks = program.source.tracks
+        if not remainder:
+            # A reader that sets up the aggregate URL gets the first track.
+            return tracks[0] if tracks else None
+        return next((track for track in tracks if remainder.endswith(track.control)), None)
 
     def _setup(
         self, connection: _Connection, message: RtspMessage, cseq: str
@@ -670,9 +892,15 @@ class ReplayServer:
         if connection.player is not None:
             return self._error(455, cseq), True
 
-        track = self._track_for(message.uri)
+        resolved = self._resolve(message.uri)
+        if resolved is None:
+            return self._error(404, cseq), True
+        program, route, remainder = resolved
+        track = self._track_for(program, remainder)
         if track is None:
             return self._error(404, cseq), True
+        if not self._bind(connection, program, route):
+            return self._error(455, cseq), True
 
         transport = parse_transport(message.headers.get("transport", ""))
         specifier = transport.get("spec", "RTP/AVP")
@@ -707,12 +935,13 @@ class ReplayServer:
 
     def _play(self, connection: _Connection, message: RtspMessage, cseq: str) -> tuple[bytes, bool]:
         del message
-        if not connection.transports:
+        program = connection.program
+        if not connection.transports or program is None:
             return self._error(455, cseq), True
 
         join = None
-        if self.shared is not None:
-            join = self.shared.join(time.monotonic_ns() + round(START_DELAY * 1e9))
+        if program.shared is not None:
+            join = program.shared.join(time.monotonic_ns() + round(START_DELAY * 1e9))
         headers = self._base_headers(connection, cseq) | {
             "Range": "npt=0.000-",
             "RTP-Info": self._rtp_info(connection, join),
@@ -720,29 +949,33 @@ class ReplayServer:
         connection.start_player(join)
         return build_response(200, _REASONS[200], headers), True
 
-    def _first_packet(self, track: ReplayTrack, join: Join | None) -> bytes | None:
+    @staticmethod
+    def _first_packet(program: Program, track: ReplayTrack, join: Join | None) -> bytes | None:
         """The first packet ``track`` sends to a reader starting at ``join``."""
-        if self.shared is None or join is None:
+        if program.shared is None or join is None:
             return track.packets[0].data if track.packets else None
-        found = self.shared.first_packets(join).get(track.index)
+        found = program.shared.first_packets(join).get(track.index)
         if found is None:
             return None
         position, iteration = found
-        entry = self.source.timeline[position]
-        return _Player._packet(entry, position, iteration, self.loop_steps)
+        entry = program.source.timeline[position]
+        return _Player._packet(entry, position, iteration, program.loop_steps)
 
     def _rtp_info(self, connection: _Connection, join: Join | None = None) -> str:
         """Tell the reader which sequence number and timestamp to expect first."""
+        program = connection.program
+        if program is None:
+            return ""
         parts = []
-        for track in self.source.tracks:
+        for track in program.source.tracks:
             if track.index not in connection.transports:
                 continue
-            packet = self._first_packet(track, join)
+            packet = self._first_packet(program, track, join)
             header = rtp.parse(packet) if packet is not None else None
             if header is None:
                 continue
             parts.append(
-                f"url={self.rtsp_url()}/{track.control};"
+                f"url={self._route_url(connection)}/{track.control};"
                 f"seq={header.sequence};rtptime={header.timestamp}"
             )
         return ",".join(parts)
@@ -775,4 +1008,9 @@ class ReplayServer:
         return build_response(200, _REASONS[200], self._base_headers(connection, cseq)), True
 
 
-__all__ = ["Pacer", "ReplayServer"]
+def _is_loopback(peer: str) -> bool:
+    host = peer.rsplit(":", 1)[0].strip("[]")
+    return host in {"127.0.0.1", "::1", "localhost"} or host.startswith(("127.", "::ffff:127."))
+
+
+__all__ = ["Pacer", "Program", "ReplayServer", "Route"]
