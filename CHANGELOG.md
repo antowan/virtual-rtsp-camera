@@ -42,6 +42,9 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `vcam urls` and `GET /api/v1/urls` no longer fail with `internal_error`
+  against an engine running a `version: 2` file. v1 names each stream by its
+  path, such as `gate/main`, and the links' `name` now accepts such paths.
 - The README and the error for a missing `scapy` no longer suggest
   `pip install vcam`: vcam is not on PyPI, and the `vcam` package there is an
   unrelated project. The README shows how to install from a release wheel.
