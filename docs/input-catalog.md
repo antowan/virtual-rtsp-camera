@@ -1,6 +1,8 @@
 # Input catalog (camera model v2)
 
-> **Status: proposed.** Nothing here is implemented yet. It adds to the
+> **Status: partly implemented.** Setting the media roots through the API
+> (`asset-roots`) is implemented; the rest is proposed
+> (see [Implementation status](#implementation-status)). It adds to the
 > [camera model v2](camera-model.md) under three new capabilities,
 > `asset-roots`, `ingest-feeds` and `network-inputs`, following its
 > [compatibility rules](camera-model.md#compatibility): new optional fields,
@@ -8,6 +10,21 @@
 > places two designs that each cover one input,
 > [capture cameras](capture-cameras.md) and
 > [device cameras](device-cameras.md), in one plan.
+
+## Implementation status
+
+Implemented:
+
+- **`asset-roots`.** `PUT /assets/roots`, described in
+  [Assets](camera-model.md#assets), and `put_asset_roots()` and `assets()`
+  in the Python client.
+
+Not yet:
+
+- **`ingest-feeds`** and **`network-inputs`**, and the CLI commands listed
+  under [Python client and CLI](#python-client-and-cli).
+- **Console and desktop app.** They live in the console repository and
+  follow each engine release.
 
 ## Goal
 
@@ -59,7 +76,7 @@ Out of scope:
 ## What exists today
 
 Checked on the 0.8.0 release, on `main`, and on the unmerged branches named
-below.
+below, before any part of this proposal was implemented.
 
 | Input | Engine | Catalog | Console (VCam Studio 0.2.0) |
 | --- | --- | --- | --- |
@@ -90,7 +107,10 @@ Capability `asset-roots`. Listing and probing stay as they are
 - **Setting the roots.** `PUT /assets/roots` with `{"roots": ["media",
   "/srv/vcam/clips"]}` replaces `control.media_roots`. It is a configuration
   change: it takes `If-Match` and `dry_run`, goes through the plan and
-  restarts nothing. The roots are validated as in the file.
+  restarts nothing. The roots are validated as in the file, with at most 64
+  roots of at most 1024 characters each.
+- **A root that does not exist** is accepted, and listed as unavailable. The
+  folder can be created or mounted afterwards.
 - **Removing a root** changes what is listed, not what plays. A sensor
   source is a path, so cameras that use files under a removed root keep
   playing.
@@ -98,8 +118,8 @@ Capability `asset-roots`. Listing and probing stay as they are
   configuration with any root, so the endpoint gives it nothing new. Roots
   stay the only directories the API lists or probes.
 
-Today the roots change only through a whole configuration document
-(`/config/plan` and `/config/apply`) or by editing the file.
+Before `asset-roots`, the roots change only through a whole configuration
+document (`/config/plan` and `/config/apply`) or by editing the file.
 
 ## Network captures
 
@@ -332,9 +352,9 @@ is refused as an invalid source, and the endpoints answer `404`.
 
 ## Python client and CLI
 
-- **Client.** `put_asset_roots(roots)`, `ingest()`, `ingest_manifest(data)`,
-  `inputs()`, `put_input()`, `delete_input()`, `scan_inputs()` and
-  `describe_input()`.
+- **Client.** `assets()`, `put_asset_roots(roots)`, `ingest()`,
+  `ingest_manifest(data)`, `inputs()`, `put_input()`, `delete_input()`,
+  `scan_inputs()` and `describe_input()`.
 - **CLI.** `vcam inputs scan`, `vcam inputs describe SERVICE --username …`
   (the password is read from a prompt or an environment variable),
   `vcam inputs add` and `vcam inputs list`. `vcam ingest` lists the feeds.

@@ -311,3 +311,138 @@ def test_api_applies_a_media_roots_change_without_a_restart(
         # Other control settings still only take effect on the next `vcam run`.
         moved = roots.replace("port: 0", "port: 1")
         assert client.post("config/plan", json={"text": moved}).json()["restart_required"]
+
+
+ROOTS_FILE = (
+    "version: 2\n"
+    "control:\n"
+    "  enabled: true  # the console connects here\n"
+    "  port: 0\n"
+    "cameras:\n"
+    "  - id: gate\n"
+    "    sensors: [{id: cam, source: media/day1/gate.mp4}]\n"
+    "    streams: [{name: main, sensor: cam}]\n"
+)
+
+
+def _fail(response) -> tuple[int, str]:
+    return response.status_code, response.json()["error"]["code"]
+
+
+def test_api_replaces_the_media_roots_and_restarts_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from test_control_v2_writes import _applied, _client, _owner
+
+    _tree(tmp_path)
+    monkeypatch.setattr("vcam.reconcile.probe", lambda p, **kw: MediaInfo(path=p, codec="h264"))
+    owner = _owner(tmp_path, monkeypatch, ROOTS_FILE)
+    config = owner.config_path
+    assert config is not None
+    with _client(owner) as client:
+        assert "asset-roots" in client.get("status").json()["capabilities"]
+        clips = str(tmp_path / "media" / "day1")
+
+        # A dry run answers with the plan and changes nothing.
+        preview = client.put(
+            "assets/roots", params={"dry_run": True}, json={"roots": ["media/", clips]}
+        )
+        assert preview.status_code == 200, preview.json()
+        plan = preview.json()
+        assert not plan["disruptive"] and plan["restart_required"] == []
+        assert plan["cameras"] == [{"id": "gate", "effect": "none"}]
+        assert config.read_text() == ROOTS_FILE
+        assert client.get("assets").json() == {"roots": []}
+
+        _applied(owner, client, client.put("assets/roots", json={"roots": ["media/", clips]}))
+        assert client.get("assets").json() == {
+            "roots": [{"root": "media", "available": True}, {"root": clips, "available": True}]
+        }
+        text = config.read_text()
+        assert "# the console connects here" in text
+        stored = parse_stack_text(text, config, allow_empty=True)
+        assert stored.control.media_roots == ["media", clips]
+        assert stored.control.enabled and stored.cameras == owner.target_stack.cameras
+
+        # Removing a root changes what is listed, not what plays.
+        removed = client.put("assets/roots", params={"dry_run": True}, json={"roots": [clips]})
+        assert removed.json()["cameras"] == [{"id": "gate", "effect": "none"}]
+        _applied(owner, client, client.put("assets/roots", json={"roots": []}))
+        assert client.get("assets").json() == {"roots": []}
+        assert parse_stack_text(config.read_text(), config, allow_empty=True).cameras
+
+
+def test_api_adds_the_control_section_only_when_there_are_roots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from test_control_v2_writes import _applied, _client, _owner
+
+    text = "version: 2\n# cameras are added from the console\ncameras: []\n"
+    owner = _owner(tmp_path, monkeypatch, text)
+    config = owner.config_path
+    assert config is not None
+    with _client(owner) as client:
+        _applied(owner, client, client.put("assets/roots", json={"roots": []}))
+        assert config.read_text() == text
+        _applied(owner, client, client.put("assets/roots", json={"roots": ["media"]}))
+        written = config.read_text()
+        assert written.index("control:") < written.index("cameras:")
+        assert "# cameras are added from the console" in written
+        assert client.get("assets").json() == {"roots": [{"root": "media", "available": False}]}
+
+
+@pytest.mark.parametrize(
+    ("body", "path", "code"),
+    [
+        ({}, "roots", "missing"),
+        ({"roots": ["media"], "recursive": True}, "recursive", "extra_forbidden"),
+        ({"roots": "media"}, "roots", "list_type"),
+        ({"roots": [7]}, "roots.0", "string_type"),
+        ({"roots": [" "]}, "roots", "value_error"),
+        ({"roots": ["media", "media/"]}, "roots", "value_error"),
+        ({"roots": ["a\\b"]}, "roots", "value_error"),
+        ({"roots": [f"r{n}" for n in range(65)]}, "roots", "too_long"),
+        ({"roots": ["x" * 1025]}, "roots.0", "string_too_long"),
+    ],
+)
+def test_api_refuses_invalid_media_roots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: dict, path: str, code: str
+) -> None:
+    from test_control_v2_writes import _client, _owner
+
+    text = "version: 2\ncontrol: {enabled: true, port: 0}\ncameras: []\n"
+    owner = _owner(tmp_path, monkeypatch, text)
+    with _client(owner) as client:
+        response = client.put("assets/roots", json=body)
+        assert _fail(response) == (422, "validation_failed"), response.json()
+        errors = response.json()["error"]["details"]["errors"]
+        assert (errors[0]["path"], errors[0]["code"]) == (path, code)
+        assert owner.config_path is not None and owner.config_path.read_text() == text
+
+
+def test_api_guards_a_roots_change_like_any_other_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from test_control_v2_writes import _client, _owner
+
+    owner = _owner(
+        tmp_path, monkeypatch, "version: 2\ncontrol: {enabled: true, port: 0}\ncameras: []\n"
+    )
+    with _client(owner) as client:
+        body = {"roots": ["media"]}
+        stale = client.put("assets/roots", json=body, headers={"If-Match": "0" * 64})
+        assert _fail(stale) == (412, "revision_mismatch")
+        del client.headers["If-Match"]
+        assert client.put("assets/roots", json={"roots": ["media"]}).status_code == 428
+        assert client.get("assets").json() == {"roots": []}
+
+
+def test_api_changes_roots_only_in_a_version_2_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from test_control_v2_writes import _client, _owner
+
+    owner = _owner(tmp_path, monkeypatch, "control: {enabled: true, port: 0}\ncameras: []\n")
+    with _client(owner) as client:
+        refused = client.put("assets/roots", json={"roots": ["media"]})
+        assert _fail(refused) == (409, "config_version_mismatch")
