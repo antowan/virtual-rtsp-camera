@@ -123,7 +123,7 @@ docker run --rm -p 8554:8554 \
   -v vcam-renders:/home/vcam/.cache/vcam/renders \
   -v "$PWD/cameras.yaml:/vcam/cameras.yaml:ro" \
   -v "$PWD/videos:/vcam/videos:ro" \
-  konekuto/vcam:0.8.0 run --config /vcam/cameras.yaml
+  konekuto/vcam:0.9.0 run --config /vcam/cameras.yaml
 ```
 
 Do not mount the whole `/home/vcam/.cache/vcam`: it also holds the MediaMTX

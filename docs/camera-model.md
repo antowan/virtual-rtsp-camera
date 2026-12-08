@@ -808,7 +808,7 @@ feature whose capability is missing; they do not probe for `404`.
 | `replay-scenes` | Capture replays as scene members, on one shared timeline |
 | `camera-credentials` | Per-camera `auth`, changed without restarting streams |
 | `capture-cameras` | Network captures as sensor sources, with an exact stream on the capture port ([Capture cameras](capture-cameras.md)) |
-| `network-faults`, `recordings`, `asset-roots`, `ingest-feeds`, `network-inputs`, `metrics` | Reserved for later phases |
+| `network-faults`, `recordings`, `encoders`, `device-cameras`, `asset-roots`, `ingest-feeds`, `network-inputs`, `metrics` | Reserved for later phases |
 
 Every capability above except the reserved ones, `camera-credentials` and
 `capture-cameras` is offered from 0.8.0, the first release with `/api/v2`;
@@ -870,8 +870,8 @@ feature is in parentheses.
 
 **5. Device features**, as additions under new capabilities:
 
-- **5a. Per-camera credentials** (`camera-credentials`), in the release after
-  0.8.0. A camera's `auth` replaces `server.auth` for its streams through
+- **5a. Per-camera credentials** (`camera-credentials`), in 0.9.0. A
+  camera's `auth` replaces `server.auth` for its streams through
   path-scoped MediaMTX reader permissions, changed in place without restarting
   publishers.
 - **5b. Recordings** (`recordings`), proposed in [Recordings](recordings.md).
@@ -879,6 +879,11 @@ feature is in parentheses.
   [Capture cameras](capture-cameras.md): a network capture becomes a
   sensor source next to files and live URLs, with an exact stream on a shared
   capture port and derived streams on the camera's port.
+- **Device cameras and encoder detection** (`device-cameras`, `encoders`),
+  proposed in [Device cameras](device-cameras.md) for the release after
+  capture cameras: a camera attached to the engine's host becomes a sensor
+  source, and the engine detects the encoders its ffmpeg can use, hardware
+  ones included.
 - **Input catalog** (`asset-roots`, `ingest-feeds`, `network-inputs`),
   proposed in [Input catalog](input-catalog.md): the engine lists the inputs
   a camera can use, so a client picks a source instead of typing it. Media

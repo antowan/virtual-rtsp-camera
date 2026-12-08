@@ -6,7 +6,8 @@
 > [compatibility rules](camera-model.md#compatibility): new optional fields,
 > new endpoints, a new source scheme, no change to existing behaviour. It also
 > places two designs that each cover one input,
-> [capture cameras](capture-cameras.md) and device cameras, in one plan.
+> [capture cameras](capture-cameras.md) and
+> [device cameras](device-cameras.md), in one plan.
 
 ## Goal
 
@@ -66,7 +67,7 @@ below.
 | Network capture | `replays:` entries, read-only in the API. As a sensor source: on `main` for 0.9.0 (capability `capture-cameras`) | `/assets` lists and probes `.pcap` and `.pcapng` | Read-only Replays page; captures are left out of Media |
 | Simulator feed | `ingest` section: a separate MediaMTX the simulator publishes to, and cameras that relay it | `vcam import-sim` reads the simulator's manifest; CLI only, writes a version 1 file | None |
 | Network camera | Relay of `rtsp://` and `udp://` URLs | None | URL typed by hand |
-| Local device | None. Proposed in `docs/device-cameras.md` on branch `claude/desktop-input-integration-d18c7d`, not merged | None | None |
+| Local device | None. Proposed in [Device cameras](device-cameras.md), not implemented | None | None |
 
 Two findings shape the plan:
 
@@ -294,8 +295,7 @@ way from a typed URL.
 
 ## Local devices
 
-Nothing to add. `docs/device-cameras.md`, on branch
-`claude/desktop-input-integration-d18c7d`, proposes `GET /devices`,
+Nothing to add. [Device cameras](device-cameras.md) proposes `GET /devices`,
 `POST /devices/probe` and the `device://` source (capabilities `encoders`
 and `device-cameras`). It rests on the same rule as this proposal: a device
 belongs to the engine's host. A console on a laptop connected to a remote
