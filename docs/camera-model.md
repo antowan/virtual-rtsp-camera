@@ -870,8 +870,8 @@ feature is in parentheses.
 
 **5. Device features**, as additions under new capabilities:
 
-- **5a. Per-camera credentials** (`camera-credentials`), in the release after
-  0.8.0. A camera's `auth` replaces `server.auth` for its streams through
+- **5a. Per-camera credentials** (`camera-credentials`), in 0.9.0. A
+  camera's `auth` replaces `server.auth` for its streams through
   path-scoped MediaMTX reader permissions, changed in place without restarting
   publishers.
 - **5b. Recordings** (`recordings`), proposed in [Recordings](recordings.md).
