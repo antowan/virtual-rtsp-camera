@@ -989,6 +989,23 @@ def _v2_router(controller: Controller) -> APIRouter:
         finally:
             controller.media_slots.release()
 
+    @v2.put("/assets/roots", status_code=202, response_model=OperationResult)
+    def put_asset_roots(
+        body: dict[str, Any] = REQUIRED_BODY,
+        dry_run: bool = False,
+        allow_disruption: bool = False,
+        if_match: str | None = Header(default=None),
+        idempotency_key: str | None = Header(default=None),
+    ) -> JSONResponse:
+        return change(
+            controller.put_asset_roots_v2,
+            body,
+            dry_run=dry_run,
+            allow_disruption=allow_disruption,
+            if_match=if_match,
+            idempotency_key=idempotency_key,
+        )
+
     return v2
 
 

@@ -460,6 +460,7 @@ engine without the field serves v1 only.
 | `GET /operations/{id}`, `/logs`, `/events` | As v1 |
 | `POST /diagnostics/doctor`, `/diagnostics/probe` | Probe accepts `{"source":…}` or `{"camera":id,"sensor":id}` |
 | `GET /assets`, `POST /assets/probe` | Files under configured media roots (capability `assets`; see [Assets](#assets)) |
+| `PUT /assets/roots` | Replace the media roots (capability `asset-roots`; see [Assets](#assets)) |
 
 ### Compatibility
 
@@ -527,6 +528,18 @@ roots, `GET /assets` returns an empty list.
 
 - `GET /assets` lists the roots: `{"roots": [{"root": "media", "available": true}]}`.
   `available` is false when the directory is missing.
+- `PUT /assets/roots` with `{"roots": ["media", "/srv/vcam/clips"]}` replaces
+  the list (capability `asset-roots`). It is a configuration change like a
+  camera write: it takes `If-Match` and `dry_run`, answers with a plan or an
+  operation, and restarts nothing.
+  - Roots are checked as in the file. An invalid list is refused with
+    `422 validation_failed`: an empty or repeated root, a backslash, more
+    than 64 roots, or a root longer than 1024 characters.
+  - A root that does not exist yet is accepted and listed with
+    `available: false`.
+  - Removing a root changes what is listed, not what plays: a source is a
+    path, so cameras that use files under it keep playing.
+  - It needs a `version: 2` file, like every v2 write.
 - `GET /assets?root=media&path=day1` lists one directory, without recursing:
   `{"root", "path", "entries": [...], "truncated"}`. `path` defaults to the
   root itself. Entries are sorted by name, at most 1000 per directory.
@@ -804,11 +817,12 @@ feature whose capability is missing; they do not probe for `404`.
 | `shared-pipeline` | One ffmpeg per sensor outside a clock: one read, one decode and one upstream session shared by the sensor's streams, which start and restart together |
 | `sync-transcode` | Transcoded renditions and effects on synchronized sensors |
 | `assets` | Media roots, file listing and asset probe |
+| `asset-roots` | Media roots set through the API (`PUT /assets/roots`) |
 | `config-plan`, `diagnostics`, `sse` | As v1 |
 | `replay-scenes` | Capture replays as scene members, on one shared timeline |
 | `camera-credentials` | Per-camera `auth`, changed without restarting streams |
 | `capture-cameras` | Network captures as sensor sources, with an exact stream on the capture port ([Capture cameras](capture-cameras.md)) |
-| `network-faults`, `recordings`, `asset-roots`, `ingest-feeds`, `network-inputs`, `metrics` | Reserved for later phases |
+| `network-faults`, `recordings`, `ingest-feeds`, `network-inputs`, `metrics` | Reserved for later phases |
 
 Every capability above except the reserved ones, `camera-credentials` and
 `capture-cameras` is offered from 0.8.0, the first release with `/api/v2`;
@@ -880,10 +894,11 @@ feature is in parentheses.
   sensor source next to files and live URLs, with an exact stream on a shared
   capture port and derived streams on the camera's port.
 - **Input catalog** (`asset-roots`, `ingest-feeds`, `network-inputs`),
-  proposed in [Input catalog](input-catalog.md): the engine lists the inputs
+  described in [Input catalog](input-catalog.md): the engine lists the inputs
   a camera can use, so a client picks a source instead of typing it. Media
-  roots are set through the API, simulator feeds are listed from the ingest,
-  and network cameras are found with ONVIF discovery and saved by name.
+  roots are set through the API (`asset-roots`, implemented). Still proposed:
+  simulator feeds listed from the ingest, and network cameras found with
+  ONVIF discovery and saved by name.
 - Planned next: network faults and ONVIF identity.
 
 ## Open questions

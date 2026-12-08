@@ -152,7 +152,8 @@ only the cameras, clocks and replays they affect. With capability
 `shared-pipeline`, the streams of a sensor outside a clock share one ffmpeg, so
 they start, stop and restart together. With capability `assets`, `GET /assets`
 lists the media files under `control.media_roots` and `POST /assets/probe`
-describes one of them; see [Assets](camera-model.md#assets). v2 events (`camera`, `stream`, `scene`, plus `engine`
+describes one of them; with capability `asset-roots`, `PUT /assets/roots`
+replaces the roots. See [Assets](camera-model.md#assets). v2 events (`camera`, `stream`, `scene`, plus `engine`
 and `config`) name cameras by ID and have their own cursors; a v1
 `Last-Event-ID` returns `409 event_cursor_wrong_instance`.
 
@@ -233,6 +234,9 @@ if plan["disruptive"]:
     print("restarts:", [c["id"] for c in plan["cameras"] if c["effect"] != "none"])
 client.put_scene("entrance", {"cameras": ["gate", "door"]}, allow_disruption=True)
 client.scene_action("entrance", "restart")
+client.put_asset_roots(["media", "/srv/vcam/clips"])
+for entry in client.assets("media")["entries"]:
+    print(entry["kind"], entry.get("source", entry["path"]))
 ```
 
 ### The CLI on a v2 config

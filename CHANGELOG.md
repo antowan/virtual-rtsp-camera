@@ -55,6 +55,14 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Capture cameras with re-encoded streams cannot join a scene yet. The Docker image exposes 8600. `replays:` is unchanged. See
   [Capture cameras](docs/capture-cameras.md).
 
+- **Media roots through the API (capability `asset-roots`).**
+  `PUT /api/v2/assets/roots` with `{"roots": [...]}` replaces
+  `control.media_roots`, so a console can add or remove a media folder
+  without a whole configuration document. It takes `If-Match` and `dry_run`
+  like a camera write and restarts nothing; cameras that play files under a
+  removed root keep playing. The Python client gains `put_asset_roots()` and
+  `assets()`. See [Assets](docs/camera-model.md#assets).
+
 ### Fixed
 
 - `vcam urls` and `GET /api/v1/urls` no longer fail with `internal_error`
