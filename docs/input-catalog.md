@@ -1,8 +1,9 @@
 # Input catalog (camera model v2)
 
 > **Status: partly implemented.** Setting the media roots through the API
-> (`asset-roots`), simulator feeds (`ingest-feeds`) and saved inputs
-> (`network-inputs`) are implemented; the rest is proposed (see
+> (`asset-roots`), simulator feeds (`ingest-feeds`), saved inputs
+> (`network-inputs`) and ONVIF discovery (`onvif-discovery`) are
+> implemented in the engine; the rest is proposed (see
 > [Implementation status](#implementation-status)). It adds to the
 > [camera model v2](camera-model.md) under four new capabilities,
 > `asset-roots`, `ingest-feeds`, `network-inputs` and `onvif-discovery`,
@@ -36,11 +37,16 @@ Implemented:
   `remove`. The points that differ from the first proposal are marked
   below, the main one being that the scan and the lookup moved to a
   capability of their own.
+- **`onvif-discovery`.** `POST /inputs/scan`, `POST /inputs/describe` and
+  the `scan_busy`, `scan_blocked` and three `onvif_` codes, described in
+  [ONVIF discovery](camera-model.md#onvif-discovery); `scan_inputs()` and
+  `describe_input()` in the Python client; and `vcam inputs scan` and
+  `describe`. It is tested against a fake device on loopback; the spike
+  against real cameras is not finished (see [Order of work](#order-of-work)).
+  The points that differ from the first proposal are marked below.
 
 Not yet:
 
-- **`onvif-discovery`**: the scan (`POST /inputs/scan`), the lookup
-  (`POST /inputs/describe`), and `vcam inputs scan` and `describe`.
 - **Console and desktop app.** They live in the console repository and
   follow each engine release.
 
@@ -323,6 +329,17 @@ camera's password is changed in one place.
   One scan runs at a time; a second one is refused with `429 scan_busy`, as
   a probe is when its workers are busy.
 
+*As implemented:* the spike showed that a Windows PC answers a probe for
+network video transmitters with its own WS-Discovery service, so answers
+without that type and without ONVIF scopes are left out. `uuid` drops the
+`urn:uuid:` prefix, as saved inputs keep it. A device listing several
+service URLs, link-local IPv6 ones among them, is given the one at the
+address that answered. A probe the system refuses to send is
+`503 scan_blocked`, which is how a macOS denial of local network access
+shows, so a client can explain it instead of showing an empty list. A
+device found by address through its usual URL has no `uuid`, `name` or
+`hardware`.
+
 ### Lookup
 
 `POST /inputs/describe` with `{"service": "http://…/onvif/device_service",
@@ -353,6 +370,26 @@ The client then saves an input with `POST /inputs`: the profile with the
 largest picture as `url`, the others as `renditions`, and the credentials
 it just used as `auth`. Cameras that do not speak ONVIF are saved the same
 way from a typed URL.
+
+*As implemented:*
+
+- **Draft input.** The answer carries `input`, the input described above
+  without `id` and `auth`, so the console and the CLI do not each build it.
+  Renditions are named after their profiles and keep distinct RTSP URLs
+  only. A `uuid` in the request, from the scan, is copied into its `onvif`.
+- **Saved inputs.** `{"input": "north-gate"}` describes a saved input's
+  device with its stored credentials, and the draft then carries the
+  input's `id`, ready for a `PATCH`. This is the start of refreshing an
+  input by `uuid` (see [Open questions](#open-questions)).
+- **Calls.** GetServices finds the media services, with GetCapabilities
+  for devices without it. Media2 is used alone when it answers, the Media
+  service otherwise, so no profile is listed twice. `device` also gives
+  `firmware`.
+- **Status codes.** `onvif_unreachable` is `502`; `onvif_unauthorized` and
+  `onvif_unsupported` are `422`, so that a client never takes a device's
+  refusal for its own token being refused.
+- **Transport.** Redirects and proxies are not followed, the whole lookup
+  has 20 s, and certificates are not checked, as for a relay.
 
 ### Engine
 
@@ -432,6 +469,9 @@ is refused as an invalid source, and the endpoints answer `404`.
   `vcam inputs add` and `vcam inputs list`. `vcam ingest` lists the feeds.
   `vcam camera add input://north-gate` creates a camera with one stream
   per rendition. `vcam import-sim` keeps working.
+  - *As implemented:* `vcam inputs describe SERVICE --username USER
+    --save ID` saves the draft with those credentials, and
+    `vcam inputs describe --input ID` describes a saved input.
   - *As implemented:* `vcam inputs list`, `add` and `remove`.
     `vcam inputs add ID URL --username … --rendition NAME=URL` reads the
     password from a prompt or from `VCAM_INPUT_PASSWORD`. `scan` and
@@ -581,7 +621,12 @@ To settle before the step it blocks:
   `GET /ingest` lists it once it publishes.
 - **Step 4.** A spike of the scan and the lookup against two real cameras,
   and the local network prompt of macOS in the signed app, including for
-  the relays that exist today.
+  the relays that exist today. *Partly settled:* one probe on the development
+  network found no camera, as the cameras were on another network, and a
+  Windows PC answered it (hence the filter above). The lookup against two
+  vendors and the prompt are still to run, with the development build of
+  VCam Studio: it is ad-hoc signed, so macOS may ask again after each
+  build. The engine was built against a fake device meanwhile.
 - **Step 5.** The five checks listed in the device cameras proposal.
 
 ## Alternatives considered

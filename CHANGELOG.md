@@ -65,6 +65,24 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   makes a camera with one stream per rendition. Finding cameras with ONVIF
   is not part of this. See
   [Saved inputs](docs/camera-model.md#saved-inputs).
+- **ONVIF discovery (capability `onvif-discovery`).**
+  `POST /api/v2/inputs/scan` sends one WS-Discovery probe, on request only,
+  and lists the ONVIF cameras that answered, each with the saved input
+  that has the same UUID; with an `address` it probes that host alone and
+  then tries its usual device service URL. Answers from devices that are
+  not ONVIF cameras, such as Windows PCs, are left out. A second scan while
+  one runs is refused with `429 scan_busy`, and a probe the system refuses
+  to send, as macOS does without local network access, with
+  `503 scan_blocked`. `POST /api/v2/inputs/describe` reads a device's
+  identity, its video profiles and their RTSP URLs, by service URL with a
+  username and password, or by saved input with its stored ones, and
+  returns a draft input to save: the largest profile as `url`, the others
+  as renditions. Credentials go as a WS-Security password digest, or HTTP
+  digest when the device asks for it, and are never stored, logged or
+  returned. The Python client gains `scan_inputs()` and `describe_input()`,
+  and the CLI gains `vcam inputs scan` and
+  `vcam inputs describe SERVICE --username USER --save ID`. See
+  [ONVIF discovery](docs/camera-model.md#onvif-discovery).
 
 ## [0.9.0] - 2026-12-08
 

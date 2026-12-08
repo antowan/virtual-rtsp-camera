@@ -1,0 +1,219 @@
+"""ONVIF device discovery (capability ``onvif-discovery``, docs/input-catalog.md).
+
+One WS-Discovery probe for network video transmitters, sent on request only,
+and the answers that came back within the timeout. Answers come from the
+network, so they are parsed by :func:`vcam.onvif_client.parse_xml`, which
+refuses DTDs and entities, and kept only when they look like an ONVIF device:
+other WS-Discovery devices, such as Windows PCs, answer a typed probe too.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import re
+import socket
+import time
+import uuid
+from dataclasses import dataclass
+from typing import Any
+from urllib.parse import unquote, urlsplit
+
+from .onvif_client import OnvifError, parse_xml, reachable_service
+
+WS_DISCOVERY_GROUP = "239.255.255.250"
+WS_DISCOVERY_PORT = 3702
+MIN_TIMEOUT = 1.0
+MAX_TIMEOUT = 10.0
+MAX_DATAGRAM = 65535
+MAX_DEVICES = 256
+
+_NS = {
+    "a": "http://schemas.xmlsoap.org/ws/2004/08/addressing",
+    "d": "http://schemas.xmlsoap.org/ws/2005/04/discovery",
+}
+_SCOPE_PREFIX = "onvif://www.onvif.org/"
+_UUID_RE = re.compile(r"^[A-Za-z0-9:._-]{1,128}$")
+_HOST_RE = re.compile(r"^[A-Za-z0-9.:_%-]{1,253}$")
+
+_PROBE = """<?xml version="1.0" encoding="UTF-8"?>
+<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" \
+xmlns:a="http://schemas.xmlsoap.org/ws/2004/08/addressing" \
+xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery" \
+xmlns:dn="http://www.onvif.org/ver10/network/wsdl">
+<s:Header>
+<a:Action s:mustUnderstand="1">http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</a:Action>
+<a:MessageID>urn:uuid:{message_id}</a:MessageID>
+<a:ReplyTo><a:Address>\
+http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous</a:Address></a:ReplyTo>
+<a:To s:mustUnderstand="1">urn:schemas-xmlsoap-org:ws:2005:04:discovery</a:To>
+</s:Header>
+<s:Body><d:Probe><d:Types>dn:NetworkVideoTransmitter</d:Types></d:Probe></s:Body>
+</s:Envelope>"""
+
+
+class ScanBlocked(Exception):
+    """The system refused to send the probe, as macOS does without local network access."""
+
+
+@dataclass(frozen=True)
+class Found:
+    """One ONVIF device that answered a probe."""
+
+    uuid: str | None
+    name: str | None
+    hardware: str | None
+    address: str
+    service: str
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "uuid": self.uuid,
+            "name": self.name,
+            "hardware": self.hardware,
+            "address": self.address,
+            "service": self.service,
+        }
+
+
+def probe_message(message_id: str) -> bytes:
+    return _PROBE.format(message_id=message_id).encode()
+
+
+def device_uuid(endpoint: str) -> str | None:
+    """The UUID of an endpoint reference such as ``urn:uuid:5f5a…``, as saved inputs keep it."""
+    value = endpoint.strip()
+    if value.lower().startswith("urn:uuid:"):
+        value = value[len("urn:uuid:") :]
+    return value if _UUID_RE.fullmatch(value) else None
+
+
+def _scopes(text: str) -> dict[str, str]:
+    found: dict[str, str] = {}
+    for scope in text.split():
+        if scope.startswith(_SCOPE_PREFIX):
+            key, _, value = scope[len(_SCOPE_PREFIX) :].partition("/")
+            if key and value and key not in found:
+                found[key] = unquote(value).strip()[:128] or ""
+    return found
+
+
+def _service(xaddrs: list[str], address: str) -> str | None:
+    """The device service URL to call: the one at the address that answered, if listed."""
+    usable = [x for x in xaddrs if urlsplit(x).scheme in ("http", "https") and len(x) <= 2048]
+    for xaddr in usable:
+        if urlsplit(xaddr).hostname == address:
+            return xaddr
+    for xaddr in usable:
+        try:
+            if ipaddress.ip_address(urlsplit(xaddr).hostname or "").version == 4:
+                return xaddr
+        except ValueError:
+            continue
+    return usable[0] if usable else None
+
+
+def parse_matches(data: bytes, address: str, message_id: str) -> list[Found]:
+    """The ONVIF devices in one answer to the probe ``message_id``; ``[]`` for anything else."""
+    try:
+        root = parse_xml(data)
+    except ValueError:
+        return []
+    relates = root.findtext(".//a:RelatesTo", namespaces=_NS)
+    if relates is not None and relates.strip().removeprefix("urn:uuid:") != message_id:
+        return []
+    found: list[Found] = []
+    for match in root.iter(f"{{{_NS['d']}}}ProbeMatch"):
+        types = (match.findtext("d:Types", default="", namespaces=_NS)).split()
+        scopes = _scopes(match.findtext("d:Scopes", default="", namespaces=_NS))
+        is_camera = any(t.rpartition(":")[2] == "NetworkVideoTransmitter" for t in types)
+        # A Windows PC answers with wsdp:Device and no ONVIF scope: not a camera.
+        if not is_camera and not scopes:
+            continue
+        xaddrs = match.findtext("d:XAddrs", default="", namespaces=_NS).split()
+        service = _service(xaddrs, address)
+        if service is None:
+            continue
+        endpoint = match.findtext("a:EndpointReference/a:Address", default="", namespaces=_NS)
+        found.append(
+            Found(
+                uuid=device_uuid(endpoint),
+                name=scopes.get("name") or None,
+                hardware=scopes.get("hardware") or None,
+                address=address,
+                service=service,
+            )
+        )
+    return found
+
+
+def _check_address(address: str) -> str:
+    if not _HOST_RE.fullmatch(address) or address.startswith(("-", ".")):
+        raise ValueError("address must be a host name or an IP address, without a scheme or port")
+    return address
+
+
+def _destination(address: str, port: int) -> tuple[socket.AddressFamily, tuple[Any, ...]]:
+    try:
+        info = socket.getaddrinfo(address, port, type=socket.SOCK_DGRAM)
+    except socket.gaierror as exc:
+        raise OnvifError("onvif_unreachable", f"cannot resolve {address!r}") from exc
+    # Prefer IPv4: most cameras answer WS-Discovery there.
+    info.sort(key=lambda item: item[0] != socket.AF_INET)
+    return info[0][0], info[0][4]
+
+
+def scan(
+    timeout: float = 3.0,
+    address: str | None = None,
+    *,
+    port: int = WS_DISCOVERY_PORT,
+    group: str = WS_DISCOVERY_GROUP,
+) -> list[Found]:
+    """Send one probe and return the ONVIF devices that answered within ``timeout``.
+
+    Without ``address`` the probe is multicast on the default interface. With
+    it, the probe goes to that host alone; when the host does not answer, its
+    usual device service URL is tried, for devices that WS-Discovery does not
+    reach, such as across a router or from a Docker bridge network.
+    """
+    timeout = min(max(timeout, MIN_TIMEOUT), MAX_TIMEOUT)
+    if address is not None:
+        address = _check_address(address)
+        family, destination = _destination(address, port)
+    else:
+        family, destination = socket.AF_INET, (group, port)
+    message_id = str(uuid.uuid4())
+    deadline = time.monotonic() + timeout
+    devices: dict[str, Found] = {}
+    with socket.socket(family, socket.SOCK_DGRAM, socket.IPPROTO_UDP) as sock:
+        if address is None:
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
+        try:
+            sock.sendto(probe_message(message_id), destination)
+        except OSError as exc:
+            # EHOSTUNREACH or EPERM: no route, or local network access denied (macOS).
+            reason = exc.strerror or type(exc).__name__
+            raise ScanBlocked(f"the probe could not be sent: {reason}") from exc
+        while len(devices) < MAX_DEVICES:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            sock.settimeout(left)
+            try:
+                data, source = sock.recvfrom(MAX_DATAGRAM)
+            except TimeoutError:
+                break
+            except OSError:
+                # An ICMP port unreachable from a unicast target, for one.
+                if address is not None:
+                    break
+                continue
+            for device in parse_matches(data, str(source[0]), message_id):
+                devices.setdefault(device.uuid or device.service, device)
+            if address is not None and devices:
+                break
+    if address is not None and not devices:
+        service = reachable_service(address, timeout=max(deadline - time.monotonic(), 1.0))
+        if service is not None:
+            return [Found(uuid=None, name=None, hardware=None, address=address, service=service)]
+    return list(devices.values())

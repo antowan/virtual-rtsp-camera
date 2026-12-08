@@ -47,6 +47,7 @@ CAPABILITIES = [
     "diagnostics",
     "ingest-feeds",
     "network-inputs",
+    "onvif-discovery",
     "replay-scenes",
     "scene-actions",
     "scenes",

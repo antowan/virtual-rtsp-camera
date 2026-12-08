@@ -500,6 +500,8 @@ engine without the field serves v1 only.
 | `PUT /ingest`, `DELETE /ingest` | Turn the ingest on, change it, or turn it off (capability `ingest-feeds`) |
 | `GET /inputs`, `GET /inputs/{id}` | Saved inputs, each with `in_use_by` (capability `network-inputs`; see [Saved inputs](#saved-inputs)) |
 | `POST /inputs`, `PUT /inputs/{id}`, `PATCH /inputs/{id}`, `DELETE /inputs/{id}` | Save, replace, change or remove an input (capability `network-inputs`) |
+| `POST /inputs/scan` | ONVIF devices on the network or at an address (capability `onvif-discovery`; see [ONVIF discovery](#onvif-discovery)) |
+| `POST /inputs/describe` | A device's identity, stream URLs and a draft input (capability `onvif-discovery`) |
 
 ### Compatibility
 
@@ -746,6 +748,86 @@ and password are written once and changed in one place.
 - A typed `rtsp://` or `udp://` source keeps working as before. Saving an
   input is optional, and nothing converts a typed URL into one.
 
+### ONVIF discovery
+
+Capability `onvif-discovery`. The engine finds ONVIF cameras on its own
+network and reads their stream URLs, so a client saves a camera as an
+[input](#saved-inputs) without typing them.
+
+- `POST /inputs/scan` with `{"timeout": 3}` (1 to 10 s, default 3) sends
+  one WS-Discovery probe for network video transmitters to
+  `239.255.255.250:3702` and answers with the devices that replied:
+
+  ```json
+  {"devices": [{"uuid": "5f5a69c2-e0ae-504f-829b-00408cdd5ab1",
+                "name": "AXIS P1375", "hardware": "P1375",
+                "address": "192.0.2.10",
+                "service": "http://192.0.2.10/onvif/device_service",
+                "input": "north-gate"}]}
+  ```
+
+  - `name` and `hardware` come from the device's scopes and may be `null`.
+    `uuid` is the device's endpoint reference without `urn:uuid:`.
+    `service` is the device service URL at the address that answered.
+    `input` is the saved input whose `onvif.uuid` is the same, or `null`.
+  - Answers from devices that are not ONVIF cameras, such as a Windows PC's
+    own WS-Discovery service, are left out.
+  - With `{"address": "192.0.2.10"}` the probe goes to that host alone. When
+    it does not answer, the engine tries `http://<address>/onvif/device_service`
+    and lists the device without `uuid`, `name` or `hardware` if a SOAP
+    service answers there. This is the way for a camera that multicast does
+    not reach: across a router, or from a Docker bridge network.
+  - The engine scans only on request and keeps no list. One scan runs at a
+    time: another is refused with `429 scan_busy`. A probe the system
+    refuses to send, as macOS does for an app without local network access,
+    is `503 scan_blocked`.
+- `POST /inputs/describe` reads a device:
+
+  ```json
+  {"service": "http://192.0.2.10/onvif/device_service",
+   "username": "operator", "password": "gate-pass",
+   "uuid": "5f5a69c2-e0ae-504f-829b-00408cdd5ab1"}
+  ```
+
+  or `{"input": "north-gate"}` for a saved input with an `onvif` service,
+  read with its stored credentials. The answer:
+
+  ```json
+  {"device": {"manufacturer": "AXIS", "model": "P1375",
+              "serial": "00408CDD5AB1", "firmware": "10.12"},
+   "profiles": [
+     {"token": "profile_1", "name": "main", "codec": "h264",
+      "resolution": "1920x1080", "fps": 30, "url": "rtsp://192.0.2.10/stream1"},
+     {"token": "profile_2", "name": "sub", "codec": "h264",
+      "resolution": "640x360", "fps": 15, "url": "rtsp://192.0.2.10/stream2"}],
+   "input": {"name": "AXIS P1375", "url": "rtsp://192.0.2.10/stream1",
+             "renditions": [{"name": "sub", "url": "rtsp://192.0.2.10/stream2"}],
+             "onvif": {"service": "http://192.0.2.10/onvif/device_service",
+                       "uuid": "5f5a69c2-e0ae-504f-829b-00408cdd5ab1"}}}
+  ```
+
+  - `profiles` are the device's video profiles, read from its Media2
+    service when it has one (H.265 profiles appear only there), from its
+    Media service otherwise. URLs carry no user info.
+  - `input` is a draft for `POST /inputs`: the profile with the largest
+    picture as `url`, the others with distinct RTSP URLs as renditions
+    named after their profiles. A client adds an `id` and the `auth` it
+    just used. It is `null` when no profile has an `rtsp://` URL. Described
+    by `input`, the draft carries that input's `id`: send it as a `PATCH`
+    to refresh the input and keep its stored password.
+  - Credentials are sent as a WS-Security password digest, and as HTTP
+    digest when the device asks for it. They are neither stored nor logged,
+    and the answer never contains them.
+  - Errors: `502 onvif_unreachable` (no answer, or not in time),
+    `422 onvif_unauthorized` (credentials missing or refused),
+    `422 onvif_unsupported` (not a SOAP service, no media service, an
+    answer over 1 MiB, or a saved input without `onvif`), and
+    `404 input_not_found`.
+- Each request to the device has 5 s and a lookup 20 s. Redirects and
+  proxies are not followed, only `http://` and `https://` URLs are called,
+  and certificates are not checked, as for a relay. The XML parser refuses
+  DTDs and entities.
+
 ### Impact and confirmation
 
 Every configuration change (`POST`, `PUT`, `PATCH`, `DELETE` on cameras and
@@ -934,6 +1016,7 @@ status (see [Compatibility](#compatibility)).
 | 404 | `asset_root_not_found`, `asset_not_found` | Unknown media root; missing asset, or one outside its root |
 | 404 | `input_not_found` | Unknown saved input, or a probe of an unknown input or rendition |
 | 409 | `input_in_use` | Removing a saved input that a camera reads (`details.cameras`, `details.in_use_by`) |
+| 422 / 502 | `onvif_unauthorized`, `onvif_unsupported` / `onvif_unreachable` | An ONVIF lookup failed ([ONVIF discovery](#onvif-discovery)) |
 | 409 | `disruption_required` | Disruptive camera or scene change without `allow_disruption=true` |
 | 409 | `disruption_not_acknowledged` | Disruptive `/config/apply` or engine action without `allow_disruption: true` in the body |
 | 409 | `path_in_use`, `listener_unavailable`, `id_in_use` | Address or ID conflict |
@@ -953,9 +1036,11 @@ status (see [Compatibility](#compatibility)).
 | 422 | `admission_failed` | `details.reasons: [{camera, sensor, stream, code, message}]`, or `{replay, code, message}` for a replay |
 | 422 | `invalid_asset_path`, `unsupported_asset`, `probe_failed` | Malformed asset path; probing anything but a video file or capture; the file cannot be probed |
 | 429 | `admission_busy`, `diagnostics_busy`, `busy`, `too_many_subscribers` | All admission or probe workers, the command queue, or event subscriptions are busy; retry later |
+| 429 | `scan_busy` | An ONVIF scan is already running |
 | 500 | `config_unreadable` | The configuration file cannot be read |
 | 501 | `capability_unavailable` | Feature not offered by this engine |
 | 503 | `engine_starting`, `shutting_down`, `cancelled` | Before the first snapshot; the engine is stopping; an operation cancelled by shutdown |
+| 503 | `scan_blocked` | The system refused to send the scan's probe, such as macOS without local network access |
 
 Admission reason codes: `unreadable_source`, `video_track_count`, `not_h264`,
 `not_avcc`, `missing_timestamps`, `variable_frame_rate`, `fps_out_of_range`,
@@ -997,16 +1082,17 @@ feature whose capability is missing; they do not probe for `404`.
 | `asset-roots` | Media roots set through the API (`PUT /assets/roots`) |
 | `ingest-feeds` | The simulator ingest and its feeds (`/ingest`), and the `ingest` event ([Simulator ingest](#simulator-ingest)) |
 | `network-inputs` | Saved inputs (`/inputs`), `input://` sources and the `input` event ([Saved inputs](#saved-inputs)) |
+| `onvif-discovery` | Finding ONVIF cameras and reading their stream URLs (`/inputs/scan`, `/inputs/describe`) ([ONVIF discovery](#onvif-discovery)) |
 | `config-plan`, `diagnostics`, `sse` | As v1 |
 | `replay-scenes` | Capture replays as scene members, on one shared timeline |
 | `camera-credentials` | Per-camera `auth`, changed without restarting streams |
 | `capture-cameras` | Network captures as sensor sources, with an exact stream on the capture port ([Capture cameras](capture-cameras.md)) |
-| `network-faults`, `recordings`, `encoders`, `device-cameras`, `destinations`, `onvif-discovery`, `metrics` | Reserved for later phases |
+| `network-faults`, `recordings`, `encoders`, `device-cameras`, `destinations`, `metrics` | Reserved for later phases |
 
 Capabilities are offered from 0.8.0, the first release with `/api/v2`, except
 the reserved ones and these: `camera-credentials` and `capture-cameras` come
-in 0.9.0, `asset-roots`, `ingest-feeds` and `network-inputs` in the release
-after it. A feature
+in 0.9.0, `asset-roots`, `ingest-feeds`, `network-inputs` and
+`onvif-discovery` in the release after it. A feature
 added later comes with a new capability; a client hides it on engines that do
 not list it.
 
@@ -1082,13 +1168,14 @@ feature is in parentheses.
   [Destinations](destinations.md): the engine sends a stream to a service
   outside it, such as a YouTube live stream or an RTMP server, started and
   stopped by an action.
-- **Input catalog** (`asset-roots`, `ingest-feeds`, `network-inputs`),
+- **Input catalog** (`asset-roots`, `ingest-feeds`, `network-inputs`,
+  `onvif-discovery`),
   described in [Input catalog](input-catalog.md): the engine lists the inputs
   a camera can use, so a client picks a source instead of typing it. Media
   roots are set through the API (`asset-roots`), simulator feeds are
   listed from the ingest (`ingest-feeds`), and network cameras are saved by
-  name (`network-inputs`); all three are implemented. Still proposed:
-  finding network cameras with ONVIF discovery.
+  name (`network-inputs`) and found with ONVIF (`onvif-discovery`); all
+  four are implemented.
 - Planned next: network faults and ONVIF identity.
 
 ## Open questions
