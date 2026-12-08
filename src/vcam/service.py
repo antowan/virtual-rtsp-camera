@@ -92,13 +92,17 @@ def running_vcam_command() -> list[str]:
     ``$PATH`` happens to find first, such as an older global install while the
     engine runs from a venv or a git worktree.
 
+    ``-P`` keeps the working directory off ``sys.path``: children inherit the
+    folder ``vcam run`` was started from, and a ``vcam.py`` or ``yaml.py``
+    there must not shadow the installed packages.
+
     A frozen build (the PyInstaller engine bundled in VCam Studio) is its own
     executable: ``sys.executable`` is the ``vcam`` binary and takes the CLI's
     arguments directly, so ``-m vcam`` would be wrong there.
     """
     if getattr(sys, "frozen", False):
         return [sys.executable]
-    return [sys.executable, "-m", "vcam"]
+    return [sys.executable, "-P", "-m", "vcam"]
 
 
 def vcam_command() -> list[str]:

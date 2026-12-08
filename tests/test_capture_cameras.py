@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import socket
 import threading
@@ -520,7 +521,9 @@ def test_the_capture_server_runs_from_the_engines_own_install(
     stale.mkdir()
     called = tmp_path / "stale-vcam-called"
     fake = stale / "vcam"
-    fake.write_text(f"#!/bin/sh\ntouch {called}\necho 'No such command' >&2\nexit 2\n")
+    fake.write_text(
+        f"#!/bin/sh\ntouch {shlex.quote(str(called))}\necho 'No such command' >&2\nexit 2\n"
+    )
     fake.chmod(0o755)
     monkeypatch.setenv("PATH", f"{stale}{os.pathsep}{os.environ.get('PATH', '')}")
     assert shutil.which("vcam") == str(fake)
