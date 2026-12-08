@@ -297,6 +297,10 @@ re-serves it.
   the stored one completely; submit a URL without user info to clear
   credentials. A value containing `[REDACTED]` is rejected with
   `422 redacted_input`, as in v1.
+- **Saved inputs:** a sensor can name an upstream camera saved in the
+  configuration instead of its URL, with `source: input://<id>`
+  (capability `network-inputs`; see [Saved inputs](#saved-inputs)). The
+  camera's password is then stored once, under the input.
 - **Keeping a stored source:** in `PUT` and `PATCH`, `sensors` and `streams`
   arrays replace the stored arrays whole, with one exception: a submitted
   sensor that matches a stored sensor by `id`, or a stream that matches by
@@ -341,6 +345,20 @@ cameras:
       - {name: main, sensor: cam}
       - {name: sub, sensor: cam, mode: transcode, video: {resolution: 640x360, bitrate: 800k}}
 
+  - id: yard                           # relay of a saved input and of its sub stream
+    sensors: [{id: cam, source: input://yard-cam}]
+    streams:
+      - {name: main, sensor: cam}
+      - {name: sub, sensor: cam, source: input://yard-cam/sub}
+
+inputs:                                # needs capability network-inputs
+  - id: yard-cam
+    name: Yard
+    url: rtsp://192.0.2.20/stream1
+    auth: {username: operator, password: yard-pass}
+    renditions:
+      - {name: sub, url: rtsp://192.0.2.20/stream2}
+
 scenes:
   - id: entrance
     cameras: [gate, door]
@@ -373,7 +391,7 @@ replays:
 | Field | Default | Notes |
 | --- | --- | --- |
 | `id` | required | Unique within the camera |
-| `source` | required on create | File path (relative to the config) or `rtsp://` / `udp://` URL; see [keeping a stored source](#relay) |
+| `source` | required on create | File path (relative to the config), `rtsp://` / `udp://` URL, or `input://<id>` for a [saved input](#input); see [keeping a stored source](#relay) |
 | `loop` | `true` | Files only |
 | `realtime` | `true` | Pace files at their native rate; files only |
 | `start_offset` | `0` | Seconds; files only, not on a clock |
@@ -387,7 +405,7 @@ replays:
 | `name` | required | Unique within the camera; for example `main`, `sub` |
 | `sensor` | required | Sensor ID in the same camera |
 | `path` | `<camera-id>/<name>` | RTSP path; one or more ID segments joined by `/` |
-| `source` | none | Pre-encoded or upstream rendition of the sensor (see above) |
+| `source` | none | Pre-encoded or upstream rendition of the sensor (see above); `input://<id>/<rendition>` for a rendition of a [saved input](#input) |
 | `mode` | `auto` | `auto`, `copy` or `transcode`; effects force `transcode` |
 | `video` | none | v1 video settings: codec, encoder, resolution, fps, bitrate, gop, preset |
 | `audio` | `false` | Publish the audio track; not on a clock |
@@ -410,6 +428,23 @@ v1 `ReplaySpec` fields, with `id` in place of `name` and an optional `path`
 (default `id`). A replay serves `rtsp://<host>:<port>/<path>` on its own
 listener and has no sensors, streams or effects. A replay in a scene must keep
 `loop: true`, `speed: 1` and `rewrite_on_loop: true`.
+
+### Input
+
+A network camera saved by name (capability `network-inputs`). Sensors and
+streams read it through an `input://` source; see
+[Saved inputs](#saved-inputs).
+
+| Field | Default | Notes |
+| --- | --- | --- |
+| `id` | required | Unique among inputs, `[A-Za-z0-9][A-Za-z0-9_.-]*` |
+| `name` | `id` | Display name |
+| `url` | required | `rtsp://` or `udp://`, without user info |
+| `auth` | none | `{username, password}` for `url` and for every `rtsp://` rendition; needs an `rtsp://` `url` |
+| `renditions` | none | `[{name, url}]`, at most 16: the device's other renditions, such as its sub stream |
+| `onvif` | none | `{service, uuid}`: the device service the camera was found at. Kept for display |
+
+A version 1 file has no inputs and refuses `input://` sources.
 
 ## Addressing
 
@@ -463,6 +498,8 @@ engine without the field serves v1 only.
 | `PUT /assets/roots` | Replace the media roots (capability `asset-roots`; see [Assets](#assets)) |
 | `GET /ingest`, `POST /ingest/manifest` | The simulator ingest, the feeds publishing to it, and the cameras a simulator manifest describes (capability `ingest-feeds`; see [Simulator ingest](#simulator-ingest)) |
 | `PUT /ingest`, `DELETE /ingest` | Turn the ingest on, change it, or turn it off (capability `ingest-feeds`) |
+| `GET /inputs`, `GET /inputs/{id}` | Saved inputs, each with `in_use_by` (capability `network-inputs`; see [Saved inputs](#saved-inputs)) |
+| `POST /inputs`, `PUT /inputs/{id}`, `PATCH /inputs/{id}`, `DELETE /inputs/{id}` | Save, replace, change or remove an input (capability `network-inputs`) |
 
 ### Compatibility
 
@@ -648,6 +685,67 @@ by naming it as a sensor `source`, like any live URL.
   `waiting-for-source` (its camera shows `starting`) and connects when the
   simulator starts.
 
+### Saved inputs
+
+Capability `network-inputs`. A saved [input](#input) is a network camera
+the engine knows by name. A camera relays it by naming it, so its address
+and password are written once and changed in one place.
+
+- `GET /inputs` answers `{"inputs": [...], "revision"}`, and
+  `GET /inputs/{id}` answers `{"input": {...}, "revision"}`:
+
+  ```json
+  {
+    "id": "yard-cam",
+    "name": "Yard",
+    "url": "rtsp://192.0.2.20/stream1",
+    "auth": {"username": "operator"},
+    "renditions": [{"name": "sub", "url": "rtsp://192.0.2.20/stream2"}],
+    "onvif": null,
+    "in_use_by": [{"camera": "yard", "sensor": "cam"}]
+  }
+  ```
+
+  - `auth` gives the username and never the password. `in_use_by` lists the
+    sensors that read the input or one of its renditions; it is read-only.
+- **Reference.** A sensor reads an input with `source: input://<id>`, and a
+  stream reads one of its renditions with `source: input://<id>/<name>`,
+  the [upstream rendition](#relay) of the model. A sensor names the input
+  itself and a stream names a rendition, not the reverse. A reference to an
+  input or a rendition that does not exist is refused with
+  `422 validation_failed` and the code `input_not_found`.
+- **In responses**, the sensor keeps the reference as its `source`. Its
+  `kind` is `rtsp` or `udp`, from the input's URL, its `credentials` tells
+  whether the input has `auth`, and the read-only field `input` gives the
+  input's ID. Sensors that read no input have no `input` field.
+- **What the engine reads** is the input's URL with its username and
+  password, percent-encoded, so a password may hold any printable
+  character. Logs and states show the URL without them.
+- **Writes** are configuration changes: `POST /inputs` with the fields of an
+  [input](#input), `PUT /inputs/{id}` to replace one, `PATCH /inputs/{id}`
+  with the fields to change, and `DELETE /inputs/{id}`. They take
+  `If-Match`, `dry_run`, `allow_disruption` and `Idempotency-Key` like
+  camera writes, and need a `version: 2` file.
+  - An `auth` without `password` keeps the stored one, as for
+    [camera credentials](#addressing). `"auth": null` removes it.
+  - A change of `url`, `auth` or a rendition restarts the cameras that read
+    the input. They are not the resource being edited, so the plan is
+    disruptive, lists them with the reason `input <id> changes`, and the
+    write needs `allow_disruption=true`
+    ([Impact and confirmation](#impact-and-confirmation)). A change of
+    `name` or `onvif` restarts nothing, and neither does saving an input.
+  - Removing an input that a camera reads is refused with
+    `409 input_in_use`; `details` holds `cameras` and `in_use_by`.
+    Removing a rendition that a stream reads leaves that stream with an
+    unknown reference, so it is refused with `422 validation_failed`
+    (`input_not_found`).
+- `POST /diagnostics/probe` accepts an `input://` source and probes it with
+  the stored password; an unknown one is `404 input_not_found`.
+- An `input` event, `{id, change}` with `added`, `changed` or `removed`,
+  follows each change to a saved input.
+- A typed `rtsp://` or `udp://` source keeps working as before. Saving an
+  input is optional, and nothing converts a typed URL into one.
+
 ### Impact and confirmation
 
 Every configuration change (`POST`, `PUT`, `PATCH`, `DELETE` on cameras and
@@ -713,8 +811,8 @@ return `409 config_version_mismatch`. Migrate the file, or plan a v2 document
 through `POST /config/plan`.
 
 **Writing back what you read.** A request body may include the read-only
-fields of a response (`scene`, `clock`, `state`, sensor `kind` and
-`credentials`); they are ignored. Responses show `auth` without its
+fields of a response (`scene`, `clock`, `state`, sensor `kind`,
+`credentials` and `input`, and an input's `in_use_by`); they are ignored. Responses show `auth` without its
 password; an `auth` without `password` keeps the stored password, so a
 round-tripped `GET` keeps the camera's credentials. Send `"auth": null` (or a
 `PUT` without `auth`) to remove them. A reported `port` equal to the server default
@@ -756,7 +854,9 @@ keep.
 
 `scene`, `clock` (`none`, `camera` or `scene`; always `none` with
 `sync_sensors: false`), `kind` (`file`, `rtsp` or `udp`),
-`credentials` and `state` are read-only. Scene membership is edited through `/scenes`.
+`credentials` and `state` are read-only, as is a sensor's `input`, present
+when its source is a [saved input](#saved-inputs). Scene membership is edited
+through `/scenes`.
 
 Stream `status` is `starting`, `running`, `restarting`, `stopped`, `suspended`,
 `waiting-for-source`, `failed` or `unknown`. The engine normalizes runtime
@@ -832,6 +932,8 @@ status (see [Compatibility](#compatibility)).
 | 404 | `camera_not_found`, `scene_not_found`, `replay_not_found`, `sensor_not_found` | Unknown ID |
 | 404 | `operation_not_found`, `plan_not_found` | Unknown or expired operation or plan |
 | 404 | `asset_root_not_found`, `asset_not_found` | Unknown media root; missing asset, or one outside its root |
+| 404 | `input_not_found` | Unknown saved input, or a probe of an unknown input or rendition |
+| 409 | `input_in_use` | Removing a saved input that a camera reads (`details.cameras`, `details.in_use_by`) |
 | 409 | `disruption_required` | Disruptive camera or scene change without `allow_disruption=true` |
 | 409 | `disruption_not_acknowledged` | Disruptive `/config/apply` or engine action without `allow_disruption: true` in the body |
 | 409 | `path_in_use`, `listener_unavailable`, `id_in_use` | Address or ID conflict |
@@ -873,6 +975,7 @@ Messages never contain credentials.
 | `stream` | `{camera, stream, status}` |
 | `scene` | `{id, status, epoch_ns}` |
 | `ingest` | `{id, ready}`: a simulator feed started or stopped publishing (capability `ingest-feeds`) |
+| `input` | `{id, change}`: a saved input was `added`, `changed` or `removed` (capability `network-inputs`) |
 | `resync` | Refetch snapshots, then resubscribe |
 
 ### Capabilities
@@ -893,15 +996,17 @@ feature whose capability is missing; they do not probe for `404`.
 | `assets` | Media roots, file listing and asset probe |
 | `asset-roots` | Media roots set through the API (`PUT /assets/roots`) |
 | `ingest-feeds` | The simulator ingest and its feeds (`/ingest`), and the `ingest` event ([Simulator ingest](#simulator-ingest)) |
+| `network-inputs` | Saved inputs (`/inputs`), `input://` sources and the `input` event ([Saved inputs](#saved-inputs)) |
 | `config-plan`, `diagnostics`, `sse` | As v1 |
 | `replay-scenes` | Capture replays as scene members, on one shared timeline |
 | `camera-credentials` | Per-camera `auth`, changed without restarting streams |
 | `capture-cameras` | Network captures as sensor sources, with an exact stream on the capture port ([Capture cameras](capture-cameras.md)) |
-| `network-faults`, `recordings`, `encoders`, `device-cameras`, `destinations`, `network-inputs`, `metrics` | Reserved for later phases |
+| `network-faults`, `recordings`, `encoders`, `device-cameras`, `destinations`, `onvif-discovery`, `metrics` | Reserved for later phases |
 
 Capabilities are offered from 0.8.0, the first release with `/api/v2`, except
 the reserved ones and these: `camera-credentials` and `capture-cameras` come
-in 0.9.0, `asset-roots` and `ingest-feeds` in the release after it. A feature
+in 0.9.0, `asset-roots`, `ingest-feeds` and `network-inputs` in the release
+after it. A feature
 added later comes with a new capability; a client hides it on engines that do
 not list it.
 
@@ -980,9 +1085,10 @@ feature is in parentheses.
 - **Input catalog** (`asset-roots`, `ingest-feeds`, `network-inputs`),
   described in [Input catalog](input-catalog.md): the engine lists the inputs
   a camera can use, so a client picks a source instead of typing it. Media
-  roots are set through the API (`asset-roots`) and simulator feeds are
-  listed from the ingest (`ingest-feeds`); both are implemented. Still
-  proposed: network cameras found with ONVIF discovery and saved by name.
+  roots are set through the API (`asset-roots`), simulator feeds are
+  listed from the ingest (`ingest-feeds`), and network cameras are saved by
+  name (`network-inputs`); all three are implemented. Still proposed:
+  finding network cameras with ONVIF discovery.
 - Planned next: network faults and ONVIF identity.
 
 ## Open questions

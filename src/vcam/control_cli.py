@@ -37,7 +37,7 @@ from .config import find_default_config
 from .control_client import ControlClient, ControlClientError
 from .control_client_v2 import Action, ControlClientV2, served_versions
 from .errors import SupervisorError
-from .sources import display_source, parse_source
+from .sources import display_source, is_input_ref, parse_input_ref, parse_source
 
 console = Console()
 error_console = Console(stderr=True)
@@ -1015,7 +1015,7 @@ def camera_get(
 
 @camera_app.command("add")
 def camera_add(
-    source: Annotated[str, typer.Argument(help="Video file or live URL.")],
+    source: Annotated[str, typer.Argument(help="Video file, live URL, or input://ID.")],
     name: Annotated[str, typer.Option("--name", "-n", help="Camera name (v2: the camera ID).")],
     port: Annotated[int | None, typer.Option("--port", "-p", help="Dedicated RTSP port.")] = None,
     sets: Annotated[
@@ -1041,16 +1041,20 @@ def camera_add(
     """Add a camera to the YAML and start it without touching other streams.
 
     On a v2 config the camera gets one sensor (`cam`) reading SOURCE and one
-    stream (`main`) at rtsp://HOST:PORT/ID/main.
+    stream (`main`) at rtsp://HOST:PORT/ID/main. A saved input, written
+    `input://ID`, also gets one stream per rendition of the input.
     """
     remote = connect(config, endpoint, token_file, ca_file)
     if remote.v2_config:
         assert remote.v2 is not None
-        camera: dict[str, Any] = {
-            "id": name,
-            "sensors": [{"id": "cam", "source": engine_source(remote, source)}],
-            "streams": [{"name": "main", "sensor": "cam"}],
-        }
+        if is_input_ref(source):
+            camera: dict[str, Any] = _input_camera(remote.v2, name, source)
+        else:
+            camera = {
+                "id": name,
+                "sensors": [{"id": "cam", "source": engine_source(remote, source)}],
+                "streams": [{"name": "main", "sensor": "cam"}],
+            }
         if port is not None:
             camera["port"] = port
         if disabled:
@@ -1080,6 +1084,27 @@ def camera_add(
         revision = remote.get("cameras")["revision"]
         op = remote.write("POST", "cameras", body, revision=revision, wait=wait)
     _emit(op) if as_json else print_added(name, op)
+
+
+def _input_camera(v2: ControlClientV2, camera_id: str, source: str) -> dict[str, Any]:
+    """A camera that relays a saved input: `main`, and one stream per rendition."""
+    try:
+        input_id, rendition = parse_input_ref(source)
+    except ValueError as exc:
+        raise _fail(str(exc), 2) from exc
+    if rendition is not None:
+        raise _fail("name the input as input://ID; its renditions become streams", 2)
+    with _handled():
+        v2.require("network-inputs")
+        saved = v2.input(input_id)
+    streams: list[dict[str, Any]] = [{"name": "main", "sensor": "cam"}]
+    for item in _rows(saved.get("renditions")):
+        if item.get("name") == "main":
+            raise _fail("rendition `main` clashes with the main stream; write the camera in YAML")
+        streams.append(
+            {"name": item.get("name"), "sensor": "cam", "source": f"{source}/{item.get('name')}"}
+        )
+    return {"id": camera_id, "sensors": [{"id": "cam", "source": source}], "streams": streams}
 
 
 def absolute_source(source: str) -> str:
@@ -1718,12 +1743,142 @@ def ingest(
     _emit(data) if as_json else print_ingest(data)
 
 
+# ---------------------------------------------------------------------------
+# vcam inputs: network cameras the engine knows by name
+# ---------------------------------------------------------------------------
+
+inputs_app = typer.Typer(
+    no_args_is_help=True,
+    help=(
+        "Manage saved inputs on a running instance with a version 2 config: network "
+        "cameras a sensor reads as input://ID."
+    ),
+)
+INPUT_PASSWORD_ENV = "VCAM_INPUT_PASSWORD"
+
+
+def print_inputs(inputs: list[dict[str, Any]]) -> None:
+    if not inputs:
+        console.print("No input is saved. Save one with `vcam inputs add ID URL`.")
+        return
+    table = Table(title="Saved inputs", title_justify="left")
+    for column in ("input", "name", "url", "user", "renditions", "used by"):
+        table.add_column(column, overflow="fold")
+    for saved in inputs:
+        users = [f"{u.get('camera')}/{u.get('sensor')}" for u in _rows(saved.get("in_use_by"))]
+        table.add_row(
+            _cell(saved.get("id")),
+            _cell(saved.get("name")),
+            _cell(saved.get("url")),
+            _cell(_mapping(saved.get("auth")).get("username")),
+            _cell(", ".join(str(r.get("name")) for r in _rows(saved.get("renditions")))),
+            _cell(", ".join(users)),
+        )
+    console.print(table)
+
+
+@inputs_app.command("list")
+def inputs_list(
+    config: ConfigOption = None,
+    endpoint: EndpointOption = None,
+    token_file: TokenFileOption = None,
+    ca_file: CaFileOption = None,
+    as_json: JsonOption = False,
+) -> None:
+    """List the saved inputs and the cameras that read each."""
+    v2 = connect(config, endpoint, token_file, ca_file).require_v2("`vcam inputs`")
+    with _handled():
+        v2.require("network-inputs")
+        inputs = v2.inputs()
+    _emit({"inputs": inputs}) if as_json else print_inputs(inputs)
+
+
+@inputs_app.command("add")
+def inputs_add(
+    input_id: Annotated[str, typer.Argument(metavar="ID", help="ID of the input.")],
+    url: Annotated[
+        str, typer.Argument(metavar="URL", help="rtsp:// or udp:// URL, without credentials.")
+    ],
+    name: Annotated[str | None, typer.Option("--name", "-n", help="Display name.")] = None,
+    username: Annotated[
+        str | None,
+        typer.Option(
+            "--username",
+            "-u",
+            help=(
+                "User the camera asks for. The password is read from "
+                f"{INPUT_PASSWORD_ENV}, or asked for."
+            ),
+        ),
+    ] = None,
+    renditions: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--rendition",
+            help="Another stream of the device as NAME=URL, e.g. sub=rtsp://HOST/stream2 "
+            "(repeatable).",
+        ),
+    ] = None,
+    dry_run: DryRunOption = False,
+    config: ConfigOption = None,
+    endpoint: EndpointOption = None,
+    token_file: TokenFileOption = None,
+    ca_file: CaFileOption = None,
+    wait: WaitOption = True,
+    as_json: JsonOption = False,
+) -> None:
+    """Save a network camera, so cameras can read it as input://ID.
+
+    The password is stored in the configuration and never shown again.
+    """
+    remote = connect(config, endpoint, token_file, ca_file)
+    v2 = remote.require_v2("`vcam inputs`")
+    saved: dict[str, Any] = {"id": input_id, "url": url}
+    if name:
+        saved["name"] = name
+    if username:
+        password = os.environ.get(INPUT_PASSWORD_ENV) or typer.prompt(
+            f"Password of {username}", hide_input=True
+        )
+        saved["auth"] = {"username": username, "password": password}
+    for item in renditions or []:
+        rendition, separator, rendition_url = item.partition("=")
+        if not separator or not rendition or not rendition_url:
+            raise _fail(f"write --rendition as NAME=URL, not {item!r}", 2)
+        saved.setdefault("renditions", []).append({"name": rendition, "url": rendition_url})
+    with _handled():
+        v2.require("network-inputs")
+        result = v2.create_input(saved, revision=v2.seen_revision, dry_run=dry_run, wait=wait)
+    _report_change(remote, result, f"saved input {input_id}", dry_run=dry_run, as_json=as_json)
+
+
+@inputs_app.command("remove")
+def inputs_remove(
+    input_id: Annotated[str, typer.Argument(metavar="ID", help="ID of the input.")],
+    dry_run: DryRunOption = False,
+    config: ConfigOption = None,
+    endpoint: EndpointOption = None,
+    token_file: TokenFileOption = None,
+    ca_file: CaFileOption = None,
+    wait: WaitOption = True,
+    as_json: JsonOption = False,
+) -> None:
+    """Remove a saved input that no camera reads."""
+    remote = connect(config, endpoint, token_file, ca_file)
+    v2 = remote.require_v2("`vcam inputs`")
+    with _handled():
+        v2.require("network-inputs")
+        result = v2.delete_input(input_id, revision=v2.seen_revision, dry_run=dry_run, wait=wait)
+    _report_change(remote, result, f"removed input {input_id}", dry_run=dry_run, as_json=as_json)
+
+
 def register(app: typer.Typer) -> None:
     app.command("status")(status)
     app.command("events")(events)
     app.command("logs")(logs)
     app.command("ingest")(ingest)
     app.add_typer(camera_app, name="camera")
+    app.add_typer(inputs_app, name="inputs")
     app.add_typer(scene_app, name="scene")
     app.add_typer(engine_app, name="engine")
     app.add_typer(config_app, name="config")

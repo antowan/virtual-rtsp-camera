@@ -1837,3 +1837,178 @@ def test_simulator_feed_is_listed_announced_and_played(tmp_path: Path) -> None:
                 engine.wait(timeout=5)
                 raise
     assert not list((state / "control").glob("*.json"))
+
+
+INPUT_CONFIG = """\
+version: 2
+server: {{host: 127.0.0.1, rtsp_port: {rtsp}, api_port: {api}, rtp_port: {rtp}}}
+control: {{enabled: true, port: 0}}
+cameras:
+  - id: door
+    auth: {{username: op, password: "p@ss#1&x"}}
+    sensors: [{{id: cam, source: door.mp4}}]
+    streams: [{{name: main, sensor: cam}}]
+  - id: door-low
+    auth: {{username: op, password: "p@ss#1&x"}}
+    sensors: [{{id: cam, source: door-low.mp4}}]
+    streams: [{{name: main, sensor: cam}}]
+"""
+
+
+def test_saved_input_is_read_with_its_credentials(tmp_path: Path) -> None:
+    """Input catalog step 4: a camera reads a saved input, password and renditions included."""
+    import random
+    import sys
+
+    from vcam.control import read_token_file
+    from vcam.control_client import ControlClientError
+    from vcam.control_client_v2 import ControlClientV2
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.fail("ffmpeg and ffprobe are required for VCAM_LIVE_TESTS=1")
+    resolve_binary(allow_download=False)
+    for name, size in (("door", "320x240"), ("door-low", "160x120")):
+        subprocess.run(
+            ["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+             f"testsrc2=size={size}:rate=25", "-frames:v", "100", "-c:v", "libx264",
+             "-pix_fmt", "yuv420p", str(tmp_path / f"{name}.mp4")],
+            check=True, timeout=60,
+        )  # fmt: skip
+    rtsp, api = _free_port(), _free_port()
+    config = tmp_path / "cameras.yaml"
+    config.write_text(
+        INPUT_CONFIG.format(rtsp=rtsp, api=api, rtp=random.randrange(20000, 40000, 8))
+    )
+    state = tmp_path / "state"
+    log_path = tmp_path / "run.log"
+    # The password needs percent-encoding in a URL: FFmpeg must get it back whole.
+    password, encoded = "p@ss#1&x", "p%40ss%231%26x"
+    saved = {
+        "id": "front-door",
+        "name": "Front door",
+        "url": f"rtsp://127.0.0.1:{rtsp}/door/main",
+        "auth": {"username": "op", "password": password},
+        "renditions": [{"name": "sub", "url": f"rtsp://127.0.0.1:{rtsp}/door-low/main"}],
+    }
+
+    with log_path.open("w") as log:
+        engine = subprocess.Popen(
+            [sys.executable, "-m", "vcam", "run", "-c", str(config)],
+            env={**os.environ, "VCAM_STATE_DIR": str(state)},
+            stdout=log, stderr=subprocess.STDOUT, cwd=tmp_path,
+        )  # fmt: skip
+        try:
+            wait_until(
+                lambda: any((state / "control").glob("*.json")) or engine.poll() is not None,
+                timeout=60,
+            )
+            assert engine.poll() is None, log_path.read_text()
+            descriptor = json.loads(next((state / "control").glob("*.json")).read_text())
+            token = read_token_file(Path(descriptor["token_file"]))
+            client = ControlClientV2.connect(descriptor["endpoint"], token=token)
+
+            def ready() -> bool:
+                try:
+                    return bool(client.http.request("GET", "ready")["ready"])
+                except ControlClientError as exc:
+                    if exc.status != 503:
+                        raise
+                    return False
+
+            def status(stream: str) -> str:
+                streams = client.camera("relay")["state"]["streams"]
+                return next(s["status"] for s in streams if s["name"] == stream)
+
+            def width(stream: str) -> int | None:
+                url = next(
+                    u["url"]
+                    for u in client.urls()
+                    if u.get("camera") == "relay" and u.get("stream") == stream
+                )
+                try:
+                    return stream_format(url)["width"]
+                except subprocess.CalledProcessError:
+                    return None
+
+            wait_until(ready, timeout=60)
+            client.require("network-inputs")
+            assert client.inputs() == []
+            wait_until(
+                lambda: (
+                    client.camera("door-low")["state"]["status"] == "running"
+                    and client.camera("door")["state"]["status"] == "running"
+                ),
+                timeout=60,
+            )
+
+            # Saving an input changes no camera, and the password is not given back.
+            created = client.create_input(saved, timeout=60)
+            assert created["status"] == "succeeded", created
+            assert client.inputs() == [
+                {**saved, "auth": {"username": "op"}, "onvif": None, "in_use_by": []}
+            ]
+            assert client.probe("input://front-door")["width"] == 320
+            assert client.probe("input://front-door/sub")["width"] == 160
+
+            relay = {
+                "id": "relay",
+                "sensors": [{"id": "cam", "source": "input://front-door"}],
+                "streams": [
+                    {"name": "main", "sensor": "cam"},
+                    {"name": "sub", "sensor": "cam", "source": "input://front-door/sub"},
+                ],
+            }
+            assert client.create_camera(relay, timeout=90)["status"] == "succeeded"
+            wait_until(lambda: width("main") == 320, timeout=60)
+            wait_until(lambda: width("sub") == 160, timeout=60)
+            sensor = client.camera("relay")["sensors"][0]
+            assert sensor["source"] == "input://front-door" and sensor["input"] == "front-door"
+            assert sensor["kind"] == "rtsp" and sensor["credentials"] is True
+            users = [{"camera": "relay", "sensor": "cam"}]
+            assert client.input("front-door")["in_use_by"] == users
+
+            # The file names the input; the password is written once, under the input.
+            written = config.read_text()
+            assert "input://front-door/sub" in written and written.count(password) == 3
+            told = json.dumps([client.camera("relay"), client.urls(), client.logs()])
+            assert password not in told and encoded not in told
+            assert password not in log_path.read_text() and encoded not in log_path.read_text()
+
+            # A wrong password restarts the camera that reads the input, and the plan says so.
+            wrong = {"auth": {"username": "op", "password": "not-it"}}
+            plan = client.patch_input("front-door", wrong, dry_run=True)
+            assert plan["disruptive"], plan
+            with pytest.raises(ControlClientError) as refused:
+                client.patch_input("front-door", wrong)
+            assert refused.value.code == "disruption_required"
+            changed = client.patch_input("front-door", wrong, allow_disruption=True, timeout=90)
+            assert changed["status"] == "succeeded", changed
+            wait_until(lambda: status("main") == "waiting-for-source", timeout=60)
+            assert client.camera("door")["state"]["status"] == "running"
+
+            # A new name is not a new address: nothing restarts, the stored password stays.
+            assert client.patch_input("front-door", {"name": "Door"}, timeout=60)["status"] == (
+                "succeeded"
+            )
+            assert status("main") == "waiting-for-source"
+
+            right = {"auth": {"username": "op", "password": password}}
+            restored = client.patch_input("front-door", right, allow_disruption=True, timeout=90)
+            assert restored["status"] == "succeeded", restored
+            wait_until(lambda: width("main") == 320 and width("sub") == 160, timeout=60)
+
+            with pytest.raises(ControlClientError) as in_use:
+                client.delete_input("front-door")
+            assert in_use.value.code == "input_in_use"
+            assert client.delete_camera("relay", timeout=60)["status"] == "succeeded"
+            assert client.delete_input("front-door", timeout=60)["status"] == "succeeded"
+            assert client.inputs() == [] and "inputs" not in config.read_text()
+        finally:
+            engine.terminate()
+            try:
+                assert engine.wait(timeout=30) == 0, log_path.read_text()
+            except subprocess.TimeoutExpired:
+                engine.kill()
+                engine.wait(timeout=5)
+                raise
+    assert not list((state / "control").glob("*.json"))

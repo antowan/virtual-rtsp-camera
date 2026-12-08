@@ -12,6 +12,7 @@ from typing import Any
 from urllib.error import URLError
 
 import pytest
+import yaml
 from typer.testing import CliRunner
 
 from vcam import cli
@@ -350,6 +351,77 @@ def test_client_and_cli_read_the_ingest_and_the_client_turns_it_on(engine: Engin
 
     assert client.delete_ingest(allow_disruption=True)["status"] == "succeeded"
     assert client.ingest() == {"enabled": False, "feeds": []}
+
+
+def _document(engine: Engine) -> dict[str, Any]:
+    return yaml.safe_load(_yaml(engine))
+
+
+def test_client_and_cli_save_an_input_and_make_a_camera_of_it(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = engine.client()
+    client.require("network-inputs")
+    assert client.inputs() == []
+    empty = engine.cli("inputs", "list")
+    assert empty.exit_code == 0 and "No input is saved" in empty.output
+
+    monkeypatch.setenv("VCAM_INPUT_PASSWORD", "g@te pass")
+    added = engine.cli(
+        "inputs",
+        "add",
+        "north-gate",
+        "rtsp://192.0.2.10/stream1",
+        "--name",
+        "North gate",
+        "--username",
+        "operator",
+        "--rendition",
+        "sub=rtsp://192.0.2.10/stream2",
+    )
+    assert added.exit_code == 0, added.output
+    assert "g@te pass" not in added.output
+    saved = client.input("north-gate")
+    assert saved["auth"] == {"username": "operator"} and saved["in_use_by"] == []
+    assert _document(engine)["inputs"][0]["auth"]["password"] == "g@te pass"
+    bad = engine.cli("inputs", "add", "other", "rtsp://h/s", "--rendition", "sub")
+    assert bad.exit_code == 2 and "NAME=URL" in bad.output
+
+    # A camera of a saved input relays each of its renditions as a stream.
+    made = engine.cli("camera", "add", "input://north-gate", "--name", "north", "--disabled")
+    assert made.exit_code == 0, made.output
+    north = client.camera("north")
+    assert north["sensors"][0]["input"] == "north-gate"
+    assert [(s["name"], s["source"]) for s in north["streams"]] == [
+        ("main", None),
+        ("sub", "input://north-gate/sub"),
+    ]
+    assert engine.cli("camera", "add", "input://missing", "--name", "x").exit_code != 0
+    assert engine.cli("camera", "add", "input://north-gate/sub", "--name", "x").exit_code == 2
+
+    listed = engine.cli("inputs", "list")
+    assert listed.exit_code == 0 and "north-gate" in listed.output and "north/cam" in listed.output
+    assert "g@te pass" not in listed.output
+    as_json = engine.cli("inputs", "list", "--json")
+    assert json.loads(as_json.output)["inputs"] == client.inputs()
+
+    # Renaming restarts nothing; removing waits until no camera reads the input.
+    assert client.patch_input("north-gate", {"name": "North"})["status"] == "succeeded"
+    assert client.input("north-gate")["name"] == "North"
+    refused = engine.cli("inputs", "remove", "north-gate")
+    assert refused.exit_code != 0 and "input_in_use" in refused.output
+    with pytest.raises(ControlClientError) as failure:
+        client.delete_input("north-gate")
+    assert (failure.value.status, failure.value.code) == (409, "input_in_use")
+    client.delete_camera("north")
+    read = client.input("north-gate")
+    assert client.replace_input("north-gate", {**read, "renditions": []})["status"] == "succeeded"
+    assert _document(engine)["inputs"][0]["auth"]["password"] == "g@te pass"
+    removed = engine.cli("inputs", "remove", "north-gate")
+    assert removed.exit_code == 0, removed.output
+    assert client.inputs() == [] and "inputs" not in _document(engine)
+    created = client.create_input({"id": "open", "url": "udp://239.0.0.1:5000"})
+    assert created["status"] == "succeeded" and client.inputs()[0]["id"] == "open"
 
 
 def test_client_change_against_a_stale_revision_is_refused(engine: Engine) -> None:

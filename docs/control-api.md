@@ -158,7 +158,11 @@ replaces the roots. See [Assets](camera-model.md#assets). With capability
 ingest, `POST /ingest/manifest` turns a simulator manifest into cameras
 without creating them, `PUT` and `DELETE /ingest` turn the ingest on and
 off, and an `ingest` event says when a feed starts or stops. See
-[Simulator ingest](camera-model.md#simulator-ingest). v2 events (`camera`, `stream`, `scene`, plus `engine`
+[Simulator ingest](camera-model.md#simulator-ingest). With capability
+`network-inputs`, `/inputs` saves network cameras by name, with their
+password, and a sensor reads one with `source: input://<id>`; an `input`
+event follows each change. See
+[Saved inputs](camera-model.md#saved-inputs). v2 events (`camera`, `stream`, `scene`, plus `engine`
 and `config`) name cameras by ID and have their own cursors; a v1
 `Last-Event-ID` returns `409 event_cursor_wrong_instance`.
 

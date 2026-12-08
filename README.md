@@ -200,6 +200,11 @@ uv run vcam config migrate --dry-run   # preview a v1 file as version 2; URLs st
 With `--control`, the engine also serves `/api/v2`, a stable API for cameras,
 scenes, replays and media assets. See [Camera model v2](docs/camera-model.md).
 
+A network camera can be saved by name, with its password, and relayed as
+`input://<id>`: `vcam inputs add yard-cam rtsp://192.0.2.20/stream1 -u operator`,
+then `vcam camera add input://yard-cam --name yard`. See
+[Saved inputs](docs/configuration.md#saved-inputs).
+
 ### Control cameras while they stream
 
 ```bash

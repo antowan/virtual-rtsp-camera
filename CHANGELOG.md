@@ -48,6 +48,23 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `put_ingest()` and `delete_ingest()`, and `vcam ingest` lists the feeds of
   a running engine. See
   [Simulator ingest](docs/camera-model.md#simulator-ingest).
+- **Saved inputs (capability `network-inputs`).** A version 2 file can save
+  network cameras under `inputs`, each with an ID, a URL, a username and
+  password, and its other renditions. A sensor reads one with
+  `source: input://<id>` and a stream reads a rendition with
+  `input://<id>/<name>`, so a camera's address and password are written
+  once. `GET`, `POST`, `PUT`, `PATCH` and `DELETE` under `/api/v2/inputs`
+  manage them: responses never give the password, each input lists the
+  sensors that read it, a change of address or password restarts those
+  cameras and the plan names them, and an input a camera reads cannot be
+  removed. An `input` event follows each change, and
+  `POST /diagnostics/probe` accepts an `input://` source. The Python client
+  gains `inputs()`, `input()`, `create_input()`, `replace_input()`,
+  `patch_input()` and `delete_input()`, and the CLI gains
+  `vcam inputs list`, `add` and `remove`; `vcam camera add input://ID`
+  makes a camera with one stream per rendition. Finding cameras with ONVIF
+  is not part of this. See
+  [Saved inputs](docs/camera-model.md#saved-inputs).
 
 ## [0.9.0] - 2026-12-08
 

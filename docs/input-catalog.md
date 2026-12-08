@@ -1,10 +1,12 @@
 # Input catalog (camera model v2)
 
 > **Status: partly implemented.** Setting the media roots through the API
-> (`asset-roots`) and simulator feeds (`ingest-feeds`) are implemented; the
-> rest is proposed (see [Implementation status](#implementation-status)). It adds to the
-> [camera model v2](camera-model.md) under three new capabilities,
-> `asset-roots`, `ingest-feeds` and `network-inputs`, following its
+> (`asset-roots`), simulator feeds (`ingest-feeds`) and saved inputs
+> (`network-inputs`) are implemented; the rest is proposed (see
+> [Implementation status](#implementation-status)). It adds to the
+> [camera model v2](camera-model.md) under four new capabilities,
+> `asset-roots`, `ingest-feeds`, `network-inputs` and `onvif-discovery`,
+> following its
 > [compatibility rules](camera-model.md#compatibility): new optional fields,
 > new endpoints, a new source scheme, no change to existing behaviour. It also
 > places two designs that each cover one input,
@@ -26,10 +28,19 @@ Implemented:
   and are marked below: the two writes, feeds listed while a camera reads
   them, and the address a manifest camera reads.
 
+- **`network-inputs`.** The `inputs` section of a version 2 file, the
+  `input://` source, the six `/inputs` endpoints and the `input` event,
+  described in [Saved inputs](camera-model.md#saved-inputs); `inputs()`,
+  `input()`, `create_input()`, `replace_input()`, `patch_input()` and
+  `delete_input()` in the Python client; and `vcam inputs list`, `add` and
+  `remove`. The points that differ from the first proposal are marked
+  below, the main one being that the scan and the lookup moved to a
+  capability of their own.
+
 Not yet:
 
-- **`network-inputs`**, and its CLI commands listed under
-  [Python client and CLI](#python-client-and-cli).
+- **`onvif-discovery`**: the scan (`POST /inputs/scan`), the lookup
+  (`POST /inputs/describe`), and `vcam inputs scan` and `describe`.
 - **Console and desktop app.** They live in the console repository and
   follow each engine release.
 
@@ -212,9 +223,15 @@ scene. The simulator keeps its own cameras in step.
 
 ## Network cameras
 
-Capability `network-inputs`. It has three parts: inputs saved in the
-configuration, a scan that finds ONVIF devices, and a lookup that reads a
-device's stream URLs.
+Three parts: inputs saved in the configuration (capability
+`network-inputs`), then a scan that finds ONVIF devices and a lookup that
+reads a device's stream URLs (capability `onvif-discovery`).
+
+*As implemented:* the first proposal had one capability for the three. A
+client shows a feature when its capability is listed, and saved inputs
+need no network code, so they came first under `network-inputs`. An engine
+that lists it without `onvif-discovery` saves cameras from a typed URL
+only.
 
 ### Saved inputs
 
@@ -247,20 +264,35 @@ cameras:
 | `renditions` | none | `[{name, url}]`: the device's other renditions, such as its sub stream |
 | `onvif` | none | `{service, uuid}`: where the device was found. Kept for display and for a later lookup |
 
+*As implemented:* `auth` needs an `rtsp://` `url` and is sent to the
+`rtsp://` URLs of the input only; a UDP stream has no login. A username
+and a password may hold any printable character, unlike a camera's own
+`auth`, which is limited to what the media server accepts: these are
+another device's credentials. An input has at most 16 renditions.
+
 - **Reference.** A sensor names an input with `source: input://<id>`, and a
   stream names one of its renditions with `source: input://<id>/<name>`.
   This is the [upstream rendition](camera-model.md#relay) of the model, so a
   device with a main and a sub stream becomes one camera with one sensor.
 - **Kind.** The sensor's `kind` stays `rtsp` or `udp`, from the input's URL.
   A read-only sensor field `input` gives the input's ID.
+  - *As implemented:* only sensors that read an input have the field, and
+    their `credentials` tells whether the input has `auth`.
 - **Credentials** are stored once. Responses give `auth.username` and never
   the password; an `auth` without `password` keeps the stored one, as for
   [camera credentials](camera-model.md#addressing).
 - **Changing an input.** A change of `url`, `auth` or a rendition restarts
   the cameras that use it, and the plan lists them. A change of `name`
   restarts nothing.
+  - *As implemented:* those cameras are not the resource being edited, so
+    the plan is disruptive and the write needs `allow_disruption=true`.
+    Each carries the reason `input <id> changes`.
 - **Removing an input** that a camera uses is refused with
   `409 input_in_use` and the list of cameras.
+  - *As implemented:* `details` holds `cameras`, the IDs, and `in_use_by`,
+    the `{camera, sensor}` pairs. Removing a rendition that a stream reads
+    is refused as an unknown reference (`422 validation_failed`,
+    `input_not_found`).
 - **Typed URLs keep working.** A sensor with an `rtsp://` or `udp://`
   source behaves as today. Saving an input is optional.
 
@@ -336,6 +368,12 @@ way from a typed URL.
 - **Resolving.** The supervisor replaces `input://` references with the
   input's URL and credentials when it builds a sensor's command. Logs and
   states show the reference, never the resolved URL.
+  - *As implemented:* references are replaced earlier, when the version 2
+    document becomes the stack the engine serves, so the supervisor, the
+    plan and the probe need no knowledge of inputs: a changed input is a
+    changed source. The password is percent-encoded into the URL. The API
+    shows the reference; logs, states and the health file show the URL
+    without its user info, as for a typed URL.
 
 ## Local devices
 
@@ -358,8 +396,8 @@ Paths are relative to `/api/v2`. Writes take `If-Match`, `dry_run` and
 | `ingest-feeds` | `PUT /ingest`, `DELETE /ingest` | Turn the ingest on, change it, or turn it off |
 | `network-inputs` | `GET /inputs`, `GET /inputs/{id}` | Saved inputs, each with `in_use_by` |
 | `network-inputs` | `POST /inputs`, `PUT /inputs/{id}`, `PATCH /inputs/{id}`, `DELETE /inputs/{id}` | Save, replace, change or remove an input |
-| `network-inputs` | `POST /inputs/scan` | Find ONVIF devices on the network or at an address |
-| `network-inputs` | `POST /inputs/describe` | A device's identity and stream URLs |
+| `onvif-discovery` | `POST /inputs/scan` | Find ONVIF devices on the network or at an address |
+| `onvif-discovery` | `POST /inputs/describe` | A device's identity and stream URLs |
 
 Additions to existing resources:
 
@@ -371,6 +409,11 @@ Additions to existing resources:
 - **Plans** list the cameras restarted by a change to an input.
 - **Events:** `ingest`, and `input` when a saved input is added, changed or
   removed.
+  - *As implemented:* the `input` event carries `{id, change}`, with
+    `added`, `changed` or `removed`.
+- **Probe.** *As implemented:* `POST /diagnostics/probe` accepts an
+  `input://` source and reads it with the stored password, so a client can
+  check a saved input, or show its resolution, without knowing the password.
 
 Engines without a capability keep the 0.8.0 behaviour: an `input://` source
 is refused as an invalid source, and the endpoints answer `404`.
@@ -380,11 +423,19 @@ is refused as an invalid source, and the endpoints answer `404`.
 - **Client.** `assets()`, `put_asset_roots(roots)`, `ingest()`,
   `ingest_manifest(data)`, `put_ingest()`, `delete_ingest()`, `inputs()`, `put_input()`, `delete_input()`,
   `scan_inputs()` and `describe_input()`.
+  - *As implemented:* the writes are named as the camera writes are:
+    `create_input()`, `replace_input()`, `patch_input()` and
+    `delete_input()`, with `input()` for one input. There is no
+    `put_input()`.
 - **CLI.** `vcam inputs scan`, `vcam inputs describe SERVICE --username …`
   (the password is read from a prompt or an environment variable),
   `vcam inputs add` and `vcam inputs list`. `vcam ingest` lists the feeds.
   `vcam camera add input://north-gate` creates a camera with one stream
   per rendition. `vcam import-sim` keeps working.
+  - *As implemented:* `vcam inputs list`, `add` and `remove`.
+    `vcam inputs add ID URL --username … --rendition NAME=URL` reads the
+    password from a prompt or from `VCAM_INPUT_PASSWORD`. `scan` and
+    `describe` come with `onvif-discovery`.
 
 ## Console (VCam Studio)
 
@@ -510,7 +561,7 @@ engine addition, and steps 4 and 5 each start with a spike.
    console part of [capture cameras](capture-cameras.md#console-vcam-studio).
 3. **Simulator feeds.** `ingest-feeds` and the Simulator section.
 4. **Network cameras.** `network-inputs`: saved inputs first, which need no
-   network code, then scan and lookup.
+   network code, then scan and lookup (`onvif-discovery`).
 5. **Local devices.** The device cameras proposal: encoder detection, then
    devices, then the permission in the desktop app.
 
