@@ -847,7 +847,23 @@ def _print_ready(stack: CameraStack, runtimes: list[CameraRuntime]) -> None:
 
 
 def _print_replay_table(stack: CameraStack, host: str | None = None) -> None:
-    if not stack.replays:
+    exact = [replay for replay in stack.replays if replay.capture and replay.path is not None]
+    if exact:
+        # The exact streams of capture cameras; their re-encoded streams are
+        # cameras above, and a program without a path serves only those.
+        table = Table(title="Capture cameras (exact streams)", title_justify="left")
+        table.add_column("stream", style="bold cyan")
+        table.add_column("url")
+        table.add_column("capture", style="dim")
+        for replay in exact:
+            table.add_row(
+                replay.path if replay.enabled else f"[strike]{replay.path}[/]",
+                stack.replay_url(replay, host),
+                str(replay.source),
+            )
+        console.print(table)
+    legacy = [replay for replay in stack.replays if not replay.capture]
+    if not legacy:
         return
     table = Table(title="Capture replays", title_justify="left")
     table.add_column("replay", style="bold magenta")
@@ -855,7 +871,7 @@ def _print_replay_table(stack: CameraStack, host: str | None = None) -> None:
     table.add_column("loop")
     table.add_column("speed")
     table.add_column("capture", style="dim")
-    for replay in stack.replays:
+    for replay in legacy:
         table.add_row(
             replay.name if replay.enabled else f"[strike]{replay.name}[/]",
             stack.replay_url(replay, host),
