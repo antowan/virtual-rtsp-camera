@@ -36,6 +36,18 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   like a camera write and restarts nothing; cameras that play files under a
   removed root keep playing. The Python client gains `put_asset_roots()` and
   `assets()`. See [Assets](docs/camera-model.md#assets).
+- **Simulator feeds (capability `ingest-feeds`).** `GET /api/v2/ingest`
+  describes the ingest and lists the feeds the simulator publishes to it,
+  each with the `source` to put in a sensor and the sensors that already
+  read it. An `ingest` event says when a feed starts or stops publishing.
+  `POST /api/v2/ingest/manifest` turns the simulator's `sim-streams.json`
+  into version 2 cameras without creating them. `PUT /api/v2/ingest` turns
+  the ingest on or changes its address, port or password, and
+  `DELETE /api/v2/ingest` turns it off; both restart the engine, which the
+  plan says. The Python client gains `ingest()`, `ingest_manifest()`,
+  `put_ingest()` and `delete_ingest()`, and `vcam ingest` lists the feeds of
+  a running engine. See
+  [Simulator ingest](docs/camera-model.md#simulator-ingest).
 
 ### Fixed
 

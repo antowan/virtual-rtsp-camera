@@ -112,6 +112,8 @@ Not checked yet, and to settle with a spike before implementation:
    between the copied video and the generated silence.
 6. **Reading a protected stream** from loopback (see [Engine](#engine)).
 7. **RTMPS in the Docker image**, whose ffmpeg is Debian's.
+8. **The local network prompt of macOS** in the signed app, for a
+   destination on the local network (see [Desktop app](#desktop-app)).
 
 ## Configuration
 
@@ -348,8 +350,14 @@ Each part is shown only when the engine lists `destinations`.
 
 ## Desktop app
 
-- **No new permission.** The app is not sandboxed, and ffmpeg makes the
-  outbound connection. Homebrew's ffmpeg has `rtmps`.
+- **Permission.** A destination on the internet, such as YouTube, needs
+  none: the app is not sandboxed, and ffmpeg makes the outbound
+  connection. A destination on the local network, such as an RTMP server
+  in the same building, comes under the local network permission of
+  macOS, because the engine's ffmpeg runs as the app. The
+  [input catalog](input-catalog.md#desktop-app) adds the usage string for
+  it, `NSLocalNetworkUsageDescription`.
+- **ffmpeg.** Homebrew's ffmpeg has `rtmps`.
 - **Quitting while live.** Quitting VCam Studio stops the engine, and so
   every destination. The app asks before it quits while a destination is
   `live`.

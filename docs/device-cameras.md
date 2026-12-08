@@ -17,7 +17,7 @@ It attaches like the other inputs:
 | Input | Sensor `source` | Sensor `kind` | What the camera plays |
 | --- | --- | --- | --- |
 | Video file | `media/gate.mp4` | `file` | The file, looped |
-| Live URL | `rtsp://…`, `udp://…` | `live` | An upstream device, relayed |
+| Live URL | `rtsp://…`, `udp://…` | `rtsp` or `udp` | An upstream device, relayed |
 | Network capture | `media/lobby.pcap` | `capture` | A recorded camera, replayed ([capture cameras](capture-cameras.md)) |
 | Local device | `device://…` | `device` | A camera attached to the engine's host |
 
@@ -263,7 +263,9 @@ input for the host's platform, whether or not `devices.enabled` is on:
 
 - `GET /devices` returns `{enabled, backend, devices}`. Each device is
   `{id, name, source, present, in_use_by}`, where `source` is the value to
-  put in a sensor and `in_use_by` names the camera and sensor that use it.
+  put in a sensor. `in_use_by` is a list of `{camera, sensor}`, as for the
+  feeds and inputs of the [input catalog](input-catalog.md). A device has
+  at most one entry, because one sensor can use it.
 - `POST /devices/probe` with `{"source": "device://…"}` returns the device's
   formats as `[{resolution, fps, pixel_formats}]`. It may open the device
   for a moment, so the camera indicator can blink. Results are kept until
@@ -291,18 +293,22 @@ source, as 0.8.0 does.
 
 ## Console (VCam Studio)
 
-- **Source step** (`SensorPanel.vue`, the builder's sensor step): a fourth
-  choice, *Local device*, with a picker fed by `GET /devices`, and the
-  format under *Advanced*, fed by probe. When devices are off, the step
-  explains what turning them on does and offers the switch.
+- **Source step** (`StepSensors.vue`, `SensorCard.vue`, `cameraEditor.ts`):
+  one more choice, *Local device*, with a picker fed by `GET /devices`, and
+  the format under *Advanced*, fed by probe. When devices are off, the step
+  explains what turning them on does and offers the switch. The
+  [input catalog](input-catalog.md#console-vcam-studio) reworks the same
+  step as one choice per kind.
 - **Streams step**: device streams show *Encoded* with the resolved encoder,
   and no copy mode.
 - **Encoder field** (`cameraForm.ts`): a list from `GET /encoders` in place
   of free text: *Automatic*, each usable encoder, and *Other…* for a name.
 - **Model** (`types.ts`, `utils/model.ts`): `SensorKind` gains `device`. A
-  camera without a timeline is one whose sensors are `live` or `device`.
-- **Lists** (`CameraCard.vue`, `StreamRow.vue`): a device icon, and *Not
-  attached* for `waiting-for-source`.
+  camera without a timeline is one whose sensors are `rtsp`, `udp` or
+  `device`.
+- **Lists** (`CameraCard.vue`, `StreamRow.vue`, and `SensorPanel.vue` on
+  the camera's page): a device icon, and *Not attached* for
+  `waiting-for-source`.
 - **Settings**: the *Local devices* switch, and the encoders in Diagnostics.
 
 Each part is shown only when the engine lists its capability.

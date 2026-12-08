@@ -293,6 +293,65 @@ def test_client_lists_assets_and_replaces_the_media_roots(engine: Engine, tmp_pa
     assert client.assets() == {"roots": []}
 
 
+def test_client_and_cli_read_the_ingest_and_the_client_turns_it_on(engine: Engine) -> None:
+    client = engine.client()
+    client.require("ingest-feeds")
+    assert client.ingest() == {"enabled": False, "feeds": []}
+    off = engine.cli("ingest")
+    assert off.exit_code == 0 and "The ingest is off" in off.output
+
+    before = _yaml(engine)
+    assert client.put_ingest(dry_run=True)["disruptive"]
+    with pytest.raises(ControlClientError) as failure:
+        client.put_ingest()
+    assert (failure.value.status, failure.value.code) == (409, "disruption_required")
+    assert _yaml(engine) == before
+    turned_on = client.put_ingest(password="s3cret-pass", allow_disruption=True)
+    assert turned_on["status"] == "succeeded"
+    quiet = engine.cli("ingest")
+    assert quiet.exit_code == 0 and "No feed is publishing" in quiet.output
+    assert "rtsp://sim@127.0.0.1:8654/sim/<camera-id> with the ingest password" in quiet.output
+    assert "s3cret-pass" not in quiet.output
+
+    manifest = {
+        "schema": "eais-sim-streams/1",
+        "cameras": [
+            {
+                "id": "anpr-front",
+                "ingest_url": "rtsp://sim-host.lan:8654/sim/anpr-front",
+                "width": 1920,
+                "height": 1080,
+                "fps": 30,
+            }
+        ],
+    }
+    cameras = client.ingest_manifest(manifest)
+    assert cameras[0]["sensors"] == [
+        {"id": "cam", "source": "rtsp://127.0.0.1:8654/sim/anpr-front"}
+    ]
+    assert [c["id"] for c in client.cameras()] == ["gate", "door"]
+    with pytest.raises(ControlClientError) as failure:
+        client.ingest_manifest({"schema": "eais-sim-streams/1", "cameras": []})
+    assert (failure.value.status, failure.value.code) == (422, "validation_failed")
+
+    # What the ingest server would list once the simulator publishes.
+    engine.owner._ingest_paths.sample = lambda target: {  # type: ignore[method-assign]
+        "sim/anpr-front": {"ready": True, "tracks": ["H264"]}
+    }
+    engine.owner.tick(engine.owner.supervisor)
+    feeds = client.ingest("10.0.0.5")["feeds"]
+    assert [(f["id"], f["ready"], f["source"]) for f in feeds] == [
+        ("anpr-front", True, "rtsp://127.0.0.1:8654/sim/anpr-front")
+    ]
+    listed = engine.cli("ingest")
+    assert listed.exit_code == 0 and "anpr-front" in listed.output and "H264" in listed.output
+    as_json = engine.cli("ingest", "--json", "--host", "10.0.0.5")
+    assert json.loads(as_json.output)["feeds"] == feeds
+
+    assert client.delete_ingest(allow_disruption=True)["status"] == "succeeded"
+    assert client.ingest() == {"enabled": False, "feeds": []}
+
+
 def test_client_change_against_a_stale_revision_is_refused(engine: Engine) -> None:
     client = engine.client()
     stale = client.revision()

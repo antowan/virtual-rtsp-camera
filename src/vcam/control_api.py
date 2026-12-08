@@ -1006,6 +1006,49 @@ def _v2_router(controller: Controller) -> APIRouter:
             idempotency_key=idempotency_key,
         )
 
+    @v2.get("/ingest")
+    def ingest(host: str | None = Query(default=None, max_length=253)) -> dict[str, Any]:
+        return controller.ingest_v2(
+            None if host is None else _display_host(controller.target_stack, host)
+        )
+
+    @v2.post("/ingest/manifest")
+    def ingest_manifest(body: dict[str, Any] = REQUIRED_BODY) -> dict[str, Any]:
+        return controller.ingest_manifest_v2(body)
+
+    @v2.put("/ingest", status_code=202, response_model=OperationResult)
+    def put_ingest(
+        body: dict[str, Any] = REQUIRED_BODY,
+        dry_run: bool = False,
+        allow_disruption: bool = False,
+        if_match: str | None = Header(default=None),
+        idempotency_key: str | None = Header(default=None),
+    ) -> JSONResponse:
+        _reject_redacted(body)
+        return change(
+            controller.put_ingest_v2,
+            body,
+            dry_run=dry_run,
+            allow_disruption=allow_disruption,
+            if_match=if_match,
+            idempotency_key=idempotency_key,
+        )
+
+    @v2.delete("/ingest", status_code=202, response_model=OperationResult)
+    def delete_ingest(
+        dry_run: bool = False,
+        allow_disruption: bool = False,
+        if_match: str | None = Header(default=None),
+        idempotency_key: str | None = Header(default=None),
+    ) -> JSONResponse:
+        return change(
+            controller.delete_ingest_v2,
+            dry_run=dry_run,
+            allow_disruption=allow_disruption,
+            if_match=if_match,
+            idempotency_key=idempotency_key,
+        )
+
     return v2
 
 

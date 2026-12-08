@@ -1939,13 +1939,40 @@ class Supervisor:
                 service=self._tick_sync_groups,
                 stop=self._stop,
             ):
-                logger.info("%s: ready at %s", replay.replay.name, replay.read_url)
+                if isinstance(replay.process, CaptureProgram):
+                    # The port is the capture server's: it opens whether or
+                    # not this program could be served.
+                    self._verify_capture(replay, replay.process, timeout)
+                else:
+                    logger.info("%s: ready at %s", replay.replay.name, replay.read_url)
             elif self._stop.is_set():
                 return
             else:
                 logger.warning(
                     "%s: replay did not open RTSP port %s", replay.replay.name, replay.replay.port
                 )
+
+    def _verify_capture(
+        self, replay: ReplayRuntime, program: CaptureProgram, timeout: float
+    ) -> None:
+        """Log a capture program as its server reports it: ready, failed, or not yet."""
+        if program.host is not None:
+            program.host.wait_applied({program.name}, timeout, self._stop)
+        if self._stop.is_set():
+            return
+        report = program.report()
+        if report["state"] == "running":
+            logger.info("%s: ready at %s", replay.replay.name, replay.read_url)
+        elif report["state"] == "failed":
+            logger.error(
+                "%s: capture failed: %s",
+                replay.replay.name,
+                report.get("last_error") or "see the capture server log above",
+            )
+        else:
+            logger.warning(
+                "%s: the capture server has not reported this capture yet", replay.replay.name
+            )
 
     def _camera_state(self, runtime: CameraRuntime) -> str:
         process = runtime.process

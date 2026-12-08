@@ -1666,10 +1666,63 @@ def logs(
         )
 
 
+def print_ingest(ingest: dict[str, Any]) -> None:
+    if not ingest.get("enabled"):
+        console.print("The ingest is off. Add `ingest: {}` to the configuration to turn it on.")
+        return
+    password = " with the ingest password" if ingest.get("password_set") else ""
+    console.print(f"The simulator publishes to {ingest.get('publish_url')}{password}")
+    feeds = _rows(ingest.get("feeds"))
+    if not feeds:
+        console.print("No feed is publishing.")
+        return
+    table = Table(title="Simulator feeds", title_justify="left")
+    for column in ("feed", "publishing", "tracks", "source", "used by"):
+        table.add_column(column, overflow="fold")
+    for feed in feeds:
+        users = [f"{u.get('camera')}/{u.get('sensor')}" for u in _rows(feed.get("in_use_by"))]
+        table.add_row(
+            _cell(feed.get("id")),
+            "yes" if feed.get("ready") else "no",
+            _cell(", ".join(str(track) for track in _rows(feed.get("tracks")))),
+            _cell(feed.get("source")),
+            _cell(", ".join(users)),
+        )
+    console.print(table)
+
+
+def ingest(
+    host: Annotated[
+        str | None,
+        typer.Option(
+            "--host",
+            help="Address the simulator reaches the engine at, for the publish address "
+            "of an ingest that listens on every interface.",
+        ),
+    ] = None,
+    config: ConfigOption = None,
+    endpoint: EndpointOption = None,
+    token_file: TokenFileOption = None,
+    ca_file: CaFileOption = None,
+    as_json: JsonOption = False,
+) -> None:
+    """List the simulator feeds publishing to the running engine's ingest."""
+    remote = connect(config, endpoint, token_file, ca_file)
+    if remote.v2 is None:
+        raise _fail(
+            "`vcam ingest` needs an engine that serves control API v2; upgrade vcam there", 2
+        )
+    with _handled():
+        remote.v2.require("ingest-feeds")
+        data = remote.v2.ingest(host)
+    _emit(data) if as_json else print_ingest(data)
+
+
 def register(app: typer.Typer) -> None:
     app.command("status")(status)
     app.command("events")(events)
     app.command("logs")(logs)
+    app.command("ingest")(ingest)
     app.add_typer(camera_app, name="camera")
     app.add_typer(scene_app, name="scene")
     app.add_typer(engine_app, name="engine")
