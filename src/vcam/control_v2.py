@@ -24,7 +24,7 @@ from .config import text_version
 from .model_v2 import CameraV2, ReplayV2, SceneSpec, SensorSpec, StackV2, StreamSpec, migrate_v1
 from .models import CameraSpec, CameraStack, SimulationSpec, VideoSettings
 from .reconcile import CameraKey, ChangePlan, Rejection
-from .sources import display_source, is_live_source, redact_text
+from .sources import display_source, is_capture_source, is_live_source, redact_text
 
 API_VERSIONS = [1, 2]
 CAPABILITIES = [
@@ -32,6 +32,7 @@ CAPABILITIES = [
     "camera-credentials",
     "camera-rejoin",
     "cameras",
+    "capture-cameras",
     "config-plan",
     "diagnostics",
     "replay-scenes",
@@ -117,8 +118,14 @@ class V2Views:
     def v1_camera(self, camera: CameraV2, stream: StreamSpec) -> CameraSpec | None:
         return self.v1_cameras.get((self.port(camera), camera.stream_path(stream)))
 
+    def capture_key(self, camera: CameraV2, sensor: str) -> CameraKey:
+        """The capture-server program that plays ``camera``'s capture ``sensor``."""
+        return (self.stack.captures.port, f"{camera.id}/{sensor}")
+
     def stream_state(self, camera: CameraV2, stream: StreamSpec) -> dict[str, Any]:
-        port, path = self.port(camera), camera.stream_path(stream)
+        port, path = self.stack.stream_port(camera, stream), camera.stream_path(stream)
+        if camera.is_exact(stream):
+            return self._exact_state(camera, stream, port, path)
         live = self.live.get((port, path))
         if not camera.enabled:
             status = "stopped"
@@ -136,6 +143,29 @@ class V2Views:
             "last_error": live.get("last_error") if live else None,
         }
 
+    def _exact_state(
+        self, camera: CameraV2, stream: StreamSpec, port: int, path: str
+    ) -> dict[str, Any]:
+        """An exact stream's state, as the capture server reports its program."""
+        live = self.live_replays.get(self.capture_key(camera, stream.sensor))
+        if not camera.enabled:
+            status = "stopped"
+        elif live is not None:
+            status = stream_status(live.get("state"))
+        else:
+            status = "starting" if self.engine_running else "stopped"
+        return {
+            "name": stream.name,
+            "status": status,
+            "effective_mode": "exact",
+            "url": self.url(port, path),
+            "generation": None,
+            "restarts": live.get("restarts", 0) if live else 0,
+            "last_error": live.get("last_error") if live else None,
+            "readers": live.get("readers") if live else None,
+            "late_packets": live.get("late_packets") if live else None,
+        }
+
     # -- resources ----------------------------------------------------------------
 
     def camera(self, camera: CameraV2) -> dict[str, Any]:
@@ -151,7 +181,7 @@ class V2Views:
             "scene": scene.id if scene is not None else None,
             "clock": self.stack.clock_of(camera),
             "sensors": [_sensor(s) for s in camera.sensors],
-            "streams": [_stream(camera, s) for s in camera.streams],
+            "streams": [_stream(self.stack, camera, s) for s in camera.streams],
             "state": {
                 "status": camera_status(camera.enabled, [s["status"] for s in streams]),
                 "streams": streams,
@@ -181,6 +211,9 @@ class V2Views:
                 v1 = self.v1_camera(camera, stream)
                 if v1 is not None and v1.sync_group is not None:
                     groups.add(v1.sync_group)
+            if camera.kind == "capture":
+                # Capture programs play on the clock named after their scene.
+                groups.add(scene.id)
         for replay_id in scene.replays:
             members.append(
                 {"replay": replay_id, "status": self.replay(replays[replay_id])["state"]["status"]}
@@ -195,6 +228,9 @@ class V2Views:
         if not self.stack.is_active(scene):
             group = None
         epoch = group.get("epoch_ns") if group else None
+        if group is None and self.stack.is_active(scene):
+            # No file camera: the scene's captures and replays share an epoch.
+            epoch = self.snapshot.get("scene_epochs", {}).get(scene.id)
         statuses = [m["status"] for m in members]
         if not self.stack.is_active(scene):
             status = "dormant"
@@ -259,7 +295,9 @@ class V2Views:
                         "camera": camera.id,
                         "stream": stream.name,
                         "kind": "camera",
-                        "url": self.url(self.port(camera), camera.stream_path(stream)),
+                        "url": self.url(
+                            self.stack.stream_port(camera, stream), camera.stream_path(stream)
+                        ),
                     }
                     for stream in camera.streams
                 ]
@@ -276,6 +314,8 @@ class V2Views:
 
 
 def _kind(source: Path | str) -> str:
+    if is_capture_source(source):
+        return "capture"
     if not is_live_source(source):
         return "file"
     return "rtsp" if str(source).startswith("rtsp://") else "udp"
@@ -296,14 +336,22 @@ def _sensor(sensor: SensorSpec) -> dict[str, Any]:
         "start_offset": sensor.start_offset,
         "source_timeout": sensor.source_timeout,
         "simulation": sensor.simulation.model_dump(mode="json"),
+        # Capture sensors only, so other sensors read exactly as before.
+        **(
+            {"sdp": str(sensor.sdp) if sensor.sdp else None, "speed": sensor.speed}
+            if sensor.kind == "capture"
+            else {}
+        ),
     }
 
 
-def _stream(camera: CameraV2, stream: StreamSpec) -> dict[str, Any]:
+def _stream(stack: StackV2, camera: CameraV2, stream: StreamSpec) -> dict[str, Any]:
     return {
         "name": stream.name,
         "sensor": stream.sensor,
         "path": camera.stream_path(stream),
+        "port": stack.stream_port(camera, stream),
+        "exact": camera.is_exact(stream),
         "source": display_source(stream.source) if stream.source is not None else None,
         "mode": stream.mode.value,
         "video": stream.video.model_dump(mode="json") if stream.video else None,
@@ -317,7 +365,11 @@ def _stream(camera: CameraV2, stream: StreamSpec) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 #: Response fields a client may send back unchanged; they are never stored.
-READ_ONLY = {"camera": {"scene", "clock", "state"}, "sensor": {"kind", "credentials"}}
+READ_ONLY = {
+    "camera": {"scene", "clock", "state"},
+    "sensor": {"kind", "credentials"},
+    "stream": {"port", "exact"},
+}
 
 
 def validation_errors(exc: ValidationError) -> list[dict[str, str]]:
@@ -438,7 +490,7 @@ def camera_document(
             if not isinstance(item, dict):
                 streams.append(item)
                 continue
-            stream = dict(item)
+            stream = {k: v for k, v in item.items() if k not in READ_ONLY["stream"]}
             if isinstance(stream.get("video"), dict):
                 stream["video"] = _compact(stream["video"])
                 if stream["video"] == _compact(VideoSettings().model_dump(mode="json")):
@@ -516,11 +568,22 @@ def impact(
     anything other than the cameras it creates, edits or removes.
     """
     touched = {*plan.added, *plan.removed, *plan.updated, *plan.restarted}
+    # A capture camera's programs restart with it: they are its exact streams.
+    touched |= {
+        *plan.replays_added,
+        *plan.replays_removed,
+        *plan.replays_updated,
+        *plan.replays_restarted,
+    }
     everything = plan.full
 
     def keys(camera: CameraV2, default_port: int) -> set[CameraKey]:
         port = camera.port or default_port
-        return {(port, camera.stream_path(stream)) for stream in camera.streams}
+        found = {(port, camera.stream_path(stream)) for stream in camera.streams}
+        if camera.kind == "capture":
+            capture_port = (before if default_port == ports[0] else after).captures.port
+            found |= {(capture_port, f"{camera.id}/{sensor.id}") for sensor in camera.sensors}
+        return found
 
     old = {camera.id: camera for camera in before.cameras}
     new = {camera.id: camera for camera in after.cameras}
@@ -631,6 +694,19 @@ def admission_reasons(
         for stream in camera.streams
     }
     replays = {(replay.port, replay.effective_path): replay.id for replay in stack.replays}
+    captures: dict[CameraKey, dict[str, Any]] = {}
+    for camera in stack.cameras:
+        if camera.kind != "capture":
+            continue
+        for sensor in camera.sensors:
+            exact = next(
+                (s for s in camera.streams if s.sensor == sensor.id and camera.is_exact(s)), None
+            )
+            captures[(stack.captures.port, f"{camera.id}/{sensor.id}")] = {
+                "camera": camera.id,
+                "sensor": sensor.id,
+                **({"stream": exact.name} if exact is not None else {}),
+            }
     reasons: list[dict[str, Any]] = []
     for rejection in rejections:
         entry: dict[str, Any] = {"code": rejection.code, "message": rejection.reason}
@@ -642,6 +718,8 @@ def admission_reasons(
                 "stream": stream.name,
                 **entry,
             }
+        elif rejection.replay is not None and rejection.replay in captures:
+            entry = {**captures[rejection.replay], **entry}
         elif rejection.replay is not None and rejection.replay in replays:
             entry = {"replay": replays[rejection.replay], **entry}
         reasons.append(entry)

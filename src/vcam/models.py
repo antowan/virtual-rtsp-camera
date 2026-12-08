@@ -338,6 +338,43 @@ class ReplaySpec(BaseModel):
             "cameras or replays naming it."
         ),
     )
+    capture: bool = Field(
+        default=False,
+        description=(
+            "A capture camera's sensor: one program of the shared capture server on "
+            "`port`, named `<camera>/<sensor>`. Set by version 2 configurations."
+        ),
+    )
+    path: str | None = Field(
+        default=None, description="Where a capture program serves its exact stream, if it has one"
+    )
+    internal: bool = Field(
+        default=False,
+        description="Also serve the capture at its loopback-only path for derived streams",
+    )
+    auth: AuthSpec | None = Field(
+        default=None,
+        description="Credentials readers of a capture program need, in place of the server's",
+    )
+
+    @model_validator(mode="after")
+    def _check_capture(self) -> ReplaySpec:
+        if not self.capture:
+            if "/" in self.name:
+                raise ValueError(
+                    f"replay name {self.name!r} is not a valid RTSP path segment "
+                    "(use letters, digits, '_', '-', '.')"
+                )
+            if self.path is not None or self.internal or self.auth is not None:
+                raise ValueError("path, internal and auth are for capture programs only")
+            return self
+        if self.path is not None and not PATH_RE.fullmatch(self.path):
+            raise ValueError(f"capture path {self.path!r} must be ID segments joined by '/'")
+        if self.path is None and not self.internal:
+            raise ValueError(f"capture {self.name!r} serves neither an exact nor a derived stream")
+        if not (self.loop and self.rewrite_on_loop):
+            raise ValueError("a capture program loops with rewrite_on_loop")
+        return self
 
     @model_validator(mode="after")
     def _check_sync_group(self) -> ReplaySpec:
@@ -355,7 +392,9 @@ class ReplaySpec(BaseModel):
     @field_validator("name")
     @classmethod
     def _check_name(cls, value: str) -> str:
-        if not CAMERA_NAME_RE.match(value):
+        # A capture program is named `<camera>/<sensor>`; _check_capture keeps
+        # every other replay to one segment.
+        if not PATH_RE.fullmatch(value):
             raise ValueError(
                 f"replay name {value!r} is not a valid RTSP path segment "
                 "(use letters, digits, '_', '-', '.')"
@@ -367,7 +406,14 @@ class ReplaySpec(BaseModel):
     def _expand(cls, value: Path | None) -> Path | None:
         return Path(value).expanduser() if value is not None else None
 
+    @property
+    def internal_path(self) -> str:
+        """Where derived streams read a capture program, from loopback only."""
+        return f"_vcam/{self.name}"
+
     def path_suffix(self) -> str:
+        if self.capture:
+            return self.path if self.path is not None else self.internal_path
         return self.name
 
 
@@ -583,17 +629,31 @@ class CameraStack(BaseModel):
 
         # A replay runs its own listener, so it cannot share a port with the
         # MediaMTX instance serving the cameras — not even on a different path.
+        # Capture programs share the capture server's port, told apart by path.
         camera_ports = {camera.port or self.server.rtsp_port for camera in self.cameras}
         replay_ports: set[int] = set()
+        capture_ports: set[int] = set()
+        capture_paths: set[tuple[int, str]] = set()
         for replay in self.replays:
             if replay.port in camera_ports:
                 raise ValueError(
                     f"replay {replay.name!r} uses port {replay.port}, which is already "
                     "served by MediaMTX; give the replay its own port"
                 )
-            if replay.port in replay_ports:
+            if replay.capture:
+                if replay.port in replay_ports:
+                    raise ValueError(f"port {replay.port} is claimed by a replay and captures")
+                capture_ports.add(replay.port)
+                for path in (replay.path, replay.internal_path):
+                    if path is not None and (replay.port, path) in capture_paths:
+                        raise ValueError(f"duplicate capture path: rtsp://...:{replay.port}/{path}")
+                    if path is not None:
+                        capture_paths.add((replay.port, path))
+                continue
+            if replay.port in replay_ports | capture_ports:
                 raise ValueError(f"port {replay.port} is claimed by two replays")
             replay_ports.add(replay.port)
+        replay_ports |= capture_ports
         if self.ingest is not None and self.ingest.rtsp_port in camera_ports | replay_ports:
             raise ValueError("ingest RTSP port must not overlap camera or replay ports")
         return self
@@ -632,12 +692,14 @@ class CameraStack(BaseModel):
         """
         display_host = host or self.display_host()
         credentials = ""
-        if with_credentials and self.server.auth is not None:
-            credentials = (
-                f"{quote(self.server.auth.username, safe='')}:"
-                f"{quote(self.server.auth.password, safe='')}@"
-            )
+        auth = self.replay_auth(replay)
+        if with_credentials and auth is not None:
+            credentials = f"{quote(auth.username, safe='')}:{quote(auth.password, safe='')}@"
         return f"rtsp://{credentials}{display_host}:{replay.port}/{replay.path_suffix()}"
+
+    def replay_auth(self, replay: ReplaySpec) -> AuthSpec | None:
+        """Credentials a reader of ``replay`` needs: a capture camera's own, else the server's."""
+        return replay.auth or self.server.auth
 
     def read_url(
         self,

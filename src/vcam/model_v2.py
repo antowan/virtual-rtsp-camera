@@ -24,13 +24,20 @@ from .models import (
     IngestSpec,
     ReplaySpec,
     ServerSpec,
+    SimulationMode,
     SimulationSpec,
     StreamMode,
     Transport,
     VideoSettings,
     render_problems,
 )
-from .sources import LIVE_READ_TIMEOUT, is_live_source, parse_source
+from .sources import LIVE_READ_TIMEOUT, is_capture_source, is_live_source, parse_source
+
+SensorKind = Literal["file", "live", "capture"]
+
+#: Default port of the capture server, which serves the exact stream of every
+#: capture camera (see docs/capture-cameras.md).
+DEFAULT_CAPTURE_PORT = 8600
 
 
 def _check_id(value: str, what: str) -> str:
@@ -51,6 +58,10 @@ class SensorSpec(BaseModel):
     start_offset: float = Field(default=0.0, ge=0)
     source_timeout: float = Field(default=LIVE_READ_TIMEOUT, gt=0, le=60)
     simulation: SimulationSpec = Field(default_factory=SimulationSpec)
+    sdp: Path | None = None
+    """Capture sensors: the SDP of a capture recorded without its DESCRIBE."""
+    speed: float = Field(default=1.0, gt=0, le=100)
+    """Capture sensors: playback rate."""
 
     @field_validator("id")
     @classmethod
@@ -62,9 +73,50 @@ class SensorSpec(BaseModel):
     def _parse_source(cls, value: Path | str) -> Path | str:
         return parse_source(value)
 
+    @field_validator("sdp")
+    @classmethod
+    def _expand_sdp(cls, value: Path | None) -> Path | None:
+        return Path(value).expanduser() if value is not None else None
+
+    @model_validator(mode="after")
+    def _check_kind_fields(self) -> SensorSpec:
+        if self.kind != "capture":
+            if self.sdp is not None or self.speed != 1:
+                raise ValueError(f"sensor {self.id!r}: sdp and speed are for capture sources only")
+            return self
+        refused = [
+            name
+            for name, ok in (
+                ("loop: false", self.loop),
+                ("realtime: false", self.realtime),
+                ("start_offset", not self.start_offset),
+                # Defaults are accepted, so a client can send back what it read.
+                ("source_timeout", self.source_timeout == LIVE_READ_TIMEOUT),
+            )
+            if not ok
+        ]
+        if refused:
+            raise ValueError(
+                f"sensor {self.id!r}: a capture always loops in real time and cannot set "
+                + ", ".join(refused)
+            )
+        return self
+
     @property
     def is_live(self) -> bool:
         return is_live_source(self.source)
+
+    @property
+    def kind(self) -> SensorKind:
+        if is_live_source(self.source):
+            return "live"
+        return "capture" if is_capture_source(self.source) else "file"
+
+    @property
+    def has_effects(self) -> bool:
+        return (
+            self.simulation.mode is not SimulationMode.NORMAL or self.simulation.filters is not None
+        )
 
 
 class StreamSpec(BaseModel):
@@ -135,8 +187,16 @@ class CameraV2(BaseModel):
         paths = [self.stream_path(stream) for stream in self.streams]
         if len(set(paths)) != len(paths):
             raise ValueError(f"camera {self.id!r}: stream paths must be unique")
-        if len({sensor.is_live for sensor in self.sensors}) > 1:
+        kinds = {sensor.kind for sensor in self.sensors}
+        if len(kinds) > 1:
+            if "capture" in kinds:
+                raise ValueError(
+                    f"camera {self.id!r}: a capture camera's sensors must all be captures"
+                )
             raise ValueError(f"camera {self.id!r}: sensors must be all files or all live")
+        if self.kind == "capture":
+            self._check_capture_streams()
+            return self
         for stream in self.streams:
             if stream.source is None:
                 continue
@@ -159,13 +219,66 @@ class CameraV2(BaseModel):
                     )
         return self
 
+    def _check_capture_streams(self) -> None:
+        """A capture sensor has at most one exact stream; the rest are re-encoded."""
+        exact: set[str] = set()
+        for stream in self.streams:
+            where = f"camera {self.id!r}: stream {stream.name!r}"
+            sensor = self.sensor(stream.sensor)
+            if stream.source is not None:
+                raise ValueError(f"{where}: a capture camera's streams cannot set source")
+            if stream.mode is StreamMode.COPY and (stream.video is not None or sensor.has_effects):
+                raise ValueError(
+                    f"{where}: copy is the exact capture, which cannot have video settings "
+                    "or effects; use mode transcode"
+                )
+            if not self.is_exact(stream):
+                if sensor.speed != 1:
+                    # A derived stream re-encodes in real time from the replay.
+                    raise ValueError(
+                        f"{where}: re-encoded streams of a capture need speed: 1 on "
+                        f"sensor {sensor.id!r}"
+                    )
+                continue
+            if stream.sensor in exact:
+                raise ValueError(
+                    f"camera {self.id!r}: sensor {stream.sensor!r} has more than one exact "
+                    "stream; give the others video settings or mode transcode"
+                )
+            exact.add(stream.sensor)
+            if stream.audio or stream.transport is not Transport.TCP:
+                raise ValueError(
+                    f"{where}: the exact stream serves the capture's own tracks and "
+                    "cannot set audio or transport"
+                )
+
     @property
     def display_name(self) -> str:
         return self.name or self.id
 
     @property
+    def kind(self) -> SensorKind:
+        return self.sensors[0].kind
+
+    @property
     def is_live(self) -> bool:
         return self.sensors[0].is_live
+
+    def is_exact(self, stream: StreamSpec) -> bool:
+        """Whether ``stream`` is its capture sensor's exact replay, not a re-encoding."""
+        sensor = self.sensor(stream.sensor)
+        return (
+            sensor.kind == "capture"
+            and stream.mode is not StreamMode.TRANSCODE
+            and stream.video is None
+            and not sensor.has_effects
+        )
+
+    def derived_streams(self) -> list[StreamSpec]:
+        """A capture camera's re-encoded streams, published through MediaMTX."""
+        if self.kind != "capture":
+            return []
+        return [stream for stream in self.streams if not self.is_exact(stream)]
 
     def stream_path(self, stream: StreamSpec) -> str:
         return stream.path or f"{self.id}/{stream.name}"
@@ -176,7 +289,7 @@ class CameraV2(BaseModel):
     @property
     def file_sources(self) -> int:
         """Published file sources: sensors with a copy of their own, plus renditions."""
-        if self.is_live:
+        if self.kind != "file":
             return 0
         renditions = sum(1 for stream in self.streams if stream.source is not None)
         sensors = {stream.sensor for stream in self.streams if stream.source is None}
@@ -235,6 +348,14 @@ class ReplayV2(BaseModel):
         return self.path or self.id
 
 
+class CapturesSpec(BaseModel):
+    """The capture server, which serves every capture camera's exact stream."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    port: int = Field(default=DEFAULT_CAPTURE_PORT, gt=0, le=65535)
+
+
 class StackV2(BaseModel):
     """A ``version: 2`` configuration document."""
 
@@ -244,6 +365,7 @@ class StackV2(BaseModel):
     server: ServerSpec = Field(default_factory=ServerSpec)
     ingest: IngestSpec | None = None
     control: ControlSpec = Field(default_factory=ControlSpec)
+    captures: CapturesSpec = Field(default_factory=CapturesSpec)
     cameras: list[CameraV2] = Field(default_factory=list)
     scenes: list[SceneSpec] = Field(default_factory=list)
     replays: list[ReplayV2] = Field(default_factory=list)
@@ -261,12 +383,12 @@ class StackV2(BaseModel):
 
         seen: set[tuple[int, str]] = set()
         for camera in self.cameras:
-            port = self.effective_port(camera)
             for stream in camera.streams:
-                key = (port, camera.stream_path(stream))
+                key = (self.stream_port(camera, stream), camera.stream_path(stream))
                 if key in seen:
                     raise ValueError(f"duplicate stream path: rtsp://...:{key[0]}/{key[1]}")
                 seen.add(key)
+        self._check_capture_port()
 
         cameras = {camera.id: camera for camera in self.cameras}
         replays = {replay.id: replay for replay in self.replays}
@@ -286,6 +408,15 @@ class StackV2(BaseModel):
                 if member_camera.is_live:
                     raise ValueError(
                         f"scene {scene.id!r}: live camera {camera_id!r} cannot join a scene"
+                    )
+                if member_camera.derived_streams():
+                    raise ValueError(
+                        f"scene {scene.id!r}: capture camera {camera_id!r} has re-encoded "
+                        "streams, which cannot join a scene yet; keep only its exact stream"
+                    )
+                if any(sensor.speed != 1 for sensor in member_camera.sensors):
+                    raise ValueError(
+                        f"scene {scene.id!r}: capture camera {camera_id!r} must keep speed: 1"
                     )
                 if not member_camera.sync_sensors:
                     raise ValueError(
@@ -329,6 +460,28 @@ class StackV2(BaseModel):
 
     def effective_port(self, camera: CameraV2) -> int:
         return camera.port or self.server.rtsp_port
+
+    def stream_port(self, camera: CameraV2, stream: StreamSpec) -> int:
+        """Where ``stream`` is served: exact streams on the capture port."""
+        return self.captures.port if camera.is_exact(stream) else self.effective_port(camera)
+
+    def _check_capture_port(self) -> None:
+        if not any(camera.kind == "capture" for camera in self.cameras):
+            return
+        port = self.captures.port
+        taken = {
+            self.server.rtsp_port: "server.rtsp_port",
+            self.server.api_port: "server.api_port",
+            **{self.effective_port(c): f"camera {c.id!r}" for c in self.cameras},
+            **{r.port: f"replay {r.id!r}" for r in self.replays},
+        }
+        if self.ingest is not None:
+            taken[self.ingest.rtsp_port] = "ingest.rtsp_port"
+        if port in taken:
+            raise ValueError(
+                f"captures.port {port} is already used by {taken[port]}; "
+                "give the capture server another port"
+            )
 
     def scene_of(self, member: str) -> SceneSpec | None:
         return next(
@@ -534,7 +687,13 @@ def to_v1(stack: StackV2) -> CameraStack:
             "this engine cannot serve yet:\n" + "\n".join(f"  - {p}" for p in problems)
         )
     cameras: list[CameraSpec] = []
+    captures: list[ReplaySpec] = []
     for camera in stack.cameras:
+        if camera.kind == "capture":
+            programs, derived = _capture_camera(stack, camera)
+            captures += programs
+            cameras += derived
+            continue
         group = _sync_group(stack, camera)
         readers: dict[str, int] = {}
         for stream in camera.streams:
@@ -582,15 +741,63 @@ def to_v1(stack: StackV2) -> CameraStack:
         ingest=stack.ingest,
         control=stack.control,
         cameras=cameras,
-        replays=replays,
+        replays=[*replays, *captures],
     )
+
+
+def _capture_camera(stack: StackV2, camera: CameraV2) -> tuple[list[ReplaySpec], list[CameraSpec]]:
+    """One capture-server program per sensor, and one relay per derived stream.
+
+    A program serves its sensor's exact stream, if it has one, and a loopback
+    path its derived streams read; those publish through MediaMTX like any
+    relay, the streams of one sensor from one ffmpeg.
+    """
+    port = stack.captures.port
+    programs: list[ReplaySpec] = []
+    relays: list[CameraSpec] = []
+    for sensor in camera.sensors:
+        streams = [stream for stream in camera.streams if stream.sensor == sensor.id]
+        if not streams:
+            continue
+        exact = next((stream for stream in streams if camera.is_exact(stream)), None)
+        derived = [stream for stream in streams if stream is not exact]
+        program = ReplaySpec(
+            name=f"{camera.id}/{sensor.id}",
+            capture=True,
+            source=Path(sensor.source),
+            sdp=sensor.sdp,
+            port=port,
+            enabled=camera.enabled,
+            speed=sensor.speed,
+            path=camera.stream_path(exact) if exact is not None else None,
+            internal=bool(derived),
+            auth=camera.auth,
+            sync_group=_scene_group(stack, camera.id),
+        )
+        programs.append(program)
+        upstream = f"rtsp://127.0.0.1:{port}/{program.internal_path}"
+        for stream in derived:
+            relays.append(
+                CameraSpec(
+                    name=camera.stream_path(stream),
+                    source=upstream,
+                    enabled=camera.enabled,
+                    mode=StreamMode.TRANSCODE,
+                    port=camera.port,
+                    video=stream.video or VideoSettings(),
+                    simulation=sensor.simulation,
+                    sensor=f"{camera.id}/{sensor.id}" if len(derived) > 1 else None,
+                    auth=camera.auth,
+                )
+            )
+    return programs, relays
 
 
 def dump_v2(stack: StackV2) -> str:
     """Serialise a v2 stack to YAML, omitting defaults for readability."""
     payload = stack.model_dump(mode="json", exclude_defaults=True, exclude_none=True)
     payload = {"version": 2, **payload}
-    for key in ("server", "control", "scenes", "replays"):
+    for key in ("server", "control", "captures", "scenes", "replays"):
         if not payload.get(key):
             payload.pop(key, None)
     payload.setdefault("cameras", [])

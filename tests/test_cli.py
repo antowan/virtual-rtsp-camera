@@ -149,6 +149,37 @@ def test_list_shows_urls(tmp_path: Path, video_file: Path) -> None:
     assert "rtsp://127.0.0.1:8554/clip" in result.output
 
 
+def test_list_shows_the_exact_streams_of_capture_cameras(tmp_path: Path) -> None:
+    path = tmp_path / "cameras.yaml"
+    sensor = {"id": "cam", "source": str(tmp_path / "lobby.pcap")}
+    sub = {"name": "sub", "sensor": "cam", "video": {"resolution": "640x360"}}
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "version": 2,
+                "cameras": [
+                    {
+                        "id": "lobby",
+                        "sensors": [sensor],
+                        "streams": [{"name": "main", "sensor": "cam"}, sub],
+                    },
+                    {"id": "door", "sensors": [sensor], "streams": [sub]},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result = invoke("list", "--config", str(path))
+    assert result.exit_code == 0, result.output
+    assert "Capture cameras (exact streams)" in result.output
+    assert "rtsp://127.0.0.1:8600/lobby/main" in result.output
+    assert "rtsp://127.0.0.1:8554/lobby/sub" in result.output
+    assert "rtsp://127.0.0.1:8554/door/sub" in result.output
+    assert "_vcam" not in result.output.split("Capture cameras")[1]
+    assert "Capture replays" not in result.output
+
+
 def test_urls_prints_one_per_line(tmp_path: Path, video_file: Path) -> None:
     path = tmp_path / "cameras.yaml"
     path.write_text(

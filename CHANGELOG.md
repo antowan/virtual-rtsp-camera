@@ -40,6 +40,21 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `camera-credentials`. `vcam urls` and the run summary embed each camera's
   own credentials. Version 1 files cannot set them.
 
+- **Capture cameras (capability `capture-cameras`).** A network capture
+  (`.pcap`, `.pcapng`) is now a v2 sensor source next to video files and live
+  URLs, so a recorded camera gets an ID, streams, credentials, actions and a
+  place in scenes. Its exact stream replays the capture packet for packet on
+  one shared capture port (`captures.port`, default 8600) at
+  `rtsp://host:8600/<camera>/<stream>`, with one timeline for all readers.
+  Streams with video settings, and every stream when the sensor has effects,
+  are re-encoded from it and served on the camera's port. One
+  `vcam capture-server` process serves every capture camera; a change to one
+  camera restarts only its program, and a change to its credentials alone
+  keeps its timeline and disconnects only the readers it locks out. Capture
+  sensors take `sdp` and `speed`; `/api/v2` streams show `exact` and `port`.
+  Capture cameras with re-encoded streams cannot join a scene yet. The Docker image exposes 8600. `replays:` is unchanged. See
+  [Capture cameras](docs/capture-cameras.md).
+
 ### Fixed
 
 - `vcam urls` and `GET /api/v1/urls` no longer fail with `internal_error`
