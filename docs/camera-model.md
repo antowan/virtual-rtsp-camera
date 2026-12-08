@@ -822,7 +822,7 @@ feature whose capability is missing; they do not probe for `404`.
 | `replay-scenes` | Capture replays as scene members, on one shared timeline |
 | `camera-credentials` | Per-camera `auth`, changed without restarting streams |
 | `capture-cameras` | Network captures as sensor sources, with an exact stream on the capture port ([Capture cameras](capture-cameras.md)) |
-| `network-faults`, `recordings`, `encoders`, `device-cameras`, `ingest-feeds`, `network-inputs`, `metrics` | Reserved for later phases |
+| `network-faults`, `recordings`, `encoders`, `device-cameras`, `destinations`, `ingest-feeds`, `network-inputs`, `metrics` | Reserved for later phases |
 
 Every capability above except the reserved ones, `camera-credentials` and
 `capture-cameras` is offered from 0.8.0, the first release with `/api/v2`;
@@ -898,6 +898,10 @@ feature is in parentheses.
   capture cameras: a camera attached to the engine's host becomes a sensor
   source, and the engine detects the encoders its ffmpeg can use, hardware
   ones included.
+- **Destinations** (`destinations`), proposed in
+  [Destinations](destinations.md): the engine sends a stream to a service
+  outside it, such as a YouTube live stream or an RTMP server, started and
+  stopped by an action.
 - **Input catalog** (`asset-roots`, `ingest-feeds`, `network-inputs`),
   described in [Input catalog](input-catalog.md): the engine lists the inputs
   a camera can use, so a client picks a source instead of typing it. Media
