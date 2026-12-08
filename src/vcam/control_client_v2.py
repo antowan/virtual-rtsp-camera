@@ -415,6 +415,36 @@ class ControlClientV2:
         path = _path("urls", host=host, include_disabled=include_disabled)
         return _list(self.http.request("GET", path), "urls")
 
+    # -- assets ---------------------------------------------------------------------
+
+    def assets(self, root: str | None = None, path: str = "") -> dict[str, Any]:
+        """The media roots, or with ``root`` the entries of one directory under it."""
+        listing = "assets" if root is None else f"assets?{urlencode({'root': root, 'path': path})}"
+        return _object(self.http.request("GET", listing), "assets")
+
+    def put_asset_roots(
+        self,
+        roots: list[str],
+        *,
+        revision: str | None = None,
+        dry_run: bool = False,
+        wait: bool = True,
+        timeout: float = 120,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Replace the media roots (capability ``asset-roots``); restarts nothing."""
+        return self._change(
+            "PUT",
+            "assets/roots",
+            {"roots": list(roots)},
+            revision,
+            dry_run,
+            False,
+            wait,
+            timeout,
+            idempotency_key,
+        )
+
     # -- engine and whole-config changes --------------------------------------------
 
     def engine_action(

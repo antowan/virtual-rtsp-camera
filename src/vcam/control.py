@@ -103,6 +103,9 @@ MAX_EVENTS = 1000
 MAX_OPERATIONS = 1000
 MAX_LOG_RECORDS = 2000
 MAX_PLANS = 16
+MAX_ASSET_ROOTS = 64
+MAX_ASSET_ROOT_LENGTH = 1024
+"""As long as the ``root`` an ``/assets`` request can name."""
 #: Optimistic attempts at a write before it is prepared under the write lock.
 WRITE_ATTEMPTS = 3
 
@@ -2012,6 +2015,69 @@ class Controller:
             del nodes[_index(nodes, scene_id, "scene")]
 
         return self._edit_v2("v2.scene.delete", {"id": scene_id}, edit, **options)
+
+    def put_asset_roots_v2(self, body: dict[str, Any], **options: Any) -> dict[str, Any]:
+        """Replace ``control.media_roots`` (capability ``asset-roots``).
+
+        The roots are read on each ``/assets`` request, so the change restarts
+        nothing. Sources are paths: cameras that play files under a removed
+        root keep playing.
+        """
+        errors = [
+            {"path": key, "code": "extra_forbidden", "message": "unknown field"}
+            for key in sorted(set(body) - {"roots"})
+        ]
+        if "roots" not in body:
+            errors.append({"path": "roots", "code": "missing", "message": "send the list of roots"})
+        if errors:
+            raise _invalid(errors)
+        try:
+            roots = ControlSpec.model_validate({"media_roots": body["roots"]}).media_roots
+        except ValidationError as exc:
+            raise _invalid(
+                [
+                    {**error, "path": "roots" + error["path"].removeprefix("media_roots")}
+                    for error in validation_errors(exc)
+                ]
+            ) from exc
+        if len(roots) > MAX_ASSET_ROOTS:
+            raise _invalid(
+                [
+                    {
+                        "path": "roots",
+                        "code": "too_long",
+                        "message": f"at most {MAX_ASSET_ROOTS} media roots",
+                    }
+                ]
+            )
+        for index, root in enumerate(roots):
+            if len(root) > MAX_ASSET_ROOT_LENGTH:
+                raise _invalid(
+                    [
+                        {
+                            "path": f"roots.{index}",
+                            "code": "string_too_long",
+                            "message": f"a media root has at most {MAX_ASSET_ROOT_LENGTH} "
+                            "characters",
+                        }
+                    ]
+                )
+
+        def edit(data: CommentedMap, _current: StackV2) -> None:
+            control = data.get("control")
+            if control is None:
+                if not roots:
+                    return
+                control = CommentedMap()
+                # After the settings that lead a document, before its cameras.
+                leading = sum(1 for key in data if key in ("version", "server"))
+                data.insert(leading, "control", control)
+            if not isinstance(control, CommentedMap):
+                raise ConfigMigrationRequired("write control as a mapping before editing")
+            if roots or "media_roots" in control:
+                control["media_roots"] = roots
+
+        return self._edit_v2("v2.assets.roots", {"roots": roots}, edit, **options)
 
     def camera_action_v2(
         self, camera_id: str, action: str, *, idempotency_key: str | None

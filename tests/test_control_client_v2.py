@@ -270,6 +270,29 @@ def test_client_creates_edits_and_removes_cameras_and_scenes(engine: Engine) -> 
     assert "yard" not in _yaml(engine)
 
 
+def test_client_lists_assets_and_replaces_the_media_roots(engine: Engine, tmp_path: Path) -> None:
+    client = engine.client()
+    client.require("asset-roots")
+    (tmp_path / "clips").mkdir()
+    (tmp_path / "clips" / "lane.mp4").touch()
+    assert client.assets() == {"roots": []}
+
+    before = _yaml(engine)
+    plan = client.put_asset_roots(["clips"], dry_run=True)
+    assert not plan["disruptive"] and all(c["effect"] == "none" for c in plan["cameras"])
+    assert _yaml(engine) == before
+
+    assert client.put_asset_roots(["clips"])["status"] == "succeeded"
+    assert client.assets() == {"roots": [{"root": "clips", "available": True}]}
+    listed = client.assets("clips")
+    assert [(e["name"], e["source"]) for e in listed["entries"]] == [("lane.mp4", "clips/lane.mp4")]
+    with pytest.raises(ControlClientError) as failure:
+        client.put_asset_roots(["clips", "clips/"])
+    assert (failure.value.status, failure.value.code) == (422, "validation_failed")
+    assert client.put_asset_roots([])["status"] == "succeeded"
+    assert client.assets() == {"roots": []}
+
+
 def test_client_change_against_a_stale_revision_is_refused(engine: Engine) -> None:
     client = engine.client()
     stale = client.revision()
