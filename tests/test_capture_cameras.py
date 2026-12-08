@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import socket
 import threading
 import time
@@ -22,7 +23,7 @@ from vcam.models import AuthSpec, CameraStack, ReplaySpec, StreamMode
 from vcam.reconcile import ChangePlan, Rejection, plan_changes
 from vcam.rtsp_messages import RtspMessage
 from vcam.rtsp_replay import Program, ReplayServer, Route, _Connection
-from vcam.supervisor import CaptureHost, ManagedProcess
+from vcam.supervisor import CaptureHost, CaptureProgram, ManagedProcess, Supervisor
 
 
 def stack(*cameras: dict[str, Any], **extra: Any) -> StackV2:
@@ -508,6 +509,48 @@ def test_the_host_reports_a_program_once_its_spec_is_applied(tmp_path: Path) -> 
     assert host.status("a/cam") == {"status": "running", "spec": spec_hash(spec)}
     host.drop("a/cam")
     assert json.loads(host.programs_file.read_text()) == {"programs": []}
+
+
+@pytest.mark.parametrize(
+    ("reported", "logged"),
+    [
+        ({"status": "running"}, "lobby/cam: ready at rtsp://127.0.0.1:{port}/lobby/main"),
+        (
+            {"status": "failed", "error": "No module named 'scapy'"},
+            "lobby/cam: capture failed: No module named 'scapy'",
+        ),
+        ({"status": "failed"}, "lobby/cam: capture failed: see the capture server log above"),
+    ],
+)
+def test_the_supervisor_logs_a_capture_as_its_server_reports_it(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, reported: dict[str, Any], logged: str
+) -> None:
+    # The capture server's port opens whether or not it could serve a program.
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        port = listener.getsockname()[1]
+        source = tmp_path / "lobby.pcap"
+        source.write_bytes(b"")
+        doc = stack(
+            capture("lobby", source=str(source)),
+            server={"host": "127.0.0.1"},
+            captures={"port": port},
+        )
+        supervisor = Supervisor(to_v1(doc), mediamtx_binary=None, work_dir=tmp_path / "work")
+        supervisor.prepare()
+        (replay,) = supervisor.replays
+        program = replay.process
+        assert isinstance(program, CaptureProgram) and program.host is not None
+        host = program.host
+        host.process.process = _Up()  # type: ignore[assignment]
+        program.start()
+        status = {**reported, "spec": spec_hash(host.programs["lobby/cam"])}
+        write_json(host.status_file, {"pid": 4242, "programs": {"lobby/cam": status}})
+        with caplog.at_level(logging.INFO, logger="vcam"):
+            supervisor._verify_replays(timeout=2)
+    assert logged.format(port=port) in caplog.text
+    if reported["status"] == "failed":
+        assert "ready at" not in caplog.text
+        assert program.report() == {"state": "failed", "last_error": reported.get("error")}
 
 
 # -- API views -------------------------------------------------------------------
