@@ -5,7 +5,7 @@
 > `asset-roots`, `ingest-feeds` and `network-inputs`, following its
 > [compatibility rules](camera-model.md#compatibility): new optional fields,
 > new endpoints, a new source scheme, no change to existing behaviour. It also
-> places two proposals that each cover one input,
+> places two designs that each cover one input,
 > [capture cameras](capture-cameras.md) and device cameras, in one plan.
 
 ## Goal
@@ -17,7 +17,7 @@ own way, and all of them end as a sensor `source`:
 | Input | Found by | Sensor `source` | Engine support in 0.8.0 |
 | --- | --- | --- | --- |
 | Video file | Listing the engine's media roots | `media/gate.mp4` | Plays and is listed; roots are set by hand |
-| Network capture | Listing the engine's media roots | `media/lobby.pcap` | Listed and probed; plays only as a `replays:` entry |
+| Network capture | Listing the engine's media roots | `media/lobby.pcap` | Listed and probed; plays only as a `replays:` entry. A sensor source from 0.9.0 |
 | Simulator feed | Listing what publishes to the engine's ingest | `rtsp://127.0.0.1:8654/sim/…` | Plays as a relay; nothing lists the feeds |
 | Network camera | ONVIF discovery, or an address | `input://north-gate` | Plays as a relay from a typed URL; no discovery |
 | Local device | Listing the cameras of the engine's host | `device://…` | Not supported |
@@ -57,12 +57,13 @@ Out of scope:
 
 ## What exists today
 
-Checked on `main` at 0.8.0, and on the open branches named below.
+Checked on the 0.8.0 release, on `main`, and on the unmerged branches named
+below.
 
 | Input | Engine | Catalog | Console (VCam Studio 0.2.0) |
 | --- | --- | --- | --- |
 | Video file | `file` sensor | `GET /assets` and `POST /assets/probe` over `control.media_roots` (capability `assets`) | Media page and file picker |
-| Network capture | `replays:` entries, read-only in the API. As a sensor source: [PR #70](https://github.com/antowan/virtual-rtsp-camera/pull/70), open, for 0.9.0 | `/assets` lists and probes `.pcap` and `.pcapng` | Read-only Replays page; captures are left out of Media |
+| Network capture | `replays:` entries, read-only in the API. As a sensor source: on `main` for 0.9.0 (capability `capture-cameras`) | `/assets` lists and probes `.pcap` and `.pcapng` | Read-only Replays page; captures are left out of Media |
 | Simulator feed | `ingest` section: a separate MediaMTX the simulator publishes to, and cameras that relay it | `vcam import-sim` reads the simulator's manifest; CLI only, writes a version 1 file | None |
 | Network camera | Relay of `rtsp://` and `udp://` URLs | None | URL typed by hand |
 | Local device | None. Proposed in `docs/device-cameras.md` on branch `claude/desktop-input-integration-d18c7d`, not merged | None | None |
@@ -103,9 +104,10 @@ Today the roots change only through a whole configuration document
 
 Nothing to add. [Capture cameras](capture-cameras.md) makes a capture a
 sensor source (capability `capture-cameras`), and `/assets` already lists
-and probes captures. The engine part is in
-[PR #70](https://github.com/antowan/virtual-rtsp-camera/pull/70). The
-console part is listed in that proposal and has not started.
+and probes captures. The engine part is on `main` for 0.9.0; its
+[implementation status](capture-cameras.md#implementation-status) lists
+what is still to come. The console part is listed in that document and has
+not started.
 
 ## Simulator feeds
 
@@ -458,8 +460,8 @@ engine addition, and steps 4 and 5 each start with a spike.
 
 1. **Video files in VCam Studio.** `asset-roots`, the default folder and
    the folder dialog.
-2. **Captures.** Merge PR #70, release 0.9.0, then the console part of
-   [capture cameras](capture-cameras.md#console-vcam-studio).
+2. **Captures.** Release 0.9.0, which holds the engine part, then the
+   console part of [capture cameras](capture-cameras.md#console-vcam-studio).
 3. **Simulator feeds.** `ingest-feeds` and the Simulator section.
 4. **Network cameras.** `network-inputs`: saved inputs first, which need no
    network code, then scan and lookup.
