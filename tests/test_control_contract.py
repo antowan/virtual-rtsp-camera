@@ -1077,6 +1077,43 @@ def test_v2_read_api_presents_cameras_scenes_and_replays(
         assert client.get("/api/v2/status", headers={"Authorization": ""}).status_code == 401
 
 
+def test_v1_urls_name_v2_streams_by_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """v1 /urls on a v2 file lists each stream as a camera named by its path."""
+    monkeypatch.setenv("VCAM_STATE_DIR", str(tmp_path / "state"))
+    config = tmp_path / "cameras.yaml"
+    text = (
+        "version: 2\ncontrol: {enabled: true, port: 0}\n"
+        "cameras:\n"
+        "  - id: gate\n    enabled: false\n"
+        "    sensors: [{id: visible, source: rgb.mp4}]\n"
+        "    streams: [{name: main, sensor: visible}]\n"
+    )
+    document = ConfigStore(config).commit(text, expected_revision=None)
+    stack = parse_stack_text(text, config, allow_empty=True)
+    runtime = Supervisor(stack, None, work_dir=tmp_path / "runtime", allow_empty=True)
+    controller = Controller(
+        runtime, config, effective=lambda s: s, spec=stack.control, revision=document.revision
+    )
+    controller.tick(runtime)
+    with TestClient(
+        create_app(controller),
+        base_url="http://localhost" + API_PREFIX,
+        headers={"Authorization": f"Bearer {controller.token}"},
+    ) as client:
+        response = client.get("urls", params={"include_disabled": True, "host": "cam.example"})
+        assert response.status_code == 200, response.text
+        assert response.json()["streams"] == [
+            {
+                "port": 8554,
+                "name": "gate/main",
+                "protocol": "rtsp",
+                "kind": "camera",
+                "url": "rtsp://cam.example:8554/gate/main",
+            }
+        ]
+    runtime.shutdown()
+
+
 def test_v2_multi_stream_camera_and_events(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("VCAM_STATE_DIR", str(tmp_path / "state"))
     config = tmp_path / "cameras.yaml"
