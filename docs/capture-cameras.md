@@ -1,12 +1,12 @@
 # Capture cameras (camera model v2, 0.9.0)
 
-> **Status: engine and schema implemented** for vcam 0.9.0; the console and
+> **Status: shipped in vcam 0.9.0** (engine and schema); the console and
 > some parts below are still to come (see [Implementation status](#implementation-status)).
 > It adds to the [camera model v2](camera-model.md) under the new capability
 > `capture-cameras`, following its [compatibility rules](camera-model.md#compatibility):
 > a new `kind` value, new optional fields, no change to existing behaviour.
-> Target: vcam 0.9.0, with per-camera credentials (5a) and
-> [recordings](recordings.md) (5b).
+> It shipped with per-camera credentials (5a); [recordings](recordings.md)
+> (5b) are still proposed.
 
 ## Implementation status
 
