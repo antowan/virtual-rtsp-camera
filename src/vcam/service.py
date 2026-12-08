@@ -84,17 +84,36 @@ def _run(
 # ---------------------------------------------------------------------------
 
 
-def vcam_command() -> list[str]:
-    """Return the command list to launch vcam.
+def running_vcam_command() -> list[str]:
+    """Return the command list that runs this very vcam installation.
 
-    Prefer a ``vcam`` executable on ``$PATH``; fall back to
-    ``sys.executable -m vcam`` so the service unit still works when vcam is
-    installed in a venv but not symlinked onto the system PATH.
+    For the children the engine spawns itself (capture server, replays): they
+    must run the same code as their parent, never another ``vcam`` that
+    ``$PATH`` happens to find first, such as an older global install while the
+    engine runs from a venv or a git worktree.
+
+    A frozen build (the PyInstaller engine bundled in VCam Studio) is its own
+    executable: ``sys.executable`` is the ``vcam`` binary and takes the CLI's
+    arguments directly, so ``-m vcam`` would be wrong there.
+    """
+    if getattr(sys, "frozen", False):
+        return [sys.executable]
+    return [sys.executable, "-m", "vcam"]
+
+
+def vcam_command() -> list[str]:
+    """Return the command list a service unit uses to launch vcam.
+
+    Prefer a ``vcam`` executable on ``$PATH``, so the unit keeps working when
+    that install is upgraded; fall back to the running installation, so the
+    unit still works when vcam is installed in a venv but not symlinked onto
+    the system PATH. Only ``vcam service install`` should use this: the
+    engine's own children use :func:`running_vcam_command`.
     """
     on_path = shutil.which("vcam")
     if on_path:
         return [on_path]
-    return [sys.executable, "-m", "vcam"]
+    return running_vcam_command()
 
 
 def systemd_user_dir() -> Path:

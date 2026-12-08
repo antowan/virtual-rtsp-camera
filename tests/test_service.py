@@ -70,6 +70,24 @@ def test_vcam_command_falls_back_to_module(monkeypatch: pytest.MonkeyPatch) -> N
     assert cmd[1:] == ["-m", "vcam"]
 
 
+def test_vcam_command_falls_back_to_a_frozen_engine(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("vcam.service.shutil.which", lambda _: None)
+    monkeypatch.setattr("vcam.service.sys.frozen", True, raising=False)
+    assert svc.vcam_command() == [svc.sys.executable]
+
+
+def test_running_vcam_command_ignores_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The engine's own children run this install, not a `vcam` found on PATH."""
+    monkeypatch.setattr("vcam.service.shutil.which", lambda _: "/usr/local/bin/vcam")
+    assert svc.running_vcam_command() == [svc.sys.executable, "-m", "vcam"]
+
+
+def test_running_vcam_command_of_a_frozen_engine(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A PyInstaller engine is its own executable: no `-m vcam`."""
+    monkeypatch.setattr("vcam.service.sys.frozen", True, raising=False)
+    assert svc.running_vcam_command() == [svc.sys.executable]
+
+
 # ---------------------------------------------------------------------------
 # render_systemd_unit
 # ---------------------------------------------------------------------------

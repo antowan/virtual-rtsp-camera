@@ -27,6 +27,15 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- The engine starts its capture server and replays with the vcam it runs
+  from, not the first `vcam` on `PATH`. With an older global vcam in
+  `~/.local/bin`, an engine run from a venv or a worktree failed with
+  `No such command 'capture-server'` and served no exact stream. The frozen
+  engine bundled in VCam Studio now relaunches its own executable too.
+  `vcam service install` still prefers the `vcam` on `PATH`.
+
 ## [0.9.0] - 2026-12-08
 
 ### Added

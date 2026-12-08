@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import socket
 import threading
 import time
@@ -18,11 +20,11 @@ from vcam import replay_source
 from vcam.capture_server import CaptureServer, read_json, spec_hash, write_json
 from vcam.control_v2 import V2Views, admission_reasons, impact
 from vcam.model_v2 import StackV2, to_v1
-from vcam.models import AuthSpec, CameraStack, ReplaySpec, StreamMode
+from vcam.models import AuthSpec, CameraStack, ReplaySpec, ServerSpec, StreamMode
 from vcam.reconcile import ChangePlan, Rejection, plan_changes
 from vcam.rtsp_messages import RtspMessage
 from vcam.rtsp_replay import Program, ReplayServer, Route, _Connection
-from vcam.supervisor import CaptureHost, ManagedProcess
+from vcam.supervisor import CaptureHost, ManagedProcess, Supervisor
 
 
 def stack(*cameras: dict[str, Any], **extra: Any) -> StackV2:
@@ -508,6 +510,40 @@ def test_the_host_reports_a_program_once_its_spec_is_applied(tmp_path: Path) -> 
     assert host.status("a/cam") == {"status": "running", "spec": spec_hash(spec)}
     host.drop("a/cam")
     assert json.loads(host.programs_file.read_text()) == {"programs": []}
+
+
+def test_the_capture_server_runs_from_the_engines_own_install(
+    tmp_path: Path, capture_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stale `vcam` earlier on PATH (an old global install) is never launched."""
+    stale = tmp_path / "bin"
+    stale.mkdir()
+    called = tmp_path / "stale-vcam-called"
+    fake = stale / "vcam"
+    fake.write_text(f"#!/bin/sh\ntouch {called}\necho 'No such command' >&2\nexit 2\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{stale}{os.pathsep}{os.environ.get('PATH', '')}")
+    assert shutil.which("vcam") == str(fake)
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    stack = CameraStack(server=ServerSpec(host="127.0.0.1"))
+    runtime = Supervisor(stack, None, work_dir=tmp_path / "runtime", allow_empty=True)
+    host = runtime._capture_host(port)
+    spec = {"name": "lobby/cam", "source": str(capture_file), "routes": [{"path": "lobby/main"}]}
+    try:
+        host.put("lobby/cam", spec)
+        host.wait_applied({"lobby/cam"}, timeout=20, stop=threading.Event())
+        assert not called.exists(), "the supervisor ran the vcam found on PATH"
+        assert host.status("lobby/cam") == {
+            "status": "running",
+            "spec": spec_hash(spec),
+            "readers": 0,
+            "late_packets": 0,
+        }
+    finally:
+        host.process.stop()
 
 
 # -- API views -------------------------------------------------------------------
