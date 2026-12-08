@@ -1005,8 +1005,8 @@ feature whose capability is missing; they do not probe for `404`.
 
 Capabilities are offered from 0.8.0, the first release with `/api/v2`, except
 the reserved ones and these: `camera-credentials` and `capture-cameras` come
-in 0.9.0, `asset-roots`, `ingest-feeds` and `network-inputs` in the release
-after it. A feature
+in 0.9.0, `asset-roots`, `ingest-feeds` and `network-inputs` in 0.10.0.
+A feature
 added later comes with a new capability; a client hides it on engines that do
 not list it.
 
@@ -1074,8 +1074,8 @@ feature is in parentheses.
   sensor source next to files and live URLs, with an exact stream on a shared
   capture port and derived streams on the camera's port.
 - **Device cameras and encoder detection** (`device-cameras`, `encoders`),
-  proposed in [Device cameras](device-cameras.md) for the release after
-  capture cameras: a camera attached to the engine's host becomes a sensor
+  proposed in [Device cameras](device-cameras.md) for a release after
+  0.10.0: a camera attached to the engine's host becomes a sensor
   source, and the engine detects the encoders its ffmpeg can use, hardware
   ones included.
 - **Destinations** (`destinations`), proposed in

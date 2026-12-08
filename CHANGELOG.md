@@ -27,6 +27,8 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-09
+
 ### Added
 
 - **Media roots through the API (capability `asset-roots`).**
@@ -65,6 +67,12 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   makes a camera with one stream per rendition. Finding cameras with ONVIF
   is not part of this. See
   [Saved inputs](docs/camera-model.md#saved-inputs).
+
+### Fixed
+
+- A capture camera whose capture server cannot serve its capture is logged
+  as `capture failed:` with the server's reason, no longer as `ready at`
+  its URL.
 
 ## [0.9.0] - 2026-12-08
 
@@ -534,7 +542,8 @@ separate qualification; these results are not a universal synchronization SLA.
 ---
 
 <!-- version diff links ────────────────────────────────────────────────────── -->
-[Unreleased]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.6.0...v0.7.0
