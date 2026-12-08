@@ -18,7 +18,7 @@ It attaches like the other inputs:
 | --- | --- | --- | --- |
 | Video file | `media/gate.mp4` | `file` | The file, looped |
 | Live URL | `rtsp://…`, `udp://…` | `live` | An upstream device, relayed |
-| Network capture | `media/lobby.pcap` | `capture` | A recorded camera, replayed ([proposed](capture-cameras.md)) |
+| Network capture | `media/lobby.pcap` | `capture` | A recorded camera, replayed ([capture cameras](capture-cameras.md)) |
 | Local device | `device://…` | `device` | A camera attached to the engine's host |
 
 The name is `device`, not "capture": in vcam a capture is a network capture.
