@@ -65,9 +65,10 @@ from .control_v2 import (
     validation_errors,
 )
 from .errors import ConfigError, SupervisorError, VcamError
+from .ingest import ManifestError, ingest_view, manifest_cameras, published_feeds
 from .mediamtx import MediaMTXAPIError, MediaMTXClient
 from .model_v2 import CameraV2, NotServableError, SceneSpec, StackV2, migrate_v1, to_v1
-from .models import CameraSpec, CameraStack, ControlSpec
+from .models import CameraSpec, CameraStack, ControlSpec, IngestSpec
 from .reconcile import (
     AdmissionFailed,
     CameraKey,
@@ -551,6 +552,51 @@ class _PathReadiness:
         self.pool.shutdown(wait=True, cancel_futures=True)
 
 
+class _IngestPaths:
+    """The ingest listener's path list, read off the monitor thread.
+
+    One read at a time, on a worker. A read that fails keeps what the last one
+    found; a stopped or replaced ingest server has no publishers.
+    """
+
+    RETRY_S = 0.5
+    """How long the listener is left alone after it answered, or failed to."""
+
+    def __init__(self) -> None:
+        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vcam-ingest-paths")
+        self.target: _Listener | None = None
+        self.pending: Future[dict[str, dict[str, Any]] | None] | None = None
+        self.answered = -math.inf
+        self.paths: dict[str, dict[str, Any]] = {}
+
+    @staticmethod
+    def _read(url: str) -> dict[str, dict[str, Any]] | None:
+        try:
+            return MediaMTXClient(url, timeout=1.0).list_paths()
+        except MediaMTXAPIError:
+            return None
+
+    def sample(self, target: _Listener | None) -> dict[str, dict[str, Any]]:
+        """The paths of the ingest server ``target``; none without a running one."""
+        now = time.monotonic()
+        if target != self.target:
+            # Whatever is still being read is of another server.
+            if self.pending is not None:
+                self.pending.cancel()
+            self.target, self.pending, self.paths, self.answered = target, None, {}, -math.inf
+        if self.pending is not None and self.pending.done():
+            found = None if self.pending.cancelled() else self.pending.result()
+            self.pending, self.answered = None, now
+            if found is not None:
+                self.paths = found
+        if target is not None and self.pending is None and now - self.answered >= self.RETRY_S:
+            self.pending = self.pool.submit(self._read, target[0])
+        return self.paths
+
+    def close(self) -> None:
+        self.pool.shutdown(wait=True, cancel_futures=True)
+
+
 # -- the controller -------------------------------------------------------------
 
 
@@ -618,6 +664,8 @@ class Controller:
         self._launch_declared = declared or self.target_stack
         self._snapshot: dict[str, Any] = {}
         self._readiness = _PathReadiness()
+        self._ingest_paths = _IngestPaths()
+        self._feeds: dict[str, dict[str, Any]] = {}
         self._states: dict[str, str] = {}
         self._engine_state = supervisor.engine_state
         self._ownership: contextlib.AbstractContextManager[None] | None = None
@@ -667,6 +715,7 @@ class Controller:
 
     def withdraw_discovery(self) -> None:
         self._readiness.close()
+        self._ingest_paths.close()
         if self._ownership is None:
             return
         try:
@@ -701,8 +750,23 @@ class Controller:
                     tuple(generations[instance.rtsp_port]),
                 )
                 for instance, server in zip(supervisor.instances, supervisor.servers, strict=True)
-                if server.running
+                # The ingest serves no camera: its paths are the simulator's feeds.
+                if server.running and not instance.ingest
             }
+        )
+        feeds = published_feeds(
+            self._ingest_paths.sample(
+                next(
+                    (
+                        (instance.api_url, server.pid)
+                        for instance, server in zip(
+                            supervisor.instances, supervisor.servers, strict=True
+                        )
+                        if instance.ingest and server.running
+                    ),
+                    None,
+                )
+            )
         )
         stack = supervisor.stack
         cameras = []
@@ -820,7 +884,20 @@ class Controller:
         }
         with self._lock:
             self._snapshot = snapshot
+            previous, self._feeds = self._feeds, feeds
         self._emit_changes(snapshot)
+        self._emit_feed_changes(previous, feeds)
+
+    def _emit_feed_changes(
+        self, previous: dict[str, dict[str, Any]], feeds: dict[str, dict[str, Any]]
+    ) -> None:
+        """An ``ingest`` event for each feed that starts or stops publishing."""
+        before = {feed_id for feed_id, feed in previous.items() if feed["ready"]}
+        after = {feed_id for feed_id, feed in feeds.items() if feed["ready"]}
+        for feed_id in sorted(after - before):
+            self.events_v2.publish("ingest", {"id": feed_id, "ready": True})
+        for feed_id in sorted(before - after):
+            self.events_v2.publish("ingest", {"id": feed_id, "ready": False})
 
     def _emit_changes(self, snapshot: dict[str, Any]) -> None:
         if snapshot["engine"] != self._engine_state:
@@ -2078,6 +2155,73 @@ class Controller:
                 control["media_roots"] = roots
 
         return self._edit_v2("v2.assets.roots", {"roots": roots}, edit, **options)
+
+    def ingest_v2(self, host: str | None = None) -> dict[str, Any]:
+        """The ingest and its feeds (capability ``ingest-feeds``).
+
+        ``host`` is the address the caller reaches the engine at, shown in the
+        publish address of an ingest that listens on every interface.
+        """
+        with self._lock:
+            feeds = self._feeds
+        return ingest_view(self.target_stack.ingest, feeds, self._declared_v2(), host)
+
+    def ingest_manifest_v2(self, body: Any) -> dict[str, Any]:
+        """The cameras a simulator manifest describes; creates nothing."""
+        try:
+            return {"cameras": manifest_cameras(body, self.target_stack.ingest)}
+        except ManifestError as exc:
+            raise _invalid(
+                [{**error, "message": redact_text(error["message"])} for error in exc.errors]
+            ) from exc
+
+    def put_ingest_v2(self, body: dict[str, Any], **options: Any) -> dict[str, Any]:
+        """Turn the ingest on, or change its address, port or password.
+
+        A field left out keeps its value, so a client that never reads the
+        password can change the port. The engine restarts to apply it, which
+        the plan says.
+        """
+        fields = ("host", "rtsp_port", "password")
+        unknown = sorted(set(body) - set(fields))
+        if unknown:
+            raise _invalid(
+                [
+                    {"path": key, "code": "extra_forbidden", "message": "unknown field"}
+                    for key in unknown
+                ]
+            )
+        current = self.target_stack.ingest
+        values = {**(current.model_dump() if current is not None else {}), **body}
+        try:
+            ingest = IngestSpec.model_validate(values)
+        except ValidationError as exc:
+            raise _invalid(validation_errors(exc)) from exc
+        defaults = IngestSpec()
+
+        def edit(data: CommentedMap, _current: StackV2) -> None:
+            node = data.get("ingest")
+            if node is None:
+                node = CommentedMap()
+                # After the settings that lead a document, before its cameras.
+                leading = sum(1 for key in data if key in ("version", "server", "control"))
+                data.insert(leading, "ingest", node)
+            if not isinstance(node, CommentedMap):
+                raise ConfigMigrationRequired("write ingest as a mapping before editing")
+            for name in fields:
+                value = getattr(ingest, name)
+                if name in node or value != getattr(defaults, name):
+                    node[name] = value
+
+        return self._edit_v2("v2.ingest.put", body, edit, **options)
+
+    def delete_ingest_v2(self, **options: Any) -> dict[str, Any]:
+        """Turn the ingest off. Cameras that read its feeds wait for their source."""
+
+        def edit(data: CommentedMap, _current: StackV2) -> None:
+            data.pop("ingest", None)
+
+        return self._edit_v2("v2.ingest.delete", {}, edit, **options)
 
     def camera_action_v2(
         self, camera_id: str, action: str, *, idempotency_key: str | None

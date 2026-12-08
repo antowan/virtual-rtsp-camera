@@ -445,6 +445,74 @@ class ControlClientV2:
             idempotency_key,
         )
 
+    # -- simulator ingest -------------------------------------------------------------
+
+    def ingest(self, host: str | None = None) -> dict[str, Any]:
+        """The ingest and the simulator feeds publishing to it (capability ``ingest-feeds``).
+
+        ``host`` is the address the simulator reaches the engine at; it is shown
+        in ``publish_url`` when the ingest listens on every interface.
+        """
+        return _object(self.http.request("GET", _path("ingest", host=host)), "ingest")
+
+    def ingest_manifest(self, data: dict[str, Any]) -> list[dict[str, Any]]:
+        """The cameras a simulator manifest (``sim-streams.json``) describes; creates nothing."""
+        return _list(self.http.request("POST", "ingest/manifest", data), "cameras")
+
+    def put_ingest(
+        self,
+        *,
+        host: str | None = None,
+        rtsp_port: int | None = None,
+        password: str | None = None,
+        revision: str | None = None,
+        dry_run: bool = False,
+        allow_disruption: bool = False,
+        wait: bool = True,
+        timeout: float = 120,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Turn the ingest on or change it; a setting left out keeps its value.
+
+        The engine restarts to apply it: pass ``dry_run`` for the plan, then
+        ``allow_disruption``.
+        """
+        settings = {"host": host, "rtsp_port": rtsp_port, "password": password}
+        return self._change(
+            "PUT",
+            "ingest",
+            {key: value for key, value in settings.items() if value is not None},
+            revision,
+            dry_run,
+            allow_disruption,
+            wait,
+            timeout,
+            idempotency_key,
+        )
+
+    def delete_ingest(
+        self,
+        *,
+        revision: str | None = None,
+        dry_run: bool = False,
+        allow_disruption: bool = False,
+        wait: bool = True,
+        timeout: float = 120,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Turn the ingest off; cameras that read its feeds wait for their source."""
+        return self._change(
+            "DELETE",
+            "ingest",
+            None,
+            revision,
+            dry_run,
+            allow_disruption,
+            wait,
+            timeout,
+            idempotency_key,
+        )
+
     # -- engine and whole-config changes --------------------------------------------
 
     def engine_action(
@@ -526,7 +594,7 @@ class ControlClientV2:
         return _object(self.http.request("GET", path), "logs")
 
     def events(self, last_event_id: str | None = None) -> Iterator[ControlEvent]:
-        """v2 events: ``engine``, ``config``, ``camera``, ``stream``, ``scene``, ``resync``."""
+        """v2 events: engine, config, camera, stream, scene, ingest and resync."""
         return self.http.events(last_event_id)
 
     def doctor(self) -> dict[str, Any]:

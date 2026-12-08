@@ -1,8 +1,8 @@
 # Input catalog (camera model v2)
 
 > **Status: partly implemented.** Setting the media roots through the API
-> (`asset-roots`) is implemented; the rest is proposed
-> (see [Implementation status](#implementation-status)). It adds to the
+> (`asset-roots`) and simulator feeds (`ingest-feeds`) are implemented; the
+> rest is proposed (see [Implementation status](#implementation-status)). It adds to the
 > [camera model v2](camera-model.md) under three new capabilities,
 > `asset-roots`, `ingest-feeds` and `network-inputs`, following its
 > [compatibility rules](camera-model.md#compatibility): new optional fields,
@@ -18,11 +18,18 @@ Implemented:
 - **`asset-roots`.** `PUT /assets/roots`, described in
   [Assets](camera-model.md#assets), and `put_asset_roots()` and `assets()`
   in the Python client.
+- **`ingest-feeds`.** `GET /ingest`, `POST /ingest/manifest`, `PUT /ingest`,
+  `DELETE /ingest` and the `ingest` event, described in
+  [Simulator ingest](camera-model.md#simulator-ingest); `ingest()`,
+  `ingest_manifest()`, `put_ingest()` and `delete_ingest()` in the Python
+  client; and `vcam ingest`. Three points differ from the first proposal
+  and are marked below: the two writes, feeds listed while a camera reads
+  them, and the address a manifest camera reads.
 
 Not yet:
 
-- **`ingest-feeds`** and **`network-inputs`**, and the CLI commands listed
-  under [Python client and CLI](#python-client-and-cli).
+- **`network-inputs`**, and its CLI commands listed under
+  [Python client and CLI](#python-client-and-cli).
 - **Console and desktop app.** They live in the console repository and
   follow each engine release.
 
@@ -166,6 +173,12 @@ camera sensor source      rtsp://127.0.0.1:8654/sim/<camera-id>             rela
   already reads for its own cameras (`MediaMTXClient.list_paths`). `source` is
   the value to put in a sensor. The password is never returned. Without an
   `ingest` section the answer is `{"enabled": false, "feeds": []}`.
+  - *As implemented:* a feed that a camera reads is listed even while it
+    does not publish, with `ready: false`, so a client can show which feed
+    a waiting camera is waiting for.
+  - *As implemented:* an ingest that listens on every interface has no
+    address of its own. `GET /ingest?host=` takes the address the simulator
+    reaches the engine at, as `GET /urls` does, and uses it in `publish_url`.
 - **Resolution and frame rate** of a feed come from
   `POST /diagnostics/probe` with its `source`, as for any live URL.
 - **Events.** An `ingest` event, `{id, ready}`, says when a feed starts or
@@ -176,12 +189,23 @@ camera sensor source      rtsp://127.0.0.1:8654/sim/<camera-id>             rela
   rate and codec as `video` settings. It creates nothing: the client sends
   the cameras it keeps to `POST /cameras`. It uses the validation of
   `vcam import-sim`.
+  - *As implemented:* the manifest's `ingest_url` is the address the
+    simulator publishes to, which the engine cannot always read (a
+    container name, or the engine's address on the network, where only
+    loopback may read without a password). A camera whose `ingest_url` is
+    `sim/<id>` on this engine's ingest port gets the feed's `source`
+    instead. Other URLs are kept.
 - **A feed that is not publishing** can be used. Its camera is
   `waiting-for-source` and connects when the simulator starts, as a relay
   does today.
 - **Turning the ingest on** is a configuration change (`ingest: {}`). Today
   it restarts every camera, and the plan says so
   (see [Open questions](#open-questions)).
+  - *As implemented:* `PUT /ingest` makes that change, and `DELETE /ingest`
+    undoes it. The first proposal had no write: a client would send a whole
+    configuration document. It cannot, because the document it reads has
+    its passwords redacted. `PUT /ingest?dry_run=true` with `{}` is the
+    plan the console shows before turning the ingest on.
 
 A simulator camera is a live relay: it has no timeline and cannot join a
 scene. The simulator keeps its own cameras in step.
@@ -331,6 +355,7 @@ Paths are relative to `/api/v2`. Writes take `If-Match`, `dry_run` and
 | `asset-roots` | `PUT /assets/roots` | Replace the media roots |
 | `ingest-feeds` | `GET /ingest` | The ingest and the feeds publishing to it |
 | `ingest-feeds` | `POST /ingest/manifest` | Cameras described by a simulator manifest; creates nothing |
+| `ingest-feeds` | `PUT /ingest`, `DELETE /ingest` | Turn the ingest on, change it, or turn it off |
 | `network-inputs` | `GET /inputs`, `GET /inputs/{id}` | Saved inputs, each with `in_use_by` |
 | `network-inputs` | `POST /inputs`, `PUT /inputs/{id}`, `PATCH /inputs/{id}`, `DELETE /inputs/{id}` | Save, replace, change or remove an input |
 | `network-inputs` | `POST /inputs/scan` | Find ONVIF devices on the network or at an address |
@@ -353,7 +378,7 @@ is refused as an invalid source, and the endpoints answer `404`.
 ## Python client and CLI
 
 - **Client.** `assets()`, `put_asset_roots(roots)`, `ingest()`,
-  `ingest_manifest(data)`, `inputs()`, `put_input()`, `delete_input()`,
+  `ingest_manifest(data)`, `put_ingest()`, `delete_ingest()`, `inputs()`, `put_input()`, `delete_input()`,
   `scan_inputs()` and `describe_input()`.
 - **CLI.** `vcam inputs scan`, `vcam inputs describe SERVICE --username …`
   (the password is read from a prompt or an environment variable),
@@ -446,8 +471,9 @@ These changes are in the console repository (`src-tauri/`, `desktop/`).
 - **Stream URLs can change.** A device that gets a new address, or whose
   profiles are edited, keeps its saved input until someone looks it up
   again. The `uuid` lets the console match it after a new scan.
-- **Simulator feeds are listed while they publish.** A feed that never
-  published is known only through the manifest.
+- **Simulator feeds are listed while they publish**, or while a camera
+  reads them. A feed that never published is known only through the
+  manifest.
 - **Asset listings stay per directory**, at most 1000 entries each. The
   console walks at most 60 folders and lists 2000 files; beyond that a path
   is typed.
@@ -495,7 +521,13 @@ To settle before the step it blocks:
   Desktop, Downloads or an external volume.
 - **Step 3.** With the simulator team: that the current Unity build
   publishes to the ingest and writes the manifest as described, and
-  whether it needs another protocol.
+  whether it needs another protocol. *Settled by reading the simulator's
+  source:* it publishes H.264 over RTSP/TCP to
+  `sim/<camera-id>` as user `sim`, only when it is given a stream URL, and
+  writes `sim-streams.json` with schema `eais-sim-streams/1` and an
+  `ingest_url` without credentials. It needs no other protocol today. A
+  camera started after the manifest was written may be missing from it;
+  `GET /ingest` lists it once it publishes.
 - **Step 4.** A spike of the scan and the lookup against two real cameras,
   and the local network prompt of macOS in the signed app, including for
   the relays that exist today.

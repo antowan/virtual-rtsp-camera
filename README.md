@@ -229,6 +229,7 @@ camera. Missing publishers report `waiting-for-source` and reconnect with backof
 Add `ingest: {}` to the YAML to run a separate loopback MediaMTX on port 8654.
 Publishers must use the dedicated user, e.g. `rtsp://sim:@127.0.0.1:8654/sim/anpr-front`;
 the manifest's credential-free URL remains valid for VCAM's local reader.
+`vcam ingest` lists the feeds publishing to a running engine's ingest.
 See [the live-source reference](docs/configuration.md#live-sources-and-simulator-ingest)
 for authentication, timeout and synthetic-publisher verification.
 
