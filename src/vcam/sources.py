@@ -7,8 +7,17 @@ from urllib.parse import urlsplit, urlunsplit
 LIVE_READ_TIMEOUT = 5.0
 
 
+#: File suffixes of network captures, which play as capture cameras.
+CAPTURE_SUFFIXES = frozenset({".pcap", ".pcapng"})
+
+
 def is_live_source(source: Path | str) -> bool:
     return isinstance(source, str) and source.startswith(("rtsp://", "udp://"))
+
+
+def is_capture_source(source: Path | str) -> bool:
+    """A network capture (.pcap, .pcapng), replayed packet for packet."""
+    return isinstance(source, Path) and source.suffix.lower() in CAPTURE_SUFFIXES
 
 
 def parse_source(value: Path | str) -> Path | str:

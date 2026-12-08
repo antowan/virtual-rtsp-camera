@@ -930,10 +930,18 @@ def status(
         # version 2 config a camera can publish several streams.
         enabled = [c for c in v2_cameras if c.get("enabled", True)]
         running = [c for c in enabled if _mapping(c.get("state")).get("status") == "running"]
+        # Counted from the cameras, so the exact streams of capture cameras,
+        # which the capture server serves, count too.
+        streams = [
+            stream
+            for camera in enabled
+            for stream in _mapping(camera.get("state")).get("streams") or []
+            if _mapping(stream).get("status") == "running"
+        ]
         console.print(
             f"cameras   {len(running)} running of {len(enabled)} enabled "
             f"({len(v2_cameras)} declared), "
-            f"{counts.get('running', 0)} streams running, "
+            f"{len(streams)} streams running, "
             f"{counts.get('replays', 0)} replays"
         )
     for server in data.get("servers") or []:

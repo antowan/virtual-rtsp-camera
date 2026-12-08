@@ -1616,6 +1616,38 @@ def replay(
         server.shutdown()
 
 
+@app.command("capture-server", hidden=True)
+def capture_server(
+    programs: Annotated[
+        Path, typer.Option("--programs", help="JSON file describing the programs to serve.")
+    ],
+    status: Annotated[
+        Path | None, typer.Option("--status", help="Where to write each program's state.")
+    ] = None,
+    host: HostOption = None,
+    port: Annotated[int, typer.Option("--port", "-p", help="RTSP port to listen on.")] = 8600,
+    verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Verbose logging.")] = False,
+) -> None:
+    """Serve the exact streams of every capture camera (spawned by vcam run)."""
+    _setup_logging(verbose)
+
+    import signal
+    import threading
+
+    from .capture_server import CaptureServer
+    from .rtsp_replay import ReplayServer
+
+    try:
+        server = ReplayServer(host=host or "0.0.0.0", port=port)
+    except OSError as exc:
+        raise _fail(f"could not bind RTSP port {port}: {exc}") from exc
+    stop = threading.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: stop.set())
+    console.print(f"capture server on rtsp://{host or '0.0.0.0'}:{server.port}")
+    CaptureServer(server, programs.expanduser(), status.expanduser() if status else None).run(stop)
+
+
 @app.command()
 def probe(
     source: Annotated[str, typer.Argument(help="Video file or live URL to inspect.")],
