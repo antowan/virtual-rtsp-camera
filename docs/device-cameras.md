@@ -5,8 +5,8 @@
 > and `device-cameras`, following its
 > [compatibility rules](camera-model.md#compatibility): a new `kind` value,
 > new optional fields, new endpoints, no change to existing behaviour.
-> Target: the release after [capture cameras](capture-cameras.md) (0.9.0),
-> which reworks the same source step in the console.
+> Target: a release after 0.10.0. [Capture cameras](capture-cameras.md)
+> (0.9.0) rework the same source step in the console.
 
 ## Goal
 

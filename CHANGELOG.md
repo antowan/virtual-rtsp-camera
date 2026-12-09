@@ -27,6 +27,8 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-09
+
 ### Added
 
 - **Media roots through the API (capability `asset-roots`).**
@@ -62,8 +64,7 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   gains `inputs()`, `input()`, `create_input()`, `replace_input()`,
   `patch_input()` and `delete_input()`, and the CLI gains
   `vcam inputs list`, `add` and `remove`; `vcam camera add input://ID`
-  makes a camera with one stream per rendition. Finding cameras with ONVIF
-  is not part of this. See
+  makes a camera with one stream per rendition. See
   [Saved inputs](docs/camera-model.md#saved-inputs).
 - **ONVIF discovery (capability `onvif-discovery`).**
   `POST /api/v2/inputs/scan` sends one WS-Discovery probe, on request only,
@@ -86,6 +87,9 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A capture camera whose capture server cannot serve its capture is logged
+  as `capture failed:` with the server's reason, no longer as `ready at`
+  its URL.
 - The engine starts its capture server and replays with the vcam it runs
   from, not the first `vcam` on `PATH`. With an older global vcam in
   `~/.local/bin`, an engine run from a venv or a worktree failed with
@@ -561,7 +565,8 @@ separate qualification; these results are not a universal synchronization SLA.
 ---
 
 <!-- version diff links ────────────────────────────────────────────────────── -->
-[Unreleased]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.6.0...v0.7.0
