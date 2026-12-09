@@ -16,6 +16,8 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+from vcam.onvif_client import parse_xml
+
 SOAP = "http://www.w3.org/2003/05/soap-envelope"
 WSSE = "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd"
 WSU = "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd"
@@ -152,7 +154,8 @@ class FakeCamera:
     def answer(self, path: str, body: bytes, headers: Any) -> tuple[int, bytes, dict[str, str]]:
         if self.raw is not None:
             return 200, self.raw, {}
-        root = ET.fromstring(body)
+        # The fake reads requests as the client reads answers: no DTDs, so no entities.
+        root = parse_xml(body)
         request = root.find(f"{{{SOAP}}}Body")
         assert request is not None and len(request)
         action = request[0].tag.rpartition("}")[2]
