@@ -11,6 +11,12 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request cancels its older run, so a superseded run does
+# not hold macOS runners. Runs on main finish: they push the Docker image.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   lint:
     name: lint
@@ -42,9 +48,20 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
+      # Ubuntu runs every supported Python. macOS arm64 runners are scarce
+      # (an account runs few macOS jobs at once, and queued jobs are dropped
+      # with "not acquired by Runner"), so macOS runs three: the oldest, the
+      # one VCam Studio freezes its engine with, and the newest.
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
         python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+        include:
+          - os: macos-latest
+            python-version: "3.11"
+          - os: macos-latest
+            python-version: "3.12"
+          - os: macos-latest
+            python-version: "3.15"
 
     steps:
       - uses: actions/checkout@v7
