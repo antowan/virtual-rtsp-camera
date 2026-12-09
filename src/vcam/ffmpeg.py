@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
+from . import encoders
+from .encoders import scale_bitrate
 from .models import (
     RTSP_PASSTHROUGH_CODECS,
     CameraSpec,
@@ -13,8 +15,6 @@ from .models import (
 )
 from .probe import MediaInfo
 from .sources import live_input_options
-
-SOFTWARE_ENCODERS = frozenset({"libx264", "libx265"})
 
 #: What `degraded` falls back to when the camera sets no bitrate/GOP of its own:
 #: a bandwidth-starved feed with visible blocking and rare keyframes.
@@ -233,17 +233,13 @@ def _seek_options(camera: CameraSpec) -> list[str]:
 
 
 def _encoder_options(camera: CameraSpec) -> list[str]:
-    encoder = camera.video.ffmpeg_encoder
-    cmd = ["-c:v", encoder]
-    if encoder in SOFTWARE_ENCODERS:
-        cmd += ["-preset", camera.video.preset, "-tune", "zerolatency"]
-    bitrate = _effective_bitrate(camera)
-    if bitrate:
-        cmd += ["-b:v", bitrate, "-maxrate", bitrate, "-bufsize", _double_bitrate(bitrate)]
-    gop = _effective_gop(camera)
-    if gop:
-        gop_value = str(gop)
-        cmd += ["-g", gop_value, "-keyint_min", gop_value, "-sc_threshold", "0"]
+    encoder = encoders.resolve(camera.video, on_clock=camera.sync_group is not None)
+    cmd = encoders.encoder_args(
+        encoder,
+        preset=camera.video.preset,
+        bitrate=_effective_bitrate(camera),
+        gop=_effective_gop(camera),
+    )
     return [*cmd, "-pix_fmt", "yuv420p"]
 
 
@@ -304,16 +300,7 @@ def _effective_gop(camera: CameraSpec) -> int | None:
 
 def _double_bitrate(bitrate: str) -> str:
     """Buffer size = 2x target bitrate, preserving the k/M suffix."""
-    suffix = ""
-    value = bitrate
-    if bitrate and bitrate[-1] in "kKmM":
-        suffix = bitrate[-1]
-        value = bitrate[:-1]
-    try:
-        doubled = float(value) * 2
-    except ValueError:
-        return bitrate
-    return f"{_format_number(doubled)}{suffix}"
+    return scale_bitrate(bitrate, 2)
 
 
 def _format_number(value: float) -> str:

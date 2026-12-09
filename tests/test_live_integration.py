@@ -1533,6 +1533,73 @@ def test_sync_transcode_renders_streams_on_the_camera_clock(
     assert not errors, errors
 
 
+ENCODER_AUTO_CONFIG = """\
+version: 2
+server: {{host: 127.0.0.1, rtsp_port: {rtsp}, api_port: {api}, rtp_port: {rtp}}}
+cameras:
+  - id: desk
+    sensors: [{{id: cam, source: clip.mp4}}]
+    streams:
+      - {{name: main, sensor: cam, mode: transcode, video: {{encoder: auto, bitrate: 1M}}}}
+      - {{name: sub, sensor: cam, mode: transcode, video: {{resolution: 160x120, bitrate: 300k}}}}
+"""
+
+
+def test_encoder_auto_publishes_with_the_detected_encoder(tmp_path: Path) -> None:
+    """Device cameras step 1: detection on the host, and `auto` on a transcoded stream."""
+    import random
+
+    from vcam import encoders
+    from vcam.config import parse_stack_text
+    from vcam.models import VideoCodec
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.fail("ffmpeg and ffprobe are required for VCAM_LIVE_TESTS=1")
+    detection = encoders.configure("ffmpeg").refresh()
+    assert detection.usable("libx264") is True
+    if platform.system() == "Darwin":
+        assert detection.usable("h264_videotoolbox") is True
+    expected = detection.auto(VideoCodec.H264)
+    binary = resolve_binary(allow_download=False)
+    subprocess.run(
+        ["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25",
+         "-t", "4", "-pix_fmt", "yuv420p", "-c:v", "mpeg4", str(tmp_path / "clip.mp4")],
+        check=True, timeout=60,
+    )  # fmt: skip
+    rtsp, api = _free_port(), _free_port()
+    text = ENCODER_AUTO_CONFIG.format(rtsp=rtsp, api=api, rtp=random.randrange(20000, 40000, 8))
+    stack = parse_stack_text(text, tmp_path / "cameras.yaml")
+    supervisor = Supervisor(stack, binary, work_dir=tmp_path / "work", verify=False)
+    errors: list[Exception] = []
+
+    def serve() -> None:
+        try:
+            supervisor.run()
+        except Exception as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=serve, name="vcam-encoder-auto-test")
+    try:
+        thread.start()
+
+        def width(path: str) -> int | None:
+            try:
+                return int(stream_format(f"rtsp://127.0.0.1:{rtsp}/{path}")["width"])
+            except subprocess.CalledProcessError:
+                return None
+
+        wait_until(lambda: width("desk/main") == 320, timeout=45)
+        assert width("desk/sub") == 160
+        health = {entry["name"]: entry for entry in supervisor.health_snapshot()["cameras"]}
+        assert health["desk/main"]["encoder"] == expected
+        assert health["desk/sub"]["encoder"] == "libx264"
+    finally:
+        supervisor._stop.set()
+        thread.join(timeout=20)
+    assert not thread.is_alive()
+    assert not errors, errors
+
+
 CREDENTIALS_CONFIG = """\
 version: 2
 server: {{host: 127.0.0.1, rtsp_port: {rtsp}, api_port: {api}, rtp_port: {rtp}}}

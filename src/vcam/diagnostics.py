@@ -7,7 +7,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from . import binaries
+from . import binaries, encoders
 from .errors import BinaryError, PcapError, ProbeError
 from .ffmpeg import resolve_mode
 from .models import CameraSpec
@@ -30,7 +30,9 @@ def doctor(ffmpeg: str, ffprobe: str, mediamtx_binary: Path | None) -> dict[str,
         pcap: str | None = backend_version()
     except PcapError:
         pcap = None
-    return {"ok": all(tools.values()), "tools": tools, "pcap_backend": pcap}
+    # Detection runs again: a driver or ffmpeg may have changed since it last ran.
+    detected = encoders.configure(ffmpeg).refresh().to_dict() if tools["ffmpeg"] else None
+    return {"ok": all(tools.values()), "tools": tools, "pcap_backend": pcap, "encoders": detected}
 
 
 def media_probe(camera: CameraSpec, base_dir: Path, ffprobe: str) -> dict[str, Any]:

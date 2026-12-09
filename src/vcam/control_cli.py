@@ -787,8 +787,28 @@ def doctor_remote(remote: Remote, as_json: bool) -> None:
             console.print(f"[green]OK[/]   pcap backend: {escape(str(pcap))}")
         else:
             console.print("[yellow]WARN[/] pcap backend: not available on the engine")
+        print_encoders(report.get("encoders"))
     if not report["ok"]:
         raise typer.Exit(1)
+
+
+def print_encoders(report: Any) -> None:
+    """The tested encoders and what `encoder: auto` picks; never a failure of the check."""
+    if not isinstance(report, dict) or not isinstance(report.get("encoders"), list):
+        return
+    for entry in report["encoders"]:
+        if not isinstance(entry, dict):
+            continue
+        name = escape(str(entry.get("name")))
+        kind = "hardware" if entry.get("hardware") else "software"
+        if entry.get("usable"):
+            console.print(f"[green]OK[/]   encoder {name} ({kind})")
+        else:
+            console.print(f"[dim]--   encoder {name} ({kind}): not usable[/]")
+    auto = report.get("auto")
+    if isinstance(auto, dict):
+        picks = ", ".join(f"{escape(str(c))} → {escape(str(e))}" for c, e in auto.items())
+        console.print(f"[dim]encoder auto: {picks}[/]")
 
 
 # ---------------------------------------------------------------------------
