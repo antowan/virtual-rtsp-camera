@@ -162,7 +162,10 @@ off, and an `ingest` event says when a feed starts or stops. See
 `network-inputs`, `/inputs` saves network cameras by name, with their
 password, and a sensor reads one with `source: input://<id>`; an `input`
 event follows each change. See
-[Saved inputs](camera-model.md#saved-inputs). v2 events (`camera`, `stream`, `scene`, plus `engine`
+[Saved inputs](camera-model.md#saved-inputs). With capability
+`onvif-discovery`, `POST /inputs/scan` finds ONVIF cameras and
+`POST /inputs/describe` reads one's stream URLs; see
+[ONVIF discovery](camera-model.md#onvif-discovery). v2 events (`camera`, `stream`, `scene`, plus `engine`
 and `config`) name cameras by ID and have their own cursors; a v1
 `Last-Event-ID` returns `409 event_cursor_wrong_instance`.
 

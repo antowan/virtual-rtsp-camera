@@ -1872,6 +1872,144 @@ def inputs_remove(
     _report_change(remote, result, f"removed input {input_id}", dry_run=dry_run, as_json=as_json)
 
 
+def print_devices(devices: list[dict[str, Any]]) -> None:
+    if not devices:
+        console.print(
+            "No ONVIF device answered. Cameras on another network, or behind a Docker "
+            "bridge, are found with --address HOST."
+        )
+        return
+    table = Table(title="ONVIF devices", title_justify="left")
+    for column in ("name", "hardware", "address", "service", "saved as"):
+        table.add_column(column, overflow="fold")
+    for device in devices:
+        table.add_row(
+            _cell(device.get("name")),
+            _cell(device.get("hardware")),
+            _cell(device.get("address")),
+            _cell(device.get("service")),
+            _cell(device.get("input")),
+        )
+    console.print(table)
+
+
+def print_description(found: dict[str, Any]) -> None:
+    device = _mapping(found.get("device"))
+    identity = " ".join(str(device[k]) for k in ("manufacturer", "model") if device.get(k))
+    serial = f" (serial {device['serial']})" if device.get("serial") else ""
+    console.print(f"{identity or 'Unknown device'}{serial}")
+    table = Table(title="Profiles", title_justify="left")
+    for column in ("profile", "codec", "resolution", "fps", "url"):
+        table.add_column(column, overflow="fold")
+    for profile in _rows(found.get("profiles")):
+        table.add_row(
+            _cell(profile.get("name") or profile.get("token")),
+            _cell(profile.get("codec")),
+            _cell(profile.get("resolution")),
+            _cell(profile.get("fps")),
+            _cell(profile.get("url")),
+        )
+    console.print(table)
+
+
+@inputs_app.command("scan")
+def inputs_scan(
+    timeout: Annotated[
+        float, typer.Option("--timeout", "-t", min=1, max=10, help="Seconds to wait for answers.")
+    ] = 3,
+    address: Annotated[
+        str | None,
+        typer.Option(
+            "--address",
+            "-a",
+            help="Probe this host only, for a camera that multicast does not reach.",
+        ),
+    ] = None,
+    config: ConfigOption = None,
+    endpoint: EndpointOption = None,
+    token_file: TokenFileOption = None,
+    ca_file: CaFileOption = None,
+    as_json: JsonOption = False,
+) -> None:
+    """Find ONVIF cameras on the engine's network with one WS-Discovery probe."""
+    v2 = connect(config, endpoint, token_file, ca_file).require_v2("`vcam inputs`")
+    with _handled():
+        v2.require("onvif-discovery")
+        devices = v2.scan_inputs(timeout=timeout, address=address)
+    _emit({"devices": devices}) if as_json else print_devices(devices)
+
+
+@inputs_app.command("describe")
+def inputs_describe(
+    service: Annotated[
+        str | None,
+        typer.Argument(
+            metavar="[SERVICE]", help="Device service URL, as `vcam inputs scan` shows it."
+        ),
+    ] = None,
+    input_id: Annotated[
+        str | None,
+        typer.Option("--input", "-i", help="Describe a saved input with its stored password."),
+    ] = None,
+    username: Annotated[
+        str | None,
+        typer.Option(
+            "--username",
+            "-u",
+            help=(
+                f"User of the device. The password is read from {INPUT_PASSWORD_ENV}, or asked for."
+            ),
+        ),
+    ] = None,
+    save: Annotated[
+        str | None,
+        typer.Option(
+            "--save",
+            metavar="ID",
+            help="Save the device as an input with this ID: the largest profile as its URL, "
+            "the others as renditions, and these credentials.",
+        ),
+    ] = None,
+    dry_run: DryRunOption = False,
+    config: ConfigOption = None,
+    endpoint: EndpointOption = None,
+    token_file: TokenFileOption = None,
+    ca_file: CaFileOption = None,
+    wait: WaitOption = True,
+    as_json: JsonOption = False,
+) -> None:
+    """Read a device's stream URLs over ONVIF, and optionally save it as an input."""
+    if (service is None) == (input_id is None):
+        raise _fail("give a SERVICE URL or --input ID", 2)
+    if input_id is not None and (username or save):
+        raise _fail("--input uses the stored credentials and is already saved", 2)
+    remote = connect(config, endpoint, token_file, ca_file)
+    v2 = remote.require_v2("`vcam inputs`")
+    password = None
+    if username:
+        password = os.environ.get(INPUT_PASSWORD_ENV) or typer.prompt(
+            f"Password of {username}", hide_input=True
+        )
+    with _handled():
+        v2.require("onvif-discovery")
+        found = v2.describe_input(service, username=username, password=password, input_id=input_id)
+    if save is None:
+        _emit(found) if as_json else print_description(found)
+        return
+    draft = found.get("input")
+    if not isinstance(draft, dict):
+        raise _fail("the device has no RTSP profile to save")
+    saved = {"id": save, **{k: v for k, v in draft.items() if v not in (None, [])}}
+    if username:
+        saved["auth"] = {"username": username, "password": password}
+    if not as_json:
+        print_description(found)
+    with _handled():
+        v2.require("network-inputs")
+        result = v2.create_input(saved, revision=v2.seen_revision, dry_run=dry_run, wait=wait)
+    _report_change(remote, result, f"saved input {save}", dry_run=dry_run, as_json=as_json)
+
+
 def register(app: typer.Typer) -> None:
     app.command("status")(status)
     app.command("events")(events)

@@ -899,3 +899,51 @@ def test_resending_a_camera_change_with_its_key_returns_the_first_operation(
     again = client.patch_camera("gate", {"name": "Gate"}, idempotency_key="edit-1")
     assert again["id"] == first["id"]
     assert _yaml(engine).count("name: Gate") == 1
+
+
+def test_client_and_cli_find_describe_and_save_an_onvif_camera(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from onvif_fake import FakeCamera
+    from vcam import discovery
+
+    camera = FakeCamera().start()
+    try:
+        client = engine.client()
+        client.require("onvif-discovery")
+        found = discovery.Found("cam-1", "AXIS P1375", "P1375", "127.0.0.1", camera.service)
+        monkeypatch.setattr(discovery, "scan", lambda timeout, address: [found])
+        assert client.scan_inputs(address="127.0.0.1") == [{**found.as_dict(), "input": None}]
+        scanned = engine.cli("inputs", "scan")
+        assert scanned.exit_code == 0 and "AXIS P1375" in scanned.output, scanned.output
+        assert json.loads(engine.cli("inputs", "scan", "--json").output)["devices"][0]["uuid"] == (
+            "cam-1"
+        )
+
+        described = client.describe_input(
+            camera.service, username="admin", password=camera.password, uuid="cam-1"
+        )
+        assert described["input"]["onvif"] == {"service": camera.service, "uuid": "cam-1"}
+        with pytest.raises(ValueError):
+            client.describe_input()
+
+        monkeypatch.setenv("VCAM_INPUT_PASSWORD", camera.password)
+        saved = engine.cli(
+            "inputs", "describe", camera.service, "--username", "admin", "--save", "north-gate"
+        )
+        assert saved.exit_code == 0, saved.output
+        assert "2560x1440" in saved.output and camera.password not in saved.output
+        stored = client.input("north-gate")
+        assert stored["url"] == described["input"]["url"]
+        assert [r["name"] for r in stored["renditions"]] == ["main", "sub"]
+        assert stored["auth"] == {"username": "admin"} and stored["name"] == "AXIS P1375"
+        assert _document(engine)["inputs"][0]["auth"]["password"] == camera.password
+
+        again = engine.cli("inputs", "describe", "--input", "north-gate", "--json")
+        assert again.exit_code == 0, again.output
+        assert json.loads(again.output)["input"]["id"] == "north-gate"
+        assert engine.cli("inputs", "describe").exit_code == 2
+        refused = engine.cli("inputs", "describe", camera.service)
+        assert refused.exit_code != 0 and "onvif_unauthorized" in refused.output
+    finally:
+        camera.stop()

@@ -115,6 +115,25 @@ class AssetRef(RequestBody):
     path: str = Field(min_length=1, max_length=1024)
 
 
+class ScanRequest(RequestBody):
+    """``/api/v2/inputs/scan``: ONVIF devices on the network, or at one address."""
+
+    timeout: float = Field(default=3.0, ge=1, le=10)
+    address: str | None = Field(
+        default=None, min_length=1, max_length=253, pattern=r"^[A-Za-z0-9_%:][A-Za-z0-9.:_%-]*$"
+    )
+
+
+class DescribeRequest(RequestBody):
+    """``/api/v2/inputs/describe``: a device by its service URL, or a saved input's device."""
+
+    service: str | None = Field(default=None, max_length=2048, pattern=r"^https?://[^\s]+$")
+    username: str | None = Field(default=None, min_length=1, max_length=128)
+    password: str | None = Field(default=None, max_length=256)
+    uuid: str | None = Field(default=None, max_length=128, pattern=r"^[A-Za-z0-9:._-]+$")
+    input: str | None = Field(default=None, pattern=CAMERA_NAME_RE.pattern)
+
+
 class ErrorDetails(BaseModel):
     code: str
     message: str
