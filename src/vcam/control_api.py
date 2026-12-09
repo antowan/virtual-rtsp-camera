@@ -33,7 +33,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.cors import CORSMiddleware
 from starlette.types import Message, Receive, Scope, Send
 
-from . import __version__, assets, diagnostics
+from . import __version__, assets, diagnostics, discovery, onvif_client
 from .control import ControlError, Controller, EventLog
 from .control_models import (
     Action,
@@ -44,6 +44,7 @@ from .control_models import (
     CameraPatch,
     ConfigView,
     Confirmation,
+    DescribeRequest,
     EngineAction,
     EngineStatus,
     ErrorEnvelope,
@@ -55,6 +56,7 @@ from .control_models import (
     ProbeSource,
     ReadyView,
     ReloadRequest,
+    ScanRequest,
     StreamLink,
     StreamLinks,
 )
@@ -639,6 +641,13 @@ def _event_stream(
     )
 
 
+_ONVIF_STATUS = {"onvif_unreachable": 502, "onvif_unauthorized": 422, "onvif_unsupported": 422}
+
+
+def _onvif_error(exc: onvif_client.OnvifError) -> ControlError:
+    return ControlError(_ONVIF_STATUS.get(exc.code, 502), exc.code, exc.message)
+
+
 def _v2_router(controller: Controller) -> APIRouter:
     """Camera model v2 resources, changes and events; see docs/camera-model.md."""
     v2 = APIRouter(responses={"default": {"model": ErrorEnvelope}})
@@ -1117,6 +1126,69 @@ def _v2_router(controller: Controller) -> APIRouter:
             if_match=if_match,
             idempotency_key=idempotency_key,
         )
+
+    scanning = threading.Lock()
+
+    @v2.post("/inputs/scan")
+    def scan_inputs(body: ScanRequest | None = None) -> dict[str, Any]:
+        """ONVIF devices that answer a WS-Discovery probe, on request only."""
+        request = body or ScanRequest()
+        if not scanning.acquire(blocking=False):
+            raise ControlError(429, "scan_busy", "a scan is already running")
+        try:
+            found = discovery.scan(request.timeout, request.address)
+        except discovery.ScanBlocked as exc:
+            raise ControlError(503, "scan_blocked", str(exc)) from None
+        except onvif_client.OnvifError as exc:
+            raise _onvif_error(exc) from None
+        except ValueError as exc:
+            raise ControlError(422, "invalid_request", str(exc)) from None
+        finally:
+            scanning.release()
+        saved = {
+            spec.onvif.uuid: spec.id
+            for spec in controller.v2_views()[0].stack.inputs
+            if spec.onvif is not None and spec.onvif.uuid
+        }
+        return {
+            "devices": [
+                {**device.as_dict(), "input": saved.get(device.uuid) if device.uuid else None}
+                for device in found
+            ]
+        }
+
+    @v2.post("/inputs/describe")
+    def describe_input(body: DescribeRequest) -> dict[str, Any]:
+        """A device's identity, its stream URLs, and a draft of the input to save."""
+        service, uuid_, username, password = body.service, body.uuid, body.username, body.password
+        if (body.input is None) == (service is None):
+            raise ControlError(422, "invalid_request", "give either service or input")
+        if body.input is not None:
+            if username is not None or password is not None or uuid_ is not None:
+                raise ControlError(
+                    422, "invalid_request", "an input is described with its stored credentials"
+                )
+            spec = controller.v2_views()[0].stack.input(body.input)
+            if spec is None:
+                raise ControlError(404, "input_not_found", f"no input {body.input!r}")
+            if spec.onvif is None:
+                raise ControlError(
+                    422, "onvif_unsupported", f"input {body.input!r} has no ONVIF service"
+                )
+            service, uuid_ = spec.onvif.service, spec.onvif.uuid
+            if spec.auth is not None:
+                username, password = spec.auth.username, spec.auth.password
+        elif password is not None and username is None:
+            raise ControlError(422, "invalid_request", "a password needs a username")
+        assert service is not None
+        try:
+            found = onvif_client.describe(service, username, password, uuid=uuid_)
+        except onvif_client.OnvifError as exc:
+            raise _onvif_error(exc) from None
+        if body.input is not None and found["input"] is not None:
+            # The draft refreshes this input: PATCH it to keep the stored password.
+            found["input"] = {"id": body.input, **found["input"]}
+        return found
 
     @v2.delete("/inputs/{input_id}", status_code=202, response_model=OperationResult)
     def delete_input(

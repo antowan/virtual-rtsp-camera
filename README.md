@@ -202,7 +202,9 @@ scenes, replays and media assets. See [Camera model v2](docs/camera-model.md).
 
 A network camera can be saved by name, with its password, and relayed as
 `input://<id>`: `vcam inputs add yard-cam rtsp://192.0.2.20/stream1 -u operator`,
-then `vcam camera add input://yard-cam --name yard`. See
+then `vcam camera add input://yard-cam --name yard`. ONVIF cameras are found
+with `vcam inputs scan` and saved with
+`vcam inputs describe SERVICE -u operator --save yard-cam`. See
 [Saved inputs](docs/configuration.md#saved-inputs).
 
 ### Control cameras while they stream

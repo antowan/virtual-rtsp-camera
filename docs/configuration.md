@@ -378,6 +378,23 @@ uv run vcam inputs remove yard-cam                    # refused while a camera r
 `VCAM_INPUT_PASSWORD`. See [Saved inputs](camera-model.md#saved-inputs) for
 the API.
 
+An ONVIF camera can be found and saved without typing its stream URLs
+(capability `onvif-discovery`):
+
+```bash
+uv run vcam inputs scan                               # one WS-Discovery probe, 3 s
+uv run vcam inputs scan --address 192.0.2.20          # a camera multicast does not reach
+uv run vcam inputs describe http://192.0.2.20/onvif/device_service -u operator
+uv run vcam inputs describe http://192.0.2.20/onvif/device_service -u operator --save yard-cam
+uv run vcam inputs describe --input yard-cam          # again, with the stored password
+```
+
+The scan sends a probe only when asked, on the engine's own network
+segment: in a Docker bridge network it finds nothing, so use
+`--network host` on Linux or `--address`. `--save` keeps the largest
+profile as the input's URL and the others as renditions named after their
+profiles. See [ONVIF discovery](camera-model.md#onvif-discovery).
+
 ## Server binary
 
 Resolution order: `--mediamtx-binary` → `$VCAM_MEDIAMTX_BIN` → `mediamtx` on `PATH` →

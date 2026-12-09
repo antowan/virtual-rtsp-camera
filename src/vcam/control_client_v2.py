@@ -597,6 +597,47 @@ class ControlClientV2:
             idempotency_key,
         )
 
+    def scan_inputs(
+        self, *, timeout: float = 3, address: str | None = None
+    ) -> list[dict[str, Any]]:
+        """ONVIF devices that answer a probe (capability ``onvif-discovery``).
+
+        On the engine's network, or at one ``address``. Each device has
+        ``uuid``, ``name``, ``hardware``, ``address``, ``service`` and the
+        saved ``input`` with the same UUID, if any.
+        """
+        body: dict[str, Any] = {"timeout": timeout}
+        if address is not None:
+            body["address"] = address
+        answer = self.http.request("POST", "inputs/scan", body, timeout=timeout + 10)
+        return _list(answer, "devices")
+
+    def describe_input(
+        self,
+        service: str | None = None,
+        *,
+        username: str | None = None,
+        password: str | None = None,
+        uuid: str | None = None,
+        input_id: str | None = None,
+    ) -> dict[str, Any]:
+        """A device's identity, profiles and stream URLs, and a draft input to save.
+
+        Pass a device ``service`` URL with its credentials, or the ``input_id``
+        of a saved input, which is looked up with its stored credentials.
+        """
+        if (service is None) == (input_id is None):
+            raise ValueError("pass either a service or an input_id")
+        body: dict[str, Any] = {}
+        if input_id is not None:
+            body["input"] = input_id
+        else:
+            body["service"] = service
+            for key, value in (("username", username), ("password", password), ("uuid", uuid)):
+                if value is not None:
+                    body[key] = value
+        return _object(self.http.request("POST", "inputs/describe", body, timeout=30), "describe")
+
     def delete_input(
         self,
         input_id: str,
