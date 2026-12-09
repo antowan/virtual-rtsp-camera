@@ -67,7 +67,39 @@ def test_vcam_command_falls_back_to_module(monkeypatch: pytest.MonkeyPatch) -> N
 
     cmd = svc.vcam_command()
     assert cmd[0] == sys.executable
-    assert cmd[1:] == ["-m", "vcam"]
+    assert cmd[1:] == ["-P", "-m", "vcam"]
+
+
+def test_vcam_command_falls_back_to_a_frozen_engine(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("vcam.service.shutil.which", lambda _: None)
+    monkeypatch.setattr("vcam.service.sys.frozen", True, raising=False)
+    assert svc.vcam_command() == [svc.sys.executable]
+
+
+def test_running_vcam_command_ignores_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The engine's own children run this install, not a `vcam` found on PATH."""
+    monkeypatch.setattr("vcam.service.shutil.which", lambda _: "/usr/local/bin/vcam")
+    assert svc.running_vcam_command() == [svc.sys.executable, "-P", "-m", "vcam"]
+
+
+def test_running_vcam_command_ignores_modules_in_the_working_directory(tmp_path: Path) -> None:
+    """Children inherit the engine's cwd: a `vcam.py` there must not be imported."""
+    (tmp_path / "vcam.py").write_text("raise SystemExit('the vcam.py in the cwd was imported')\n")
+    result = subprocess.run(
+        [*svc.running_vcam_command(), "--version"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "vcam" in result.stdout
+
+
+def test_running_vcam_command_of_a_frozen_engine(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A PyInstaller engine is its own executable: no `-m vcam`."""
+    monkeypatch.setattr("vcam.service.sys.frozen", True, raising=False)
+    assert svc.running_vcam_command() == [svc.sys.executable]
 
 
 # ---------------------------------------------------------------------------

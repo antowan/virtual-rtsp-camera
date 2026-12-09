@@ -53,7 +53,7 @@ from .reconcile import (
     scope,
 )
 from .render import clock_input, needs_render
-from .service import vcam_command
+from .service import running_vcam_command
 from .sources import display_source
 from .synchronized import CopySource, SyncGroup, SyncMember, admit_source
 
@@ -494,7 +494,7 @@ def build_replay_command(
     that shared timeline instead of one copy per reader.
     """
     command = [
-        *vcam_command(),
+        *running_vcam_command(),
         "replay",
         str(replay.source),
         "--path",
@@ -783,7 +783,7 @@ class Supervisor:
         programs_file = self.work_dir / f"capture-{port}.json"
         status_file = self.work_dir / f"capture-{port}.status.json"
         command = [
-            *vcam_command(),
+            *running_vcam_command(),
             "capture-server",
             "--programs",
             str(programs_file),
