@@ -761,17 +761,17 @@ def _run_ntp_sync(ntp_server: str | None) -> None:
     except OSError as exc:
         raise _fail(f"Could not apply NTP offset: {exc}") from exc
 
-    action = "stepped" if abs(offset) > 0.128 else "slewed"
+    # Both paths apply the offset at once; only the syscall differs.
+    syscall = "clock_settime" if abs(offset) > 0.128 else "adjtimex"
     logger.info(
-        "NTP sync to %s: offset %s%+.3f ms applied via %s (RTT %.1f ms)",
+        "NTP sync to %s: offset %+.3f ms applied via %s (RTT %.1f ms)",
         ntp_server,
-        sign,
         offset * 1000,
-        action,
+        syscall,
         rtt * 1000,
     )
     console.print(
-        f"[green]NTP:[/] {sign}{offset * 1000:.3f} ms {action} "
+        f"[green]NTP:[/] {sign}{offset * 1000:.3f} ms applied "
         f"(RTT {rtt * 1000:.1f} ms, server {ntp_server})"
     )
 

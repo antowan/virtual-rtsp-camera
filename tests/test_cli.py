@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import yaml
 from typer.testing import CliRunner
 
-from vcam.cli import app
+from vcam.cli import _run_ntp_sync, app
 from vcam.config import load_stack
 from vcam.control_client import ControlClient
 
@@ -775,3 +777,31 @@ def test_config_group_keeps_control_commands_and_migrate() -> None:
     for command in ("show", "plan", "apply", "reload", "migrate"):
         assert command in result.output
     assert "--replays-to-cameras" in invoke("config", "migrate", "--help").output
+
+
+@pytest.mark.parametrize(
+    ("offset", "shown", "logged"),
+    [
+        (0.0125, "+12.500 ms applied", "offset +12.500 ms applied via adjtimex"),
+        (-0.1, "-100.000 ms applied", "offset -100.000 ms applied via adjtimex"),
+        (0.5, "+500.000 ms applied", "offset +500.000 ms applied via clock_settime"),
+    ],
+)
+def test_ntp_sync_reports_the_offset_as_applied(
+    offset: float, shown: str, logged: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    with (
+        patch("vcam.cli.running_in_container", return_value=True),
+        patch("vcam.cli.measure_offset", return_value=(offset, 0.002)),
+        patch("vcam.cli.has_sys_time_cap", return_value=True),
+        patch("vcam.cli.apply_offset") as apply,
+        patch("vcam.cli.console") as console,
+        caplog.at_level(logging.INFO, logger="vcam"),
+    ):
+        _run_ntp_sync("time.example")
+
+    apply.assert_called_once_with(offset)
+    printed = " ".join(str(call.args[0]) for call in console.print.call_args_list)
+    assert shown in printed
+    assert "slewed" not in printed
+    assert logged in caplog.text
