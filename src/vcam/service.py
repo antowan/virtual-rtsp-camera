@@ -96,7 +96,7 @@ def running_vcam_command() -> list[str]:
     folder ``vcam run`` was started from, and a ``vcam.py`` or ``yaml.py``
     there must not shadow the installed packages.
 
-    A frozen build (the PyInstaller engine bundled in VCam Studio) is its own
+    A frozen build (a PyInstaller engine, as a desktop app bundles) is its own
     executable: ``sys.executable`` is the ``vcam`` binary and takes the CLI's
     arguments directly, so ``-m vcam`` would be wrong there.
     """

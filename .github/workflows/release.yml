@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: true
       # Oldest and newest supported Python, plus 3.12 on macOS: the Python
-      # VCam Studio freezes its engine with.
+      # the frozen macOS engine is built with.
       matrix:
         os: [ubuntu-latest, macos-latest]
         python-version: ["3.11", "3.15"]
