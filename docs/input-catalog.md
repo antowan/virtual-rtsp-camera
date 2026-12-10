@@ -64,8 +64,9 @@ own way, and all of them end as a sensor `source`:
 | Network camera | ONVIF discovery, or an address | `input://north-gate` | Plays as a relay from a typed URL; no discovery |
 | Local device | Listing the cameras of the engine's host | `device://…` | Not supported |
 
-The catalog is what the console shows: one page with every input the engine
-offers, and one source step in the camera editor that picks from it.
+The catalog is what the console shows: one Inputs page with a tab for each
+kind of input the engine offers, and one source step in the camera editor
+that picks from it.
 
 Out of scope:
 
@@ -87,8 +88,8 @@ Out of scope:
   inputs.
 - **One endpoint per kind, each behind a capability.** Files, feeds, network
   cameras and devices are found by different means and fail in different
-  ways. The console merges them into one page and hides a kind whose
-  capability is missing.
+  ways. The console shows them on one page, a tab per kind, and hides a
+  kind whose capability is missing.
 - **Nothing is found in the background.** The engine lists files and feeds
   when asked, scans the network only on a request, and opens a device only
   for a running camera.
@@ -109,6 +110,10 @@ below, before any part of this proposal was implemented.
 | Simulator feed | `ingest` section: a separate MediaMTX the simulator publishes to, and cameras that relay it | `vcam import-sim` reads the simulator's manifest; CLI only, writes a version 1 file | None |
 | Network camera | Relay of `rtsp://` and `udp://` URLs | None | URL typed by hand |
 | Local device | None. Proposed in [Device cameras](device-cameras.md), not implemented | None | None |
+
+*Since then:* the console's Media and Replays pages became one Inputs page,
+with a tab per kind (see [Console](#console-vcam-studio)). The table keeps
+what VCam Studio 0.2.0 had.
 
 Two findings shape the plan:
 
@@ -151,8 +156,9 @@ Nothing to add. [Capture cameras](capture-cameras.md) makes a capture a
 sensor source (capability `capture-cameras`), and `/assets` already lists
 and probes captures. The engine part is on `main` for 0.9.0; its
 [implementation status](capture-cameras.md#implementation-status) lists
-what is still to come. The console part is listed in that document and has
-not started.
+what is still to come. The console part is listed in that document; its
+Inputs page already lists captures, and the legacy replays, in a *Captures*
+tab.
 
 ## Simulator feeds
 
@@ -482,28 +488,46 @@ is refused as an invalid source, and the endpoints answer `404`.
 These changes are in the console repository. Each part is shown only when
 the engine lists its capability.
 
-- **Media page** (`MediaPage.vue`, `useMediaLibrary.ts`) becomes the
-  catalog, with one section per kind: *Video files*, *Captures*, *Network
-  cameras*, *Simulator* and *Local devices*. Each entry says which cameras
-  use it and offers *New camera*.
-- **Video files:** *Add folder* and *Remove folder* in place of the
-  instructions to edit `media_roots` (`AddFootageHelp.vue`).
-- **Captures:** `vcamClient.getAssets` stops leaving them out, as
-  [capture cameras](capture-cameras.md#console-vcam-studio) describes.
-- **Network cameras:** *Find cameras* runs a scan and lists the devices.
-  Choosing one asks for its username and password, shows its profiles, and
-  saves it. *Add by address* and *Add a URL* cover what a scan does not
-  find. A saved input can be renamed, given new credentials, or removed
-  when no camera uses it.
-- **Simulator:** the feeds publishing now, with the address the simulator
-  must publish to. *A camera for each feed* reuses the dialog that creates
-  a camera for each file (`BulkCreateDialog.vue`). *Import manifest* reads
-  a `sim-streams.json` chosen in the browser. When the ingest is off, the
-  section explains what turning it on does and shows the plan.
+- **Inputs page** (`InputsPage.vue`, `inputKinds.ts`,
+  `useMediaLibrary.ts`) is the catalog, at `/inputs`; it replaced the Media
+  page, and `/media` redirects there. It has one tab per kind the engine
+  offers, each with its count: *Video files*, *Captures*, *Network streams*
+  and *Simulator*. The open tab is in the address
+  (`?kind=files|captures|network|simulator`), and each tab has its own
+  toolbar. Each entry says which cameras use it and offers *New camera*.
+  *Local devices* gets a tab with [device cameras](device-cameras.md).
+- ***Add input***, in the page header, lists the kinds the engine has and
+  starts each one's flow: adding a folder, *Find cameras* (or the address
+  dialog without `onvif-discovery`), or turning on the ingest.
+- **Video files** (`assets`): the toolbar has *Media folders*, *Check for
+  new files* and *Add folder*. *Media folders* opens a drawer
+  (`FoldersDrawer.vue`) that lists `control.media_roots`, adds or removes a
+  folder through `asset-roots`, and says how to add files
+  (`AddFootageHelp.vue`). It replaces the instructions to edit
+  `media_roots`.
+- **Captures** (`capture-cameras`, or any legacy replay): the same folder
+  toolbar. `vcamClient.getAssets` no longer leaves captures out, and the
+  configuration's `replays:` entries are listed read-only as *Legacy
+  replay* cards, as [capture cameras](capture-cameras.md#console-vcam-studio)
+  describes.
+- **Network streams** (`network-inputs`), the console's name for saved
+  inputs, formerly *Network cameras*: *Find cameras* (`onvif-discovery`)
+  runs a scan, or looks at one address, and lists the devices. Choosing one
+  asks for its username and password, shows its profiles, and saves it.
+  *Add by address* saves a stream typed by its URL, for a camera the search
+  does not find. A saved input can be renamed, given new credentials, or
+  removed when no camera uses it.
+- **Simulator** (`ingest-feeds`): the feeds publishing now, with the
+  address the simulator must publish to. *A camera for each feed* reuses
+  the dialog that creates a camera for each file (`BulkCreateDialog.vue`).
+  *Import manifest*, in the toolbar, reads a `sim-streams.json` chosen in
+  the browser. When the ingest is off, the tab explains what turning it on
+  does and shows the plan.
 - **Source step** (`StepSensors.vue`, `SensorCard.vue`, `cameraEditor.ts`):
-  one choice per kind, each with a picker fed by the catalog. *Network
-  camera* lists saved inputs first and keeps the URL field. A saved input
-  with renditions offers a `sub` stream that relays the device's own.
+  one choice per kind, each with a picker fed by the catalog. The live
+  choice lists *Saved network streams* first and keeps the URL field. A
+  saved input with renditions offers a `sub` stream that relays the
+  device's own.
 - **Model** (`types.ts`, `utils/model.ts`): `sourceKind` reads `input://`
   as live. `camerasUsingSource` also matches references.
 - **Demo engine and tests** (`server/demoEngine.ts`,
@@ -516,9 +540,9 @@ These changes are in the console repository (`src-tauri/`, `desktop/`).
 
 - **A folder from the start.** The default configuration
   (`DEFAULT_CONFIG` in `src-tauri/src/engine.rs`) names one media root, and
-  the app creates that folder. Today it names none, so the Media page of a
-  new install is empty until the file is edited. Existing profiles are not
-  rewritten; their empty Media page offers *Add folder*.
+  the app creates that folder. Today it names none, so the *Video files* tab
+  of a new install is empty until a folder is added. Existing profiles are
+  not rewritten; their empty *Video files* tab offers *Add folder*.
 - **Folder dialog.** A bridge route under `/__vcam/desktop/` opens the
   system's folder dialog from the shell and returns the chosen path. The
   console sends it to `PUT /assets/roots`. In a browser, *Add folder* takes
@@ -599,7 +623,7 @@ engine addition, and steps 4 and 5 each start with a spike.
    the folder dialog.
 2. **Captures.** Release 0.9.0, which holds the engine part, then the
    console part of [capture cameras](capture-cameras.md#console-vcam-studio).
-3. **Simulator feeds.** `ingest-feeds` and the Simulator section.
+3. **Simulator feeds.** `ingest-feeds` and the Simulator tab.
 4. **Network cameras.** `network-inputs`: saved inputs first, which need no
    network code, then scan and lookup (`onvif-discovery`).
 5. **Local devices.** The device cameras proposal: encoder detection, then

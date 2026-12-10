@@ -274,12 +274,13 @@ Capability `capture-cameras`. Engines without it keep the 0.8.0 behaviour: a
 ## Console (VCam Studio)
 
 The camera editor gets one source step for all three kinds, in place of the
-current split between cameras and the read-only Replays page.
+old split between cameras and the read-only Replays page. The console has
+since folded that page into its Inputs page.
 
 - **Source step** (`StepSensors.vue`, `SensorPanel.vue`): three choices, *Video
   file*, *Live URL* and *Network capture*, each with its own picker. The
-  capture picker lists captures from the Media page with their probed tracks,
-  and shows `sdp`, `speed` and `track` under *Advanced*.
+  capture picker lists the captures of the Inputs page with their probed
+  tracks, and shows `sdp`, `speed` and `track` under *Advanced*.
 - **Streams step** (`StepStreams.vue`, `StreamCard.vue`): the exact stream
   shows an *Exact* badge and its capture-port URL, and its video settings are
   disabled. Adding a sub stream shows that it is re-encoded and served on the
@@ -293,12 +294,19 @@ current split between cameras and the read-only Replays page.
   picked; those with derived streams are listed as unavailable, with the reason.
 - **Lists** (`CameraCard.vue`, `StreamRow.vue`): a capture icon on the
   camera, and the exact badge on its stream.
-- **Replays page** becomes *Legacy replays*, with a *Convert to camera* action.
-- **Media page** (`vcamClient.getAssets`): stops filtering to video, so
-  captures can be picked and probed.
+- **Legacy replays** (`LegacyReplayCard.vue`). *Shipped:* there is no
+  Replays page. The configuration's `replays:` entries are listed read-only
+  as *Legacy replay* cards in the *Captures* tab of the Inputs page, each
+  with its address and *Open the configuration*, and `/replays` opens that
+  tab. *Still planned:* a *Convert to camera* action.
+- **Captures tab** of the Inputs page (`vcamClient.getAssets`). *Shipped:*
+  the listing no longer filters to video, so captures can be picked and
+  probed.
 - **Locale**: `common.sensorKind.capture` and the new messages.
 
-Each part is shown only when the engine lists `capture-cameras`.
+Each part is shown only when the engine lists `capture-cameras`. The
+*Captures* tab is also shown, for its legacy replays, when the configuration
+has any.
 
 ## Docker
 
