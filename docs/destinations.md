@@ -35,7 +35,7 @@ Out of scope:
   [capture camera](capture-cameras.md).** They run their own RTSP server,
   not MediaMTX.
 - **Serving other protocols** from vcam, such as HLS or WebRTC for a preview
-  in the console. That is a different feature.
+  in a client. That is a different feature.
 
 ## How it works
 
@@ -112,8 +112,9 @@ Not checked yet, and to settle with a spike before implementation:
    between the copied video and the generated silence.
 6. **Reading a protected stream** from loopback (see [Engine](#engine)).
 7. **RTMPS in the Docker image**, whose ffmpeg is Debian's.
-8. **The local network prompt of macOS** in the signed app, for a
-   destination on the local network (see [Desktop app](#desktop-app)).
+8. **The local network prompt of macOS** for an engine run by a signed
+   app, for a destination on the local network (see
+   [Apps that run the engine](#apps-that-run-the-engine)).
 
 ## Configuration
 
@@ -170,7 +171,7 @@ have one.
   and key: the service would see two encoders on one stream.
 - **`kind: youtube`** is `rtmp` with YouTube's URL as the default and
   YouTube's checks. Other platforms that take RTMP, such as Twitch, are
-  `kind: rtmp` with their own URL; the console offers their URLs as presets.
+  `kind: rtmp` with their own URL; a client may offer their URLs as presets.
 
 ### What is sent
 
@@ -329,37 +330,36 @@ Engines without `destinations` refuse the section as an unknown field, as
   argument, so it stays out of the shell history.
   `vcam destination start|stop youtube` runs the actions.
 
-## Console (VCam Studio)
+## Clients
 
-- **Destinations page** (a new page next to *Cameras* and *Scenes*): one
-  card per destination with its status, the stream it sends, and *Go live*
-  or *Stop*.
-- **Editor**: the kind, the URL with presets, the key as a password field
-  that shows *Key stored* and never the key, and a picker for the camera
-  and stream. Plan warnings appear under the picker.
-- **Go live** asks for confirmation. The dialog names the camera, the stream
-  and the destination, and says the footage leaves this machine.
-- **Cameras** (`CameraCard.vue`, `StreamRow.vue`): a *Live* tag on a stream
-  that a destination is sending, and *Send to…* in the stream's menu.
-- **Changes** (`PlanSummary.vue`, `DisruptionDialog.vue`): the destinations
-  a change interrupts.
-- **Overview** (`AttentionList.vue`): destinations that are `reconnecting`
-  or `waiting-for-stream`.
+What a client gets from the engine to offer destinations, when the engine
+lists `destinations`:
 
-Each part is shown only when the engine lists `destinations`.
+- **Going live.** `start` sends footage off the host, possibly to the
+  public, so a client asks before it sends that action and names the
+  camera, the stream and the destination.
+- **The key** is write-only. `has_key` tells a client whether one is
+  stored; a `PUT` or `PATCH` without `key` keeps it.
+- **Presets.** Other RTMP platforms are `kind: rtmp` with their own URL, so
+  a client may offer their URLs as presets.
+- **Streams.** Stream state's `destinations` tells which destinations send
+  a stream, and plans list the destinations a change interrupts.
+- **Attention.** Destinations that are `reconnecting` or
+  `waiting-for-stream` need a look; the `destination` event says when the
+  status changes.
 
-## Desktop app
+## Apps that run the engine
 
-- **Permission.** A destination on the internet, such as YouTube, needs
-  none: the app is not sandboxed, and ffmpeg makes the outbound
+- **Permission.** A destination on the internet, such as YouTube, needs no
+  permission from a non-sandboxed app: ffmpeg makes the outbound
   connection. A destination on the local network, such as an RTMP server
-  in the same building, comes under the local network permission of
-  macOS, because the engine's ffmpeg runs as the app. The
-  [input catalog](input-catalog.md#desktop-app) adds the usage string for
-  it, `NSLocalNetworkUsageDescription`.
+  in the same building, comes under the local network permission of macOS,
+  because the engine's ffmpeg runs as the app that started it. The
+  [input catalog](input-catalog.md#apps-that-run-the-engine) gives the
+  usage string for it, `NSLocalNetworkUsageDescription`.
 - **ffmpeg.** Homebrew's ffmpeg has `rtmps`.
-- **Quitting while live.** Quitting VCam Studio stops the engine, and so
-  every destination. The app asks before it quits while a destination is
+- **Quitting while live.** An app that stops the engine when it quits stops
+  every destination too, so it asks before it quits while a destination is
   `live`.
 
 ## Docker
@@ -410,8 +410,6 @@ that file from a place only its owner can read.
   `waiting-for-stream`, then `live` again. Stop the server: `reconnecting`,
   then `live` again. A stream with credentials is sent too.
 - **Opt-in.** A real YouTube stream, with the key from the environment.
-- **Console.** e2e against the demo engine: create a destination, go live
-  through the confirmation, see the *Live* tag, stop.
 - **Docker.** The live check in the arm64 image, with `rtmps`.
 
 ## Alternatives considered
@@ -433,15 +431,17 @@ that file from a place only its owner can read.
   then be a file change with a plan, and a stream would go public again
   after a restart because of a line someone forgot. `autostart` keeps that
   choice explicit.
-- **Sending from the console or the desktop shell.** Headless and Docker
-  engines would not have it, and the stream would stop with the window.
+- **Sending from a client or the app that runs the engine.** Headless and
+  Docker engines would not have it, and the stream would stop with the
+  window.
 
 ## Open questions
 
 - **Other protocols.** SRT, RTSP push to another media server, HLS and WHIP
   ingest, each as a `kind`. Homebrew's ffmpeg has no `srt` protocol.
 - **Keeping the key out of the process list**, and out of the file: a key
-  file, an environment variable, or the macOS Keychain in VCam Studio.
+  file, an environment variable, or the macOS Keychain of the app that runs
+  the engine.
 - **A connection test** that does not go public. With YouTube's auto-start
   on, connecting is going live.
 - **YouTube's API**: signing in, picking a broadcast, fetching the key, and
@@ -451,5 +451,5 @@ that file from a place only its owner can read.
 - **A backup URL**, sent at the same time, which YouTube offers.
 - **A time limit** after which a started destination stops on its own.
 - **A virtual camera device** on the engine's host as a destination kind,
-  so that video-call apps can use a vcam stream. It needs native code in
-  VCam Studio.
+  so that video-call apps can use a vcam stream. It needs native code on
+  the host, outside the engine.
