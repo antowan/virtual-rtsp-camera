@@ -56,6 +56,9 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A negative NTP offset of 128 ms or less is applied with the right value.
   `adjtimex(ADJ_SETOFFSET)` was given the wrong nanosecond part, so -0.1 s
   moved the clock by -0.9 s.
+- `--ntp-server` reports a small offset as applied, not slewed: it is
+  applied at once. The log line no longer doubles the `+` sign of a positive
+  offset.
 
 ## [0.10.0] - 2026-12-09
 
