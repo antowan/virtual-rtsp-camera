@@ -638,7 +638,7 @@ def impact(
     Changes are scoped (capability ``scoped-apply``): a changed camera restarts
     alone, a clock with a changed member re-forms, and only server or ingest
     changes restart the whole engine. The plan is disruptive when it restarts
-    anything other than the cameras it creates, edits or removes.
+    anything other than the cameras and replays it creates, edits or removes.
     """
     touched = {*plan.added, *plan.removed, *plan.updated, *plan.restarted}
     # A capture camera's programs restart with it: they are its exact streams.
@@ -738,11 +738,22 @@ def impact(
         {camera.port or ports[0] for camera in before.cameras if camera.enabled}
         | {camera.port or ports[1] for camera in after.cameras if camera.enabled}
     )
-    replay_keys = {r.id: (r.port, r.effective_path) for r in (*before.replays, *after.replays)}
-    replay_ids = [r.id for r in before.replays] + [
-        r.id for r in after.replays if r.id not in {x.id for x in before.replays}
-    ]
-    restarted_replays = set(plan.replays_updated)
+    # Replays are matched by v2 ID, like cameras: the runtime keys them by
+    # URL, which a new replay can take over from a removed one.
+    old_replays = {replay.id: replay for replay in before.replays}
+    new_replays = {replay.id: replay for replay in after.replays}
+    replays_changed = {*plan.replays_added, *plan.replays_removed, *plan.replays_updated}
+
+    def replay_effect(replay_id: str) -> str:
+        was, now = old_replays.get(replay_id), new_replays.get(replay_id)
+        if was is None:
+            return "add"
+        if now is None:
+            return "remove"
+        # Moving, enabling or disabling a replay adds or removes it at runtime.
+        runtime = {(was.port, was.effective_path), (now.port, now.effective_path)}
+        return "restart" if everything or runtime & replays_changed else "none"
+
     return {
         "plan_id": plan_id,
         "base_revision": base_revision,
@@ -754,15 +765,8 @@ def impact(
             {"port": port, "effect": "restart" if everything else "none"} for port in server_ports
         ],
         "replays": [
-            {
-                "id": replay_id,
-                "effect": (
-                    "restart"
-                    if everything or replay_keys[replay_id] in restarted_replays
-                    else "none"
-                ),
-            }
-            for replay_id in replay_ids
+            {"id": replay_id, "effect": replay_effect(replay_id)}
+            for replay_id in [*old_replays, *(i for i in new_replays if i not in old_replays)]
         ],
         "restart_required": list(plan.restart_required),
         **encoder_notes(after),

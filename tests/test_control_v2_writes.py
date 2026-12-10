@@ -1,7 +1,9 @@
 """Camera model v2 phase 1c: writes, plans and admission reasons on /api/v2."""
 
 import contextlib
+import io
 from collections.abc import Iterator
+from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
 
@@ -13,7 +15,7 @@ from vcam.config import parse_stack_text, replays_to_cameras
 from vcam.config_store import ConfigDocument, ConfigStore
 from vcam.control import Controller
 from vcam.control_v2 import camera_document, impact, merge_patch, replace_node
-from vcam.model_v2 import StackV2
+from vcam.model_v2 import StackV2, to_v1
 from vcam.probe import MediaInfo
 from vcam.reconcile import AdmissionFailed, plan_changes, preflight
 from vcam.supervisor import ClockCommand, Supervisor
@@ -536,6 +538,83 @@ def test_impact_is_scoped_unless_the_engine_restarts(tmp_path: Path) -> None:
     assert result["replays"] == [{"id": "r", "effect": "restart"}]
 
 
+def test_impact_names_the_replays_a_change_adds_and_removes() -> None:
+    import yaml
+
+    def stack(replays: str) -> StackV2:
+        return StackV2.model_validate(yaml.safe_load("version: 2\nreplays:\n" + replays))
+
+    before = stack(
+        "  - {id: kept, source: k.pcap, port: 8700}\n"
+        "  - {id: gone, source: g.pcap, port: 8701}\n"
+        "  - {id: idle, source: i.pcap, port: 8702, enabled: false}\n"
+        "  - {id: moved, source: m.pcap, port: 8703}\n"
+        "  - {id: woken, source: w.pcap, port: 8704, enabled: false}\n"
+    )
+    after = stack(
+        "  - {id: kept, source: k.pcap, port: 8700}\n"
+        "  - {id: moved, source: m.pcap, port: 8705}\n"
+        "  - {id: woken, source: w.pcap, port: 8704}\n"
+        # A new replay on the URL of a removed one: the runtime sees one
+        # replay change in place, the plan names both by ID.
+        "  - {id: fresh, source: f.pcap, port: 8701, path: gone}\n"
+    )
+    plan = plan_changes(to_v1(before), to_v1(after))
+    result = impact(before, after, plan, ports=(8554, 8554))
+    assert result["replays"] == [
+        {"id": "kept", "effect": "none"},
+        {"id": "gone", "effect": "remove"},
+        {"id": "idle", "effect": "remove"},
+        # Moving or enabling a replay restarts it, as it does a camera.
+        {"id": "moved", "effect": "restart"},
+        {"id": "woken", "effect": "restart"},
+        {"id": "fresh", "effect": "add"},
+    ]
+    # Like a camera, a replay the change adds, edits or removes is not a disruption.
+    assert not result["disruptive"] and result["reasons"] == []
+
+    # A full engine restart restarts the replays that stay; the others are
+    # still added or removed.
+    engine = replace(plan, engine_reasons=("server settings changed",))
+    result = impact(before, after, engine, ports=(8554, 8554))
+    assert {r["id"]: r["effect"] for r in result["replays"]} == {
+        "kept": "restart",
+        "gone": "remove",
+        "idle": "remove",
+        "moved": "restart",
+        "woken": "restart",
+        "fresh": "add",
+    }
+
+
+def test_a_plan_that_swaps_replays_lists_both(tmp_path, monkeypatch, media) -> None:
+    from rich.console import Console
+
+    from vcam.control_cli import _print_plan_v2
+
+    for name in ("old.pcap", "new.pcap"):
+        write_udp_capture(tmp_path / name, packets=rtp_series(5))
+    owner = _owner(
+        tmp_path, monkeypatch, ENABLED + "replays: [{id: old, source: old.pcap, port: 8700}]\n"
+    )
+    text = ENABLED + "replays: [{id: new, source: new.pcap, port: 8700}]\n"
+    with _client(owner) as client:
+        response = client.post("config/plan", json={"text": text})
+    assert response.status_code == 200, response.json()
+    plan = response.json()
+    assert plan["replays"] == [
+        {"id": "old", "effect": "remove"},
+        {"id": "new", "effect": "add"},
+    ]
+    assert {c["effect"] for c in plan["cameras"]} == {"none"}
+    assert not plan["disruptive"]
+
+    # `vcam config plan` prints every effect but `none`.
+    out = io.StringIO()
+    _print_plan_v2(plan, Console(file=out, width=80))
+    assert out.getvalue().splitlines() == ["  remove   replay old", "  add      replay new"]
+
+
 def test_put_bodies_are_bounded_and_must_be_json(tmp_path, monkeypatch, media) -> None:
     from vcam.control_api import MAX_BODY
 
@@ -829,6 +908,7 @@ def test_converted_replays_plan_and_apply_as_capture_cameras(tmp_path, monkeypat
             "side": "none",
             "lobby": "add",
         }
+        assert plan.json()["replays"] == [{"id": "lobby", "effect": "remove"}]
         applied = client.post(
             "config/apply", json={"plan_id": plan.json()["plan_id"], "allow_disruption": True}
         )
