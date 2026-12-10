@@ -26,6 +26,8 @@ from . import service as _service
 from .cli_helpers import OverridesResolver, RunContext
 from .config import (
     V2_READ_ONLY,
+    CapturePortTaken,
+    ReplayConversion,
     config_version,
     dump_stack,
     example_stack,
@@ -34,6 +36,7 @@ from .config import (
     load_stack,
     migrate_text,
     parse_stack_text,
+    replays_to_cameras,
 )
 from .config_store import ConfigStore, camera_fields, camera_nodes
 from .errors import (
@@ -1876,16 +1879,54 @@ def config_migrate(
     dry_run: Annotated[
         bool, typer.Option("--dry-run", help="Print the version 2 document; write nothing.")
     ] = False,
+    to_cameras: Annotated[
+        bool,
+        typer.Option(
+            "--replays-to-cameras",
+            help="Rewrite every replays: entry of a version 2 config as a capture camera.",
+        ),
+    ] = False,
+    capture_port: Annotated[
+        int | None,
+        typer.Option(
+            "--capture-port",
+            min=1,
+            max=65535,
+            help="With --replays-to-cameras: set captures.port (default: keep it, 8600 if unset).",
+        ),
+    ] = None,
+    yes: Annotated[
+        bool,
+        typer.Option(
+            "--yes",
+            "--allow-disruption",
+            help="With --replays-to-cameras: make the change listed; reader URLs change.",
+        ),
+    ] = False,
 ) -> None:
     """Rewrite a v1 config as camera model v2, keeping every RTSP URL.
 
     The original is kept beside it as `<file>.v1.bak` (`.v1.bak.2`, `.3`… when
     an older, different backup is there). YAML comments are not carried over.
     See docs/camera-model.md.
+
+    With --replays-to-cameras, rewrite every `replays:` entry of a version 2
+    config as a capture camera with one exact `main` stream, and list what
+    changes for readers: the port becomes the capture port, the path becomes
+    `<id>/main`, and readers share one timeline. It writes only with --yes,
+    keeps the original as `<file>.replays.bak`, and keeps the comments of the
+    rest of the file. When a running `vcam run --control` owns the file, the
+    change is planned and applied through its control API. See
+    docs/capture-cameras.md.
     """
     path = config or find_default_config()
     if path is None:
         raise _fail("no config file found. Pass --config, or create one with `vcam init`.")
+    if to_cameras:
+        _migrate_replays(path, dry_run=dry_run, capture_port=capture_port, yes=yes)
+        return
+    if capture_port is not None:
+        raise _fail("--capture-port needs --replays-to-cameras", 2)
     try:
         document = ConfigStore(path).read()
         migrated = migrate_text(document.text, path)
@@ -1908,12 +1949,99 @@ def config_migrate(
     console.print(f"Migrated {path} to version 2; the original is kept at {backup}.")
 
 
-def _keep_backup(path: Path, text: str) -> Path:
+def _migrate_replays(path: Path, *, dry_run: bool, capture_port: int | None, yes: bool) -> None:
+    """`vcam config migrate --replays-to-cameras`: list the changes, then write or apply them."""
+    # A claimed but unreachable engine is an error here, never an offline write.
+    remote = control_cli.discover(path, required=False)
+    try:
+        document = ConfigStore(path).read()
+        conversion = replays_to_cameras(document.text, path, capture_port=capture_port)
+    except CapturePortTaken as exc:
+        raise _fail(f"{path}: {exc}; choose a free port with --capture-port") from exc
+    except ConfigError as exc:
+        raise _fail(str(exc)) from exc
+    out = control_cli.error_console if dry_run else console
+    if not conversion.cameras:
+        out.print(f"{path} has no replays: entries to convert; nothing was written.")
+        if dry_run:
+            print(document.text, end="")
+        return
+
+    _print_reader_changes(conversion, out)
+    plan = None
+    if remote is not None:
+        v2 = remote.require_v2("converting replays on a running engine")
+        if "capture-cameras" not in v2.capabilities:
+            raise _fail(
+                f"the engine that owns {path} does not offer capture cameras "
+                "(capability capture-cameras); upgrade it, or stop it and rerun",
+                2,
+            )
+        with control_cli._handled():
+            # Plan against the bytes read above: a later edit makes the engine refuse.
+            plan = v2.plan(conversion.text, revision=document.revision)
+        out.print("Engine plan:")
+        control_cli.print_plan(plan, out=out)
+    if dry_run:
+        print(conversion.text, end="")
+        return
+    if not yes:
+        raise _fail(
+            "this changes the URLs readers use (listed above); preview the file with "
+            "--dry-run, then rerun with --yes",
+            2,
+        )
+
+    count = len(conversion.cameras)
+    converted = f"{count} replay{'s' if count != 1 else ''} to capture cameras"
+    if remote is None:
+        with _offline_write(path):
+            if not (path.stat().st_mode & 0o222 and os.access(path, os.W_OK)):
+                raise _fail(f"{path} is read-only; nothing was written")
+            backup = _replays_backup(path, document.text)
+            try:
+                ConfigStore(path).commit(conversion.text, expected_revision=document.revision)
+            except ConfigError as exc:
+                raise _fail(f"{exc}; the original is unchanged and copied to {backup}") from exc
+        console.print(f"Converted {converted} in {path}; the original is kept at {backup}.")
+        return
+
+    assert plan is not None
+    backup = _replays_backup(path, document.text)
+    op = control_cli._apply_plan(remote, plan, True, True)
+    control_cli._print_operation(remote, op, "applied")
+    if op.get("status") != "succeeded":
+        raise _fail(f"the change did not complete; the original is kept at {backup}")
+    console.print(f"Converted {converted} in {path}; the original is kept at {backup}.")
+
+
+def _replays_backup(path: Path, text: str) -> Path:
+    try:
+        return _keep_backup(path, text, suffix=".replays.bak")
+    except OSError as exc:
+        raise _fail(f"cannot keep a backup beside {path}: {exc.strerror or exc}") from exc
+
+
+def _print_reader_changes(conversion: ReplayConversion, out: Console) -> None:
+    table = Table(title="What changes for readers", title_justify="left")
+    for column in ("stream", "before", "after", "also"):
+        table.add_column(column, overflow="fold")
+    for change in conversion.changes:
+        table.add_row(
+            control_cli._cell(change.subject),
+            control_cli._cell(change.before),
+            control_cli._cell(change.after),
+            control_cli._cell("; ".join(change.notes)),
+        )
+    out.print(table)
+
+
+def _keep_backup(path: Path, text: str, *, suffix: str = ".v1.bak") -> Path:
     """Copy the original beside ``path`` with its permissions; reuse an identical copy."""
     content = text.encode("utf-8")
     mode = path.stat().st_mode & 0o777
     for index in range(1, 1000):
-        backup = path.with_name(f"{path.name}.v1.bak" + (f".{index}" if index > 1 else ""))
+        backup = path.with_name(f"{path.name}{suffix}" + (f".{index}" if index > 1 else ""))
         try:
             handle = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
         except FileExistsError:

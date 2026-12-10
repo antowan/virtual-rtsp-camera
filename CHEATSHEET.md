@@ -48,6 +48,7 @@ own their listener so no component can re-packetise the captured RTP.
 | `vcam engine start\|stop\|restart` | Stop/start all streams; the API stays up (`--allow-disruption`) |
 | `vcam config show\|plan\|apply\|reload` | Preview, then explicitly apply full or hand-edited configs |
 | `vcam config migrate [--dry-run]` | Rewrite a v1 config as [camera model v2](docs/camera-model.md); keeps a `.v1.bak` |
+| `vcam config migrate --replays-to-cameras [--dry-run\|--yes]` | Rewrite `replays:` as [capture cameras](docs/capture-cameras.md#converting-replays); lists reader changes first, keeps a `.replays.bak` |
 | `vcam events` / `vcam logs` | Follow the change feed / recent engine log records |
 | `vcam inputs list\|add\|remove\|scan\|describe` | Save network or ONVIF cameras by name, read as `input://ID` (`version: 2`) |
 | `vcam ingest` | List the simulator feeds publishing to a running engine's ingest |

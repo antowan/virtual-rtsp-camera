@@ -666,10 +666,8 @@ class StackV2(BaseModel):
         """Where ``stream`` is served: exact streams on the capture port."""
         return self.captures.port if camera.is_exact(stream) else self.effective_port(camera)
 
-    def _check_capture_port(self) -> None:
-        if not any(camera.kind == "capture" for camera in self.cameras):
-            return
-        port = self.captures.port
+    def ports_in_use(self) -> dict[int, str]:
+        """The RTSP and API ports the document takes, other than the capture port, by owner."""
         taken = {
             self.server.rtsp_port: "server.rtsp_port",
             self.server.api_port: "server.api_port",
@@ -678,6 +676,13 @@ class StackV2(BaseModel):
         }
         if self.ingest is not None:
             taken[self.ingest.rtsp_port] = "ingest.rtsp_port"
+        return taken
+
+    def _check_capture_port(self) -> None:
+        if not any(camera.kind == "capture" for camera in self.cameras):
+            return
+        port = self.captures.port
+        taken = self.ports_in_use()
         if port in taken:
             raise ValueError(
                 f"captures.port {port} is already used by {taken[port]}; "

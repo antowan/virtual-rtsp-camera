@@ -8,7 +8,8 @@ from pathlib import Path
 import pytest
 from ruamel.yaml.comments import CommentedMap
 
-from vcam.config import parse_stack_text
+from captures import rtp_series, write_udp_capture
+from vcam.config import parse_stack_text, replays_to_cameras
 from vcam.config_store import ConfigDocument, ConfigStore
 from vcam.control import Controller
 from vcam.control_v2 import camera_document, impact, merge_patch, replace_node
@@ -811,3 +812,30 @@ def test_v2_probe_takes_a_source_or_a_camera_sensor(tmp_path, monkeypatch) -> No
         finally:
             owner.media_slots.release()
             owner.media_slots.release()
+
+
+def test_converted_replays_plan_and_apply_as_capture_cameras(tmp_path, monkeypatch, media) -> None:
+    """What `vcam config migrate --replays-to-cameras` sends to a running engine."""
+    write_udp_capture(tmp_path / "lobby.pcap", packets=rtp_series(6), interval=0.01)
+    text = ENABLED + "replays: [{id: lobby, source: lobby.pcap, port: 8555}]  # legacy\n"
+    owner = _owner(tmp_path, monkeypatch, text)
+    conversion = replays_to_cameras(text, owner.config_path)
+    with _client(owner) as client:
+        plan = client.post("config/plan", json={"text": conversion.text})
+        assert plan.status_code == 200, plan.json()
+        assert plan.json()["disruptive"] is False
+        assert {c["id"]: c["effect"] for c in plan.json()["cameras"]} == {
+            "front": "none",
+            "side": "none",
+            "lobby": "add",
+        }
+        applied = client.post(
+            "config/apply", json={"plan_id": plan.json()["plan_id"], "allow_disruption": True}
+        )
+        _applied(owner, client, applied)
+        assert owner.config_path.read_text(encoding="utf-8") == conversion.text
+        assert client.get("replays").json()["replays"] == []
+        lobby = client.get("cameras/lobby").json()["camera"]
+        assert [(s["path"], s["port"], s["exact"]) for s in lobby["streams"]] == [
+            ("lobby/main", 8600, True)
+        ]

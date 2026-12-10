@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import yaml
 from pydantic import ValidationError
+from ruamel.yaml.comments import CommentedMap, CommentedSeq
 
+from .config_store import ConfigDocument, ConfigMigrationRequired, ConfigStore, camera_nodes
 from .errors import ConfigError
 from .model_v2 import NotServableError, StackV2, dump_v2, migrate_v1, to_v1
 from .models import CameraSpec, CameraStack
+from .sources import is_capture_source
 
 DEFAULT_CONFIG_NAMES = ("cameras.yaml", "cameras.yml", "vcam.yaml", "vcam.yml")
 
@@ -93,6 +97,195 @@ def migrate_text(text: str, path: Path | None) -> str:
     if roundtrip.model_dump() != original.model_dump():
         raise ConfigError(f"{path}: migration would change the served cameras; not written")
     return migrated
+
+
+@dataclass(frozen=True)
+class ReaderChange:
+    """What the readers of one stream see change when replays become capture cameras."""
+
+    subject: str
+    before: str
+    after: str
+    notes: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ReplayConversion:
+    """A version 2 document whose ``replays:`` entries are now capture cameras."""
+
+    text: str
+    cameras: tuple[str, ...]
+    """The IDs of the new capture cameras, one per replay, in file order."""
+    changes: tuple[ReaderChange, ...]
+
+
+class CapturePortTaken(ConfigError):
+    """The capture port is used by something that the conversion keeps."""
+
+    def __init__(self, port: int, holder: str) -> None:
+        self.port = port
+        self.holder = holder
+        super().__init__(f"the capture port {port} is already used by {holder}")
+
+
+#: The sensor and exact stream of a converted replay, as `vcam camera add` writes them.
+CAPTURE_SENSOR = "cam"
+EXACT_STREAM = "main"
+
+
+def replays_to_cameras(
+    text: str, path: Path | None, *, capture_port: int | None = None
+) -> ReplayConversion:
+    """Rewrite every ``replays:`` entry of a v2 document as a capture camera.
+
+    Each replay becomes a camera with the replay's ID, one capture sensor and
+    one exact ``main`` stream, served on the capture port at ``<id>/main``.
+    Its readers then share one timeline. A replay in a scene joins the scene
+    as a camera. ``capture_port`` sets ``captures.port``.
+
+    The rest of the document is edited in place and keeps its comments;
+    comments inside the removed entries are not carried over. The result is
+    validated before it is returned, and lists what changes for readers.
+    """
+    where = str(path) if path is not None else "the configuration"
+    try:
+        document = ConfigDocument.parse(text)
+    except ConfigError as exc:
+        raise ConfigError(f"{where}: {exc}") from exc
+    version = config_version(document.data)
+    if version == 1:
+        raise ConfigError(
+            f"{where} is version 1; migrate it with `vcam config migrate` first, "
+            "then convert its replays"
+        )
+    if version != 2:
+        raise ConfigError(f"{where}: unsupported config version {version!r} (use 1 or 2)")
+    try:
+        original = StackV2.model_validate(yaml.safe_load(text))
+    except ValidationError as exc:
+        raise ConfigError(f"{where} is invalid:\n{format_validation_error(exc)}") from exc
+    if not original.replays:
+        return ReplayConversion(text, (), ())
+
+    unreadable = [replay.id for replay in original.replays if not is_capture_source(replay.source)]
+    if unreadable:
+        raise ConfigError(
+            f"{where}: replays {unreadable} do not read a .pcap or .pcapng file, "
+            "which a capture camera needs"
+        )
+    port = capture_port or original.captures.port
+    # The replays' own ports are freed: a replay that held the capture port stops blocking it.
+    kept = original.model_copy(update={"replays": []}).ports_in_use()
+    if port in kept:
+        raise CapturePortTaken(port, kept[port])
+
+    _convert_nodes(document.data, original, capture_port)
+    try:
+        rendered = ConfigStore.preview(document)
+    except ConfigMigrationRequired as exc:
+        raise ConfigError(
+            f"{where} uses YAML aliases; expand them before converting its replays"
+        ) from exc
+    try:
+        converted = StackV2.model_validate(yaml.safe_load(rendered))
+        served = to_v1(converted)
+    except ValidationError as exc:
+        raise ConfigError(
+            f"{where}: the converted document would be invalid:\n{format_validation_error(exc)}"
+        ) from exc
+    except NotServableError as exc:
+        raise ConfigError(f"{where}: {exc}") from exc
+
+    host = served.display_host()
+    changes: list[ReaderChange] = []
+    for replay in original.replays:
+        camera = next(camera for camera in converted.cameras if camera.id == replay.id)
+        stream = camera.streams[0]
+        port_after = converted.stream_port(camera, stream)
+        after = f"rtsp://{host}:{port_after}/{camera.stream_path(stream)}"
+        notes: list[str] = []
+        scene = original.scene_of(replay.id)
+        if scene is not None and original.is_active(scene):
+            notes.append(f"stays on the timeline of scene {scene.id!r}")
+        else:
+            notes.append("readers share one timeline: a late reader joins mid-playback")
+        if not replay.loop:
+            notes.append("now loops (loop: false is dropped)")
+        if not replay.rewrite_on_loop:
+            notes.append(
+                "sequence numbers and timestamps now keep increasing across loops "
+                "(rewrite_on_loop: false is dropped)"
+            )
+        changes.append(
+            ReaderChange(
+                f"replay {replay.id!r}",
+                f"rtsp://{host}:{replay.port}/{replay.effective_path}",
+                after,
+                tuple(notes),
+            )
+        )
+    if port != original.captures.port:
+        for camera in original.cameras:
+            for stream in camera.streams:
+                if camera.is_exact(stream):
+                    path_ = camera.stream_path(stream)
+                    changes.append(
+                        ReaderChange(
+                            f"camera {camera.id!r}",
+                            f"rtsp://{host}:{original.captures.port}/{path_}",
+                            f"rtsp://{host}:{port}/{path_}",
+                            ("the capture port changes",),
+                        )
+                    )
+    return ReplayConversion(
+        rendered, tuple(replay.id for replay in original.replays), tuple(changes)
+    )
+
+
+def _flow(node: CommentedMap | CommentedSeq) -> CommentedMap | CommentedSeq:
+    node.fa.set_flow_style()
+    return node
+
+
+def _convert_nodes(data: CommentedMap, original: StackV2, capture_port: int | None) -> None:
+    """Edit the round-trip document: replays out, capture cameras and scene members in."""
+    replay_nodes = data["replays"]
+    if "cameras" not in data:
+        data.insert(list(data).index("replays"), "cameras", CommentedSeq())
+    cameras = camera_nodes(data)
+    if not cameras and cameras.fa.flow_style():
+        cameras.fa.set_block_style()  # `cameras: []` would otherwise hold every new camera inline
+    for replay, node in zip(original.replays, replay_nodes, strict=True):
+        # Write the values as the file spells them: relative paths stay relative.
+        sensor = CommentedMap([("id", CAPTURE_SENSOR), ("source", node["source"])])
+        if replay.sdp is not None:
+            sensor["sdp"] = node["sdp"]
+        if replay.speed != 1:
+            sensor["speed"] = node["speed"]
+        camera = CommentedMap([("id", node["id"])])
+        if not replay.enabled:
+            camera["enabled"] = False
+        camera["sensors"] = _flow(CommentedSeq([_flow(sensor)]))
+        stream = CommentedMap([("name", EXACT_STREAM), ("sensor", CAPTURE_SENSOR)])
+        camera["streams"] = _flow(CommentedSeq([_flow(stream)]))
+        cameras.append(camera)
+
+    for scene in data.get("scenes") or []:
+        if "replays" not in scene:
+            continue
+        members = scene["replays"]
+        if "cameras" in scene:
+            scene["cameras"].extend(members)
+        else:
+            scene.insert(list(scene).index("replays"), "cameras", members)
+        del scene["replays"]
+    del data["replays"]
+
+    if capture_port is not None and capture_port != original.captures.port:
+        if "captures" in data:
+            data["captures"]["port"] = capture_port
+        else:
+            data.insert(list(data).index("cameras"), "captures", CommentedMap(port=capture_port))
 
 
 def _reject_sensors(stack: CameraStack, path: Path | None) -> None:

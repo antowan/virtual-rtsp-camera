@@ -195,6 +195,7 @@ scenes:
 
 ```bash
 uv run vcam config migrate --dry-run   # preview a v1 file as version 2; URLs stay the same
+uv run vcam config migrate --replays-to-cameras   # list how replays: become capture cameras; --yes writes
 ```
 
 With `--control`, the engine also serves `/api/v2`, a stable API for cameras,
