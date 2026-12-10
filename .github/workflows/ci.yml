@@ -62,7 +62,7 @@ jobs:
       # Ubuntu runs every supported Python. macOS arm64 runners are scarce
       # (an account runs few macOS jobs at once, and queued jobs are dropped
       # with "not acquired by Runner"), so macOS runs three: the oldest, the
-      # one VCam Studio freezes its engine with, and the newest.
+      # one the frozen macOS engine is built with, and the newest.
       matrix:
         os: [ubuntu-latest]
         python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
