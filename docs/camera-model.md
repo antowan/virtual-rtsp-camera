@@ -899,8 +899,9 @@ scenes, saved inputs, the ingest and media roots) accepts two query flags:
   disruptive change returns `409 disruption_required` with the plan in
   `error.details.plan`.
 
-A change is **disruptive** when it restarts anything other than the cameras it
-creates, edits or removes: another camera, a scene, a media server, or a replay.
+A change is **disruptive** when it restarts anything other than the cameras and
+replays it creates, edits or removes: another camera, a scene, a media server,
+or another replay.
 
 The plan reports the real footprint. A changed
 camera restarts alone; a clock that a camera joins, leaves or changes on
@@ -942,8 +943,11 @@ from `GET /scenes/{id}` when asking for confirmation.
 ```
 
 Camera effects: `add`, `remove`, `restart`, `update` (no restart), `none`.
-Scene effects: `form`, `reform`, `dissolve`, `none`. Server and replay effects:
-`restart`, `none`. `reasons` lists why the plan is disruptive. A camera that
+Scene effects: `form`, `reform`, `dissolve`, `none`. Server effects: `restart`,
+`none`. Replay effects: `add`, `remove`, `restart`, `none`. Cameras and
+replays are matched by ID: one that changes its port or path, or is enabled or
+disabled, restarts. Engines up to 0.10.0 report an added or removed replay as
+`none`. `reasons` lists why the plan is disruptive. A camera that
 restarts only because of something else carries a `reason`. For a scene, the
 reason follows the scene's effect: `scene entrance forms`, `scene entrance
 re-forms` or `scene entrance dissolves`.

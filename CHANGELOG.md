@@ -63,6 +63,10 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A `/api/v2` plan reports a replay the change adds or removes as `add` or
+  `remove`, matched by replay ID, instead of `none`; `vcam config plan` prints
+  it. A replay that changes its port or path, or is enabled or disabled, is
+  `restart`. None of these make the plan disruptive.
 - A negative NTP offset of 128 ms or less is applied with the right value.
   `adjtimex(ADJ_SETOFFSET)` was given the wrong nanosecond part, so -0.1 s
   moved the clock by -0.9 s.
