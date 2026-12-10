@@ -51,6 +51,12 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `scripts/preflight.sh` runs CI's checks locally (see
   [CONTRIBUTING](CONTRIBUTING.md)).
 
+### Fixed
+
+- A negative NTP offset of 128 ms or less is applied with the right value.
+  `adjtimex(ADJ_SETOFFSET)` was given the wrong nanosecond part, so -0.1 s
+  moved the clock by -0.9 s.
+
 ## [0.10.0] - 2026-12-09
 
 ### Added

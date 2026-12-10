@@ -13,6 +13,8 @@ from vcam.ntp import (
     _NTP_DELTA,
     _STEP_THRESHOLD,
     NTPError,
+    _adjtimex_setoffset,
+    _split_offset_ns,
     apply_offset,
     has_sys_time_cap,
     measure_offset,
@@ -188,28 +190,65 @@ def test_measure_offset_picks_lowest_rtt() -> None:
 def test_apply_offset_calls_step_for_large_offset() -> None:
     with (
         patch("vcam.ntp._clock_settime_step") as mock_step,
-        patch("vcam.ntp._adjtimex_slew") as mock_slew,
+        patch("vcam.ntp._adjtimex_setoffset") as mock_setoffset,
     ):
         apply_offset(_STEP_THRESHOLD + 0.001)
         mock_step.assert_called_once()
-        mock_slew.assert_not_called()
+        mock_setoffset.assert_not_called()
 
 
-def test_apply_offset_calls_slew_for_small_offset() -> None:
+def test_apply_offset_calls_setoffset_for_small_offset() -> None:
     with (
         patch("vcam.ntp._clock_settime_step") as mock_step,
-        patch("vcam.ntp._adjtimex_slew") as mock_slew,
+        patch("vcam.ntp._adjtimex_setoffset") as mock_setoffset,
     ):
         apply_offset(_STEP_THRESHOLD - 0.001)
-        mock_slew.assert_called_once()
+        mock_setoffset.assert_called_once()
         mock_step.assert_not_called()
 
 
 def test_apply_offset_calls_step_for_large_negative_offset() -> None:
     with (
         patch("vcam.ntp._clock_settime_step") as mock_step,
-        patch("vcam.ntp._adjtimex_slew") as mock_slew,
+        patch("vcam.ntp._adjtimex_setoffset") as mock_setoffset,
     ):
         apply_offset(-(_STEP_THRESHOLD + 0.001))
         mock_step.assert_called_once()
-        mock_slew.assert_not_called()
+        mock_setoffset.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# _split_offset_ns — ADJ_SETOFFSET | ADJ_NANO field split
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("offset_ns", "expected"),
+    [
+        (1_250_000_000, (1, 250_000_000)),
+        (-100_000_000, (-1, 900_000_000)),
+        (-50_000_000, (-1, 950_000_000)),
+        (-1_500_000_000, (-2, 500_000_000)),
+        (-2_000_000_000, (-2, 0)),
+        (0, (0, 0)),
+    ],
+)
+def test_split_offset_ns(offset_ns: int, expected: tuple[int, int]) -> None:
+    time_sec, time_usec = _split_offset_ns(offset_ns)
+
+    assert (time_sec, time_usec) == expected
+    assert 0 <= time_usec < 1_000_000_000
+    assert time_sec * 1_000_000_000 + time_usec == offset_ns
+
+
+@pytest.mark.parametrize("offset_seconds", [1.25, 0.1, -0.1, -0.05, -1.5])
+def test_adjtimex_setoffset_passes_split_offset(offset_seconds: float) -> None:
+    libc = MagicMock()
+    libc.adjtimex.return_value = 0
+    with patch("vcam.ntp._libc", return_value=libc):
+        _adjtimex_setoffset(offset_seconds)
+
+    tx = libc.adjtimex.call_args.args[0]._obj
+    assert tx.modes == 0x0100 | 0x2000  # ADJ_SETOFFSET | ADJ_NANO
+    assert 0 <= tx.time_usec < 1_000_000_000
+    assert tx.time_sec + tx.time_usec / 1_000_000_000 == pytest.approx(offset_seconds, abs=1e-9)
