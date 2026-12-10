@@ -164,8 +164,8 @@ guarantee.
 ## Validation
 
 ```bash
-uv run --extra prototype pytest
-VCAM_SYNC_INTEGRATION=1 uv run --extra prototype pytest \
+uv run --extra control --extra prototype pytest
+VCAM_SYNC_INTEGRATION=1 uv run --extra control --extra prototype pytest \
   tests/test_synchronized.py -k application_path -s
 uv run ruff check .
 uv run ruff format --check .

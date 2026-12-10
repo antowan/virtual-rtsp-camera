@@ -246,6 +246,7 @@ for authentication, timeout and synthetic-publisher verification.
 | --- | --- |
 | [Simulation modes](docs/simulation-modes.md) | noise, degraded, frozen, blackout, flaky, stutter, custom filters |
 | [Capture replay](docs/capture-replay.md) | replay `tcpdump` captures byte for byte, looping, redaction |
+| [Capture cameras](docs/capture-cameras.md) | a `.pcap` as a v2 sensor: exact replay on port 8600, re-encoded streams, scenes |
 | [Network chaos](docs/network-chaos.md) | Toxiproxy sidecar: latency, bandwidth, stalls, disconnects |
 | [Configuration](docs/configuration.md) | full `cameras.yaml` reference, auth, health file, server binary |
 | [Clock sync](docs/clock-sync.md) | RTCP NTP timestamps, visible system-clock adjustment and skew testing |
@@ -260,9 +261,11 @@ for authentication, timeout and synthetic-publisher verification.
 ## Development
 
 ```bash
-uv sync
-uv run pytest
+uv sync --extra control --extra prototype
+uv run --extra control --extra prototype pytest
 ```
+
+Without the `control` extra, the control API tests are skipped.
 
 CI gates the same three checks, so run them before pushing:
 

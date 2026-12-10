@@ -32,8 +32,11 @@ server:
 ```
 
 Before the RTSP server starts, vcam queries the NTP server (pure Python, no extra dependencies), measures the offset, and applies it:
-- **|offset| ≤ 128 ms** → gradual slew via `adjtimex(ADJ_SETOFFSET)` (no timestamp jump on live streams)
+- **|offset| ≤ 128 ms** → applied at once as a one-time offset via `adjtimex(ADJ_SETOFFSET)`
 - **|offset| > 128 ms** → instant step via `clock_settime`
+- **Without `SYS_TIME`** (inside a container) → the offset is measured and logged, but not applied
+
+Both cases jump the clock; this is why vcam sets it before the streams start.
 
 ## Checking clock status
 
@@ -56,7 +59,7 @@ vcam rejects `--ntp-server` outside a container because adjusting a bare process
 
 | Scenario | Setup |
 |---|---|
-| Well-synced camera | Use the host's NTP daemon; in an isolated VM, `--ntp-server <eais-ip>` + `cap_add: [SYS_TIME]` |
+| Well-synced camera | Use the host's NTP daemon; in an isolated VM, `--ntp-server <ntp-server-ip>` + `cap_add: [SYS_TIME]` |
 | Skewed camera | Use a disposable isolated VM and disable its NTP service |
 | Fixed offset | Adjust time only in a disposable isolated VM |
 | Free-running drift | Leave a disposable isolated VM unsynced with no NTP daemon |

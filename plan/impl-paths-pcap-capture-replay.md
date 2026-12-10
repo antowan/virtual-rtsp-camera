@@ -1,11 +1,11 @@
 # Implementation Paths — PCAP Capture & Replay
 
-> Branch: `feature/pcap-capture-replay`  
+> Historical design notes: replay was implemented in #8, as `replay_source.py` and `rtsp_replay.py`.  
 > Plan: `plan/feature-pcap-capture-replay-1.md`
 
 This document proposes concrete implementation paths for the three technically uncertain areas from the plan's Phase 1 spike. Each path is described with enough detail to start coding immediately.
 
-> **⚠️ Superseded in part by plan revision 1.1.** Three recommendations below did not survive review and were changed before implementation:
+> **⚠️ Superseded in part by plan revision 1.1.** Two of the three recommendations below did not survive review and were changed before implementation:
 >
 > | Section | Original recommendation | Outcome |
 > |---|---|---|
@@ -13,7 +13,7 @@ This document proposes concrete implementation paths for the three technically u
 > | Path B | **B1** — raw UDP into MediaMTX | **Rejected.** The `source: rtp://` syntax does not exist (MediaMTX spells it `udp+rtp://` and needs `rtpSDP`), and more importantly MediaMTX re-packetises RTP, destroying the wire-level fidelity that is the whole point of replay. Replaced by a self-hosted minimal RTSP server (plan ALT-005). |
 > | Path C | **C1** — asyncio byte-pipe camera → MediaMTX `ANNOUNCE` | **Rejected as written.** RTSP is not a symmetric byte pipe: the camera is a server and MediaMTX expects a client doing ANNOUNCE/SETUP/RECORD. A real proxy is server-downstream + client-upstream with URI/Transport rewriting, and MediaMTX is not in that path. **C2 (`tcpdump` side-car) is the current capture story**, and the whole proxy is deferred to plan revision 1.2. |
 >
-> The "Docker / Linux capability constraints" section at the end remains accurate and is the reason `tcpdump` is a viable capture path today.
+> The "Docker / Linux capability constraints" section at the end still explains why `tcpdump` is a viable capture path; its `libpcap` row was dropped (plan DEP-001), and the `tcpdump` rows are proposals the Dockerfile does not apply.
 
 ---
 
@@ -210,7 +210,7 @@ These findings apply directly to the `vcam` Docker image and `docker-compose.yml
 
 ### What the default image already has
 
-`python:3.12-slim` ships with `CapEff: 0xa80425fb` for the **root** user, which includes `cap_net_raw`. This means:
+Docker's default capability set gives the **root** user `CapEff: 0xa80425fb`, which includes `cap_net_raw`. This means:
 
 - **`AF_PACKET` raw sockets work out of the box** — no extra `cap_add` needed in `docker-compose.yml`.
 - `tcpdump` (once installed with `apt-get install tcpdump`) can capture immediately **when the process runs as root**.
@@ -268,15 +268,17 @@ The test environment used Docker's built-in `seccomp` profile (`name=seccomp,pro
 
 | Requirement | Mechanism | docker-compose.yml change? |
 |---|---|---|
-| `tcpdump` available | `apt-get install tcpdump` in Dockerfile | No |
-| Non-root capture | `setcap cap_net_raw+eip /usr/bin/tcpdump` in Dockerfile | No |
-| `libpcap` for Python | `apt-get install libpcap-dev` in Dockerfile | No |
+| `tcpdump` available | `apt-get install tcpdump` in Dockerfile (proposed, not applied) | No |
+| Non-root capture | `setcap cap_net_raw+eip /usr/bin/tcpdump` in Dockerfile (proposed, not applied) | No |
+| ~~`libpcap` for Python~~ | Dropped (plan DEP-001): scapy is pure Python | — |
 | Capture host NIC traffic | `network_mode: host` | Yes (optional, only if camera is on LAN) |
 | Promiscuous mode | Not needed | — |
 
 ---
 
 ## Suggested first commit sequence
+
+> Superseded: replay shipped as `replay_source.py`, `rtsp_replay.py` and the `Pacer` in `rtp_sender.py` (plan revision 1.1, §5), not as below, and the proxy was not built.
 
 | # | What to build | Why first |
 |---|---|---|

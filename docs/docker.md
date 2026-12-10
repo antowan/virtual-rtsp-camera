@@ -4,7 +4,7 @@ Pre-built multi-arch images (amd64 + arm64) are published to Docker Hub as
 [`konekuto/vcam`](https://hub.docker.com/r/konekuto/vcam):
 
 ```bash
-docker pull konekuto/vcam:latest   # or pin a version, e.g. konekuto/vcam:0.1.0
+docker pull konekuto/vcam:latest   # or pin a version, e.g. konekuto/vcam:0.10.0 (or 0.10)
 ```
 
 The repo also ships a `Dockerfile` (plus a `docker-compose.yml`) so you can build and
@@ -34,6 +34,9 @@ docker compose up -d --build
 ffprobe -rtsp_transport tcp rtsp://127.0.0.1:8554/cam1
 ```
 
+Capture cameras serve their exact streams on port 8600: add `-p 8600:8600`
+(or the port in `captures.port`) when you use them.
+
 Generate throwaway sample clips without a local ffmpeg:
 
 ```bash
@@ -58,10 +61,10 @@ docker run --rm --network none -i --entrypoint bash vcam:latest -s < scripts/smo
 It starts an empty engine, adds a camera, decodes a frame over loopback RTSP,
 then stops the streams and checks that the original daemon still answers.
 
-Multi-arch images (e.g. for aarch64 EdgeAI boxes):
+Multi-arch images (e.g. for aarch64 hosts such as a Jetson):
 
 ```bash
-docker buildx build --platform linux/arm64,linux/amd64 -t vcam:latest --push .
+docker buildx build --platform linux/arm64,linux/amd64 -t <registry>/<namespace>/vcam:latest --push .
 ```
 
 Each architecture's image pre-downloads its own MediaMTX binary, so both can run
@@ -134,7 +137,8 @@ directory works too if user 1000 (`vcam`) can write to it. A render unused for
 ## aarch64 deployment
 
 On aarch64 the CLI downloads the `linux_arm64` MediaMTX build automatically. Prefer a
-hardware encoder when transcoding on-device:
+hardware encoder when transcoding on-device, if the image's ffmpeg can use one
+(`vcam doctor` lists the usable encoders; NVENC needs an NVIDIA GPU):
 
 ```bash
 vcam run -c cameras.yaml --mode transcode --encoder h264_nvenc

@@ -21,7 +21,7 @@ services:
 
   # Optional TCP chaos testing proxy (Toxiproxy).
   # Run with: docker compose --profile chaos up -d
-  # Creates a TCP proxy on :8654 forwarding to vcam:8554 and exposes HTTP API on :8474.
+  # Exposes :8654 for a proxy you create through its HTTP API on :8474 (see docs/network-chaos.md).
   toxiproxy:
     image: ghcr.io/shopify/toxiproxy:2.11.0
     container_name: vcam-toxiproxy

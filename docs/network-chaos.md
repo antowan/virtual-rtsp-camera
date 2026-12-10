@@ -33,6 +33,9 @@ curl -s -X POST http://localhost:8474/proxies \
 ```
 
 Now connect your RTSP consumer or pipeline to `rtsp://localhost:8654/cam1`.
+Force RTSP over TCP on the client (for example `ffplay -rtsp_transport tcp …`):
+Toxiproxy only proxies TCP, so with UDP transport the RTP packets bypass it
+and only the RTSP signalling sees the toxics.
 
 ## 3. Inject fault scenarios (toxics)
 

@@ -2,15 +2,17 @@
 goal: RTSP traffic capture (proxy mode) and PCAP replay for virtual camera
 version: 1.1
 date_created: 2026-08-26
-date_updated: 2026-08-26
+date_updated: 2026-12-10
 owner: antoine-em
-status: 'Replay complete (Phases 1, 2, 4); proxy deferred (Phase 3)'
+status: 'Replay implemented (#8; shared timeline #54, scene replays #56, capture cameras #70); proxy (Phase 3) and TASK-021 not done'
 tags: [feature, architecture, networking, debugging]
 ---
 
 # Introduction
 
-![Status: In progress](https://img.shields.io/badge/status-In%20progress-yellow)
+![Status: Replay implemented](https://img.shields.io/badge/status-Replay%20implemented-green)
+
+> Replay shipped and has grown since this plan: a timeline shared by every reader (#54), replays as scene members (#56), capture cameras (#70, 0.9.0) and a capture size limit (`VCAM_MAX_CAPTURE_BYTES`). Proxy mode (Phase 3) and the end-to-end deployment test (TASK-021) were not done. The task tables below are kept as they were, with the corrections noted inline.
 
 This plan adds two complementary capabilities to `vcam`:
 
@@ -22,7 +24,7 @@ This plan adds two complementary capabilities to `vcam`:
 
 Revision 1.0 was reviewed before implementation and four load-bearing assumptions did not survive:
 
-- **`source: rtp://` does not exist.** MediaMTX v1.20.1 (the version pinned in `binaries.py`) spells it `udp+rtp://ip:port` and additionally requires a `rtpSDP:` path field. Path B1 as written would not have started.
+- **`source: rtp://` does not exist.** MediaMTX v1.20.1 (the version pinned in `binaries.py` at the time) spells it `udp+rtp://ip:port` and additionally requires a `rtpSDP:` path field. Path B1 as written would not have started.
 - **MediaMTX cannot be in the replay path at all.** MediaMTX depacketises RTP into media units and re-packetises per reader: new SSRC, new sequence numbers, new RTP timestamps, its own FU-A fragmentation. Every packet-level artefact the feature exists to reproduce — loss, reordering, fragmentation quirks, timestamp jumps, in-band parameter-set changes — is sanitised away. REQ-003 and "publish via MediaMTX" are mutually exclusive. **Replay therefore serves its own minimal RTSP server** (ALT-005).
 - **RTP is usually not on UDP/5004.** RTP ports are negotiated per-session in `SETUP`, and most real IP cameras negotiate `RTP/AVP/TCP`, which carries RTP `$`-framed *inside the RTSP TCP connection*. TASK-014's "filter UDP packets on port 5004" would find nothing in a typical capture. Both transports must be supported on the read side.
 - **Naive looping stalls the decoder.** Rewinding to the first packet replays the original sequence numbers and RTP timestamps, so the receiver sees a large backwards discontinuity. Loop replay must rewrite seq/timestamp per SSRC to stay monotonic.
@@ -45,7 +47,7 @@ Two dependencies were also dropped: `libpcap-dev` existed only to support a C bi
 - **REQ-010**: Replay must serve readers over both `RTP/AVP` (UDP) and `RTP/AVP/TCP` (interleaved), because DeepStream deployments use either.
 - **SEC-001**: PCAP files may contain credentials embedded in RTSP `DESCRIBE` / `ANNOUNCE` headers; the tool must log a warning when writing **or replaying** such a capture and must document redaction procedures.
 - **CON-001**: Must run on `linux/amd64` and `linux/arm64`. macOS support for development is required but performance is best-effort.
-- **CON-002**: No new mandatory system-level dependencies may be added to the Docker image beyond what ships in the base image (`python:3.12-slim`). PCAP file I/O must therefore be pure Python.
+- **CON-002**: No new mandatory system-level dependencies may be added to the Docker image beyond what ships in the base image (`python:<PYTHON_VERSION>-slim`). PCAP file I/O must therefore be pure Python.
 - **CON-003**: PCAP replay must not require a running `ffmpeg` process **and must not route through MediaMTX** — both re-packetise and would destroy the fidelity REQ-003 exists to guarantee. Replay owns its own RTSP listener.
 - **CON-004**: `scapy` must not be imported on the CLI hot path; it costs ~12 MB and a noticeable import delay, so it is loaded lazily inside the PCAP module only when a capture is actually touched.
 - **GUD-001**: Follow the existing module layout (`src/vcam/`); new source files must each have a single clear responsibility.
@@ -93,8 +95,8 @@ Two dependencies were also dropped: `libpcap-dev` existed only to support a C bi
 |------|-------------|-----------|------|
 | TASK-014 | **Add `replay_source.py`** at `src/vcam/replay_source.py`. Build a `ReplaySource` from a PCAP: (a) reassemble each TCP flow from `Datagram.tcp_seq`, tolerating retransmits and overlap; (b) scan the server→client stream for the RTSP handshake; (c) discover RTP endpoints from each `SETUP` response `Transport` header — `interleaved=a-b` for TCP, `server_port=a-b` for UDP — correlated to the request URI by `CSeq` (REQ-008); (d) collect the RTP packets of every track in capture order; (e) if no handshake is present, fall back to grouping plausible RTP by (flow, SSRC). | ✅ | 2026-08-26 |
 | TASK-015 | **SDP reconstruction** — extract the SDP from the captured `DESCRIBE` response and re-emit it with our own connection line and `a=control:` attributes while preserving `m=`, `a=rtpmap` and `a=fmtp` verbatim (the parameter sets are exactly what makes a fault reproducible). Fall back to a payload-type heuristic when the handshake was not captured, and honour a `--sdp FILE` override as the RISK-004 escape hatch. | ✅ | 2026-08-26 |
-| TASK-016 | **Add `rtsp_replay.py`** — a minimal threaded RTSP server implementing `OPTIONS`, `DESCRIBE`, `SETUP`, `PLAY`, `PAUSE`, `TEARDOWN`, `GET_PARAMETER` and `SET_PARAMETER`, serving both `RTP/AVP` (UDP) and `RTP/AVP/TCP` (interleaved) per REQ-010, with optional Basic auth reusing `AuthSpec`. Playback merges all tracks into one capture-ordered timeline and paces it with `Pacer`; looping applies per-SSRC seq/timestamp rewriting (REQ-009). | ✅ | 2026-08-26 |
-| TASK-017 | **Add `vcam replay` CLI command** in `cli.py`. Options: `--source FILE` (required), `--path TEXT`, `--host`, `--port INT` (default 8554), `--loop / --no-loop`, `--speed FLOAT`, `--sdp FILE`, `--username` / `--password`, `--list-tracks`. | ✅ | 2026-08-26 |
+| TASK-016 | **Add `rtsp_replay.py`** — a minimal threaded RTSP server implementing `OPTIONS`, `DESCRIBE`, `SETUP`, `PLAY`, `TEARDOWN`, `GET_PARAMETER` and `SET_PARAMETER` (`PAUSE` answers 501 by design), serving both `RTP/AVP` (UDP) and `RTP/AVP/TCP` (interleaved) per REQ-010, with optional Basic auth reusing `AuthSpec`. Playback merges all tracks into one capture-ordered timeline and paces it with `Pacer`; looping applies per-SSRC seq/timestamp rewriting (REQ-009). | ✅ | 2026-08-26 |
+| TASK-017 | **Add `vcam replay` CLI command** in `cli.py`. Options: `CAPTURE` (positional, required), `--path TEXT`, `--host`, `--port INT` (default 8554), `--loop / --no-loop`, `--rewrite-on-loop / --no-rewrite-on-loop`, `--shared-timeline` (added in #54), `--speed FLOAT`, `--sdp FILE`, `--username` / `--password`, `--list-tracks`. | ✅ | 2026-08-26 |
 | TASK-022 | **Supervisor integration** — a `replays:` entry in `cameras.yaml` makes the supervisor spawn `vcam replay` as a `ManagedProcess`, inheriting the existing restart backoff, health file and shutdown handling for free (PAT-001). | ✅ | 2026-08-26 |
 | TASK-023 | **Refactor `rtp_sender.py`** into a drift-free stoppable `Pacer` (absolute deadlines against a monotonic base, coarse sleep plus a short busy-wait tail, catch-up instead of accumulating lag) plus the UDP `RtpSender` used by the server. | ✅ | 2026-08-26 |
 
@@ -124,7 +126,7 @@ Two dependencies were also dropped: `libpcap-dev` existed only to support a C bi
 ## 4. Dependencies
 
 - **DEP-001**: ~~`libpcap` / `libpcap-dev`~~ — **removed**. Nothing links against it: `scapy` is pure Python and `tcpdump` bundles its own libpcap runtime. Keeping it would have added `-dev` packages to a runtime image that was deliberately slimmed for CVE reasons.
-- **DEP-002**: `scapy>=2.5` — pure-Python PCAP/PCAPNG reader and writer with link-layer decoding. Added to the main dependency list but imported lazily (CON-004) so the CLI hot path is unaffected.
+- **DEP-002**: `scapy>=2.8.0` — pure-Python PCAP/PCAPNG reader and writer with link-layer decoding. The optional extra `replay` (also in the dev group), imported lazily (CON-004) so the CLI hot path is unaffected.
 - **DEP-003**: Python stdlib only for the RTSP replay server (`socket`, `socketserver`, `threading`, `secrets`, `base64`). No async framework is introduced — the existing codebase is thread-based and mixing paradigms would complicate the supervisor.
 - **DEP-004**: ~~MediaMTX ≥ 1.6 for RTSP ANNOUNCE~~ — **not required by replay**, which never talks to MediaMTX. Still relevant to the deferred proxy work.
 
@@ -174,10 +176,10 @@ Two dependencies were also dropped: `libpcap-dev` existed only to support a C bi
 - **RISK-004**: **SDP mismatch on replay** — if the capture started after `SETUP`, SDP reconstruction falls back to a payload-type guess and a strict consumer may reject the stream. Mitigation: document capturing before the session starts, and provide `--sdp FILE`. `vcam replay --list-tracks` prints what was discovered without starting a server.
 - **RISK-005**: **Credential leakage in PCAP files** — RTSP `Authorization` / `WWW-Authenticate` headers and `rtsp://user:pass@host` URIs are recorded verbatim. Mitigation: the replay loader warns when it sees any of them, and the README documents `editcap` redaction.
 - **RISK-006**: **No RTCP sender reports** — the replay server does not emit RTCP SR, so a consumer relying on RTCP for wall-clock synchronisation across tracks may drift. Acceptable for the single-video-track case this feature targets; RTSP-level keepalives (`OPTIONS` / `GET_PARAMETER`) are answered so sessions do not time out. Revisit if a multi-track A/V capture needs lip-sync.
-- **RISK-007**: **Memory footprint** — the current loader holds a capture's RTP packets in memory to keep the timeline simple. A 60 s 10 Mbps capture is ~75 MB, which is fine on a 15 GB Jetson, but a multi-hour capture is not. Mitigation: documented limit; streaming re-read from disk per loop is the escape hatch if it becomes a problem.
+- **RISK-007**: **Memory footprint** — the current loader holds a capture's RTP packets in memory to keep the timeline simple. A 60 s 10 Mbps capture is ~75 MB, which is fine on a 15 GB Jetson, but a multi-hour capture is not. Mitigation: an enforced limit, 256 MiB by default and set with `VCAM_MAX_CAPTURE_BYTES`; streaming re-read from disk per loop is the escape hatch if it becomes a problem.
 - **ASSUMPTION-001**: ~~MediaMTX supports RTSP ANNOUNCE~~ — no longer relevant to replay.
 - **ASSUMPTION-002**: The target real IP cameras use standard RTP over TCP or UDP; proprietary RTSP extensions may not be transparently relayed without additional parsing (deferred proxy concern).
-- **ASSUMPTION-003**: A capture may contain multiple tracks of a single RTSP session; multiple *concurrent sessions* in one PCAP are out of scope for v1 — the loader takes the first session it finds and logs the others.
+- **ASSUMPTION-003**: A capture may contain multiple tracks of a single RTSP session; multiple *concurrent sessions* in one PCAP are out of scope for v1 — the loader takes the first session it finds.
 
 ---
 

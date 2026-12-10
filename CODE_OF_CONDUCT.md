@@ -59,7 +59,7 @@ representative at an online or offline event.
 ## Enforcement
 
 Instances of abusive, harassing, or otherwise unacceptable behavior may be
-reported via [GitHub Issues](https://github.com/antoine-em/virtual-rtsp-camera/issues/new/choose).
+reported via [GitHub Issues](https://github.com/antowan/virtual-rtsp-camera/issues/new/choose).
 All complaints will be reviewed and investigated promptly and fairly.
 
 All community leaders are obligated to respect the privacy and security of the

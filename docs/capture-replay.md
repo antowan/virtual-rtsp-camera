@@ -5,8 +5,9 @@ stream that made a specific decoder fall over on a specific site, on a Tuesday. 
 capture the real camera once and replay the packets.
 
 ```bash
-# 1. capture the camera's traffic (on a host that sees it)
-sudo tcpdump -i eth0 -s 0 -w camera.pcap host 192.168.1.64 and tcp port 554
+# 1. capture the camera's traffic (on a host that sees it); filter on the
+#    camera only, so RTP over UDP on negotiated ports is captured too
+sudo tcpdump -i eth0 -s 0 -w camera.pcap host 192.0.2.64
 
 # 2. inspect what is in there
 uv run vcam replay camera.pcap --list-tracks
@@ -15,6 +16,9 @@ uv run vcam replay camera.pcap --list-tracks
 uv run vcam replay camera.pcap --port 8600 --path cam1
 # -> rtsp://127.0.0.1:8600/cam1
 ```
+
+Reading captures needs the `replay` extra (scapy): `uv sync --extra replay`, or
+install `vcam[replay]`. A development checkout already has it.
 
 Replay does **not** go through MediaMTX or ffmpeg. `vcam` serves the capture from its own
 minimal RTSP server and puts the recorded packets on the wire untouched — same payload
@@ -48,7 +52,8 @@ independently of how the capture was made.
 
 | flag | what it does |
 | --- | --- |
-| `--port` | port for this replay's own listener — **required to be free**; a replay never shares the MediaMTX port |
+| `--host` | address to listen on (default all interfaces) |
+| `--port` | port for this replay's own listener (default 8554) — **must be free**, so pass another port when MediaMTX runs; a replay never shares the MediaMTX port |
 | `--path` | RTSP path (defaults to the capture's file stem) |
 | `--loop` / `--no-loop` | repeat forever (default) or serve once and stop |
 | `--rewrite-on-loop` | keep sequence numbers and RTP timestamps monotonic across loops (default) |

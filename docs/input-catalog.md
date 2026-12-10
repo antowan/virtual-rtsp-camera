@@ -25,9 +25,10 @@ Implemented:
   `DELETE /ingest` and the `ingest` event, described in
   [Simulator ingest](camera-model.md#simulator-ingest); `ingest()`,
   `ingest_manifest()`, `put_ingest()` and `delete_ingest()` in the Python
-  client; and `vcam ingest`. Three points differ from the first proposal
+  client; and `vcam ingest`. Four points differ from the first proposal
   and are marked below: the two writes, feeds listed while a camera reads
-  them, and the address a manifest camera reads.
+  them, the address a manifest camera reads, and the `host` query of an
+  ingest that listens on every interface.
 
 - **`network-inputs`.** The `inputs` section of a version 2 file, the
   `input://` source, the six `/inputs` endpoints and the `input` event,
@@ -44,6 +45,13 @@ Implemented:
   `describe`. It is tested against a fake device on loopback; the spike
   against real cameras is not finished (see [Order of work](#order-of-work)).
   The points that differ from the first proposal are marked below.
+
+Not implemented yet:
+
+- **Local devices** (step 5). Encoder detection (`encoders`) is merged for
+  the release after 0.10.0; device cameras (`device-cameras`) are proposed.
+- **The hardware check of step 4**: the scan and the lookup against real
+  cameras of two vendors.
 
 Clients follow each engine release. This document describes what they
 get from the API ([Clients](#clients)), not how they show it.
@@ -95,7 +103,7 @@ Out of scope:
   referenced by ID, because they hold credentials
   (see [Network cameras](#network-cameras)).
 
-## What exists today
+## What existed before this proposal (0.8.0)
 
 Checked on the 0.8.0 release, on `main`, and on the unmerged branches named
 below, before any part of this proposal was implemented.
@@ -103,7 +111,7 @@ below, before any part of this proposal was implemented.
 | Input | Engine | Catalog |
 | --- | --- | --- |
 | Video file | `file` sensor | `GET /assets` and `POST /assets/probe` over `control.media_roots` (capability `assets`) |
-| Network capture | `replays:` entries, read-only in the API. As a sensor source: on `main` for 0.9.0 (capability `capture-cameras`) | `/assets` lists and probes `.pcap` and `.pcapng` |
+| Network capture | `replays:` entries, read-only in the API. As a sensor source: shipped in 0.9.0 (capability `capture-cameras`) | `/assets` lists and probes `.pcap` and `.pcapng` |
 | Simulator feed | `ingest` section: a separate MediaMTX the simulator publishes to, and cameras that relay it | `vcam import-sim` reads the simulator's manifest; CLI only, writes a version 1 file |
 | Network camera | Relay of `rtsp://` and `udp://` URLs | None |
 | Local device | None. Proposed in [Device cameras](device-cameras.md), not implemented | None |
@@ -147,7 +155,7 @@ document (`/config/plan` and `/config/apply`) or by editing the file.
 
 Nothing to add. [Capture cameras](capture-cameras.md) makes a capture a
 sensor source (capability `capture-cameras`), and `/assets` already lists
-and probes captures. The engine part is on `main` for 0.9.0; its
+and probes captures. The engine part shipped in 0.9.0; its
 [implementation status](capture-cameras.md#implementation-status) lists
 what is still to come.
 
@@ -412,8 +420,8 @@ way from a typed URL.
 ## Local devices
 
 Nothing to add. [Device cameras](device-cameras.md) proposes `GET /devices`,
-`POST /devices/probe` and the `device://` source (capabilities `encoders`
-and `device-cameras`). It rests on the same rule as this proposal: a device
+`POST /devices/probe` and the `device://` source (capability
+`device-cameras`; its encoder detection, `encoders`, is already merged). It rests on the same rule as this proposal: a device
 belongs to the engine's host. A client on a laptop connected to a remote
 engine lists that engine's devices, not the laptop's webcam.
 
@@ -438,8 +446,8 @@ Additions to existing resources:
 - **Sensors and streams** accept `input://` sources. Sensors gain the
   read-only field `input`.
 - **Codes:** `input_not_found` for a reference to an unknown input or
-  rendition, `input_in_use`, `scan_busy`, and the three `onvif_` errors of
-  the lookup.
+  rendition, `input_in_use`, `scan_busy`, `scan_blocked`, and the three
+  `onvif_` errors of the lookup.
 - **Plans** list the cameras restarted by a change to an input.
 - **Events:** `ingest`, and `input` when a saved input is added, changed or
   removed.
@@ -582,23 +590,24 @@ By readiness. Steps 1 to 3 are small engine additions, and steps 4 and 5
 each start with a spike. Clients follow each step once its engine release
 is out.
 
-1. **Video files.** `asset-roots`.
+1. **Video files.** `asset-roots`. *Done in 0.10.0.*
 2. **Captures.** Release 0.9.0, which holds the engine part of
-   [capture cameras](capture-cameras.md).
-3. **Simulator feeds.** `ingest-feeds`.
+   [capture cameras](capture-cameras.md). *Done in 0.9.0.*
+3. **Simulator feeds.** `ingest-feeds`. *Done in 0.10.0.*
 4. **Network cameras.** `network-inputs`: saved inputs first, which need no
-   network code, then scan and lookup (`onvif-discovery`).
+   network code, then scan and lookup (`onvif-discovery`). *Done in 0.10.0,
+   except the hardware check below.*
 5. **Local devices.** The device cameras proposal: encoder detection, then
-   devices.
+   devices. *Encoder detection is merged for the release after 0.10.0;
+   devices are proposed.*
 
 To settle before the step it blocks:
 
 - **Step 1.** Whether macOS asks for access when the engine lists a root
   under Documents, Desktop, Downloads or an external volume.
-- **Step 3.** With the simulator team: that the current Unity build
-  publishes to the ingest and writes the manifest as described, and
-  whether it needs another protocol. *Settled by reading the simulator's
-  source:* it publishes H.264 over RTSP/TCP to
+- **Step 3.** That the simulator publishes to the ingest and writes the
+  manifest as described, and whether it needs another protocol. *Settled:*
+  it publishes H.264 over RTSP/TCP to
   `sim/<camera-id>` as user `sim`, only when it is given a stream URL, and
   writes `sim-streams.json` with schema `eais-sim-streams/1` and an
   `ingest_url` without credentials. It needs no other protocol today. A
@@ -606,12 +615,13 @@ To settle before the step it blocks:
   `GET /ingest` lists it once it publishes.
 - **Step 4.** A spike of the scan and the lookup against two real cameras,
   and the local network prompt of macOS for an engine run by a signed app,
-  including for the relays that exist today. *Partly settled:* one probe on the development
-  network found no camera, as the cameras were on another network, and a
-  Windows PC answered it (hence the filter above). The lookup against two
-  vendors and the prompt are still to run; an ad-hoc signed build may be
-  asked again after each rebuild. The engine was built against a fake
-  device meanwhile.
+  including for the relays that exist today. *Partly settled:* one probe on
+  a network without ONVIF cameras found none, and a Windows PC answered it
+  (hence the filter above). A signed app that runs the engine raised the
+  local network prompt in its own name when it scanned, and once allowed,
+  the scan ran; an ad-hoc signed build may be asked again after each
+  rebuild. The lookup against two vendors is still to run. The engine was
+  built against a fake device meanwhile.
 - **Step 5.** The five checks listed in the device cameras proposal.
 
 ## Alternatives considered
@@ -632,8 +642,8 @@ To settle before the step it blocks:
 - **Scanning in the background** to keep the list fresh. It sends traffic
   nobody asked for on a network the engine may only be a guest on.
   Rejected.
-- **Sharing code with ONVIF device emulation.** The plan on branch
-  `antowan-onvif-camera-profiles` makes vcam answer as an ONVIF device,
+- **Sharing code with ONVIF device emulation.** A separate plan for ONVIF
+  device emulation makes vcam answer as an ONVIF device,
   through a separate sidecar. It serves the calls this proposal makes, so
   it is a good test peer once it exists, but the two share no code.
 

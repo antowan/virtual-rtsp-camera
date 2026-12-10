@@ -216,9 +216,11 @@ certification or maximum-skew SLA**:
   includes a future-access-point wait, output setup and reader reconnect latency.
 - This is small synthetic video on the local host, not a resolution/load,
   architecture, hardware-encoder, or arbitrary-network certification.
-- Transcoding, audio, HEVC, variable frame rate, unequal scene windows, user
-  offsets, simulations, persistent epoch across host restart, and production
-  configuration/API integration are not implemented.
+- This harness does not exercise transcoding, audio, HEVC, variable frame
+  rate, unequal scene windows, user offsets, simulations or a persistent
+  epoch across host restart. The production backend
+  ([Synchronized playback](synchronized-playback.md)) adds the configuration,
+  the API, and rendered transcode and effect members.
 - The MediaMTX server and coordinator remain shared infrastructure. Isolated
   camera workers do not isolate a server/host failure.
 
@@ -228,7 +230,8 @@ remaining gates, not on the presence of a passing timing-helper unit test.
 ## Example observations
 
 Serial 44-second local experiments using PyAV 16.1.0 (libavformat 62.3.100,
-libavcodec 62.11.100), MediaMTX 1.20.1 and a macOS x86_64 Python process produced
+libavcodec 62.11.100), MediaMTX 1.20.1 and a macOS x86_64 Python process (the
+versions at the time of the experiment) produced
 the following observations. All used the generated 192x96, 30 fps profile above.
 They are reproducible commands, not portable acceptance guarantees.
 
@@ -271,6 +274,12 @@ process is a useful baseline, but shares a process failure domain and can couple
 outputs under backpressure; it is not the chosen isolation boundary. This
 prototype instead keeps one persistent libavformat output per isolated worker,
 sharing only the scene epoch and scheduling contract.
+
+*Historical: written before the approach was integrated into the engine
+(0.5–0.8). The backend now has admission, configuration, the API, health
+reporting and rendered members; see
+[Synchronized playback](synchronized-playback.md). RTP wrap, representative
+loads and host failures remain open.*
 
 A production backend would need asset admission (scene windows, rational rates,
 verified access points and offset policy), robust bounded control/telemetry,

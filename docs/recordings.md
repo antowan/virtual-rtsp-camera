@@ -16,7 +16,8 @@ list what was recorded and download any time range as an MP4.
 Out of scope for 5b:
 
 - RTSP replay of recordings (ONVIF Profile G, `Range` and `Rate-Control`
-  headers). That belongs with ONVIF identity (5d).
+  headers). That belongs with ONVIF identity, planned next (see
+  [Phases](camera-model.md#phases)).
 - Event- or motion-triggered recording. 5b records continuously.
 - Recording capture replays. They run their own RTSP server, not MediaMTX.
 
@@ -173,7 +174,7 @@ retention. The image runs as a non-root user; the volume must be writable by it.
   later as an option for clocked file cameras.
 - **Exposing MediaMTX's playback server directly.** Every MediaMTX instance
   has its own port, and its listing does not use camera IDs. Clients under
-  test that need device-side access will get it from ONVIF Profile G in 5d,
+  test that need device-side access will get it from ONVIF Profile G, with ONVIF identity,
   which can reuse the same archive.
 - **Recording in vcam with a second ffmpeg per stream.** That doubles reads and
   processes; MediaMTX records from the stream it already serves.
