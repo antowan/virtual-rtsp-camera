@@ -745,7 +745,12 @@ class ControlClientV2:
         return self.http.events(last_event_id)
 
     def doctor(self) -> dict[str, Any]:
+        """The engine's tools, and its encoders tested again (``encoders`` when listed)."""
         return _object(self.http.request("POST", "diagnostics/doctor", {}), "doctor")
+
+    def encoders(self) -> dict[str, Any]:
+        """The tested encoders and what ``encoder: auto`` picks (capability ``encoders``)."""
+        return _object(self.http.request("GET", "encoders"), "encoders")
 
     def probe(
         self,

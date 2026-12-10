@@ -82,7 +82,10 @@ class VideoSettings(BaseModel):
     codec: VideoCodec = VideoCodec.H264
     encoder: str | None = Field(
         default=None,
-        description="Explicit ffmpeg encoder, e.g. h264_nvenc. Overrides `codec`.",
+        description=(
+            "Explicit ffmpeg encoder, e.g. h264_nvenc, overriding `codec`; or `auto`, "
+            "the usable hardware encoder for `codec`, else the software one."
+        ),
     )
     resolution: str | None = Field(default=None, description="WIDTHxHEIGHT, e.g. 1280x720")
     fps: float | None = Field(default=None, gt=0, le=240)
@@ -110,6 +113,7 @@ class VideoSettings(BaseModel):
 
     @property
     def ffmpeg_encoder(self) -> str:
+        """The encoder named by these settings; ``auto`` is resolved by :mod:`vcam.encoders`."""
         return self.encoder or ENCODER_BY_CODEC[self.codec]
 
     def scale_size(self) -> tuple[int, int] | None:
@@ -175,9 +179,11 @@ def render_problems(video: VideoSettings, simulation: SimulationSpec) -> list[st
     problems = []
     if video.fps is not None:
         problems.append("video fps (a stream on a clock keeps its sensor's frame rate)")
-    if video.encoder is None and video.codec is not VideoCodec.H264:
+    # `auto` takes the software encoder of the codec on a clock.
+    named = video.encoder not in (None, "auto")
+    if not named and video.codec is not VideoCodec.H264:
         problems.append(f"codec {video.codec.value} (clocks publish H.264)")
-    if video.encoder is not None and "264" not in video.encoder:
+    if named and video.encoder is not None and "264" not in video.encoder:
         problems.append(f"encoder {video.encoder} (clocks publish H.264)")
     if simulation.mode in TIMING_EFFECTS:
         problems.append(f"simulation {simulation.mode.value} (it changes timing)")

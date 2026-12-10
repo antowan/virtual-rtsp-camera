@@ -165,7 +165,11 @@ event follows each change. See
 [Saved inputs](camera-model.md#saved-inputs). With capability
 `onvif-discovery`, `POST /inputs/scan` finds ONVIF cameras and
 `POST /inputs/describe` reads one's stream URLs; see
-[ONVIF discovery](camera-model.md#onvif-discovery). v2 events (`camera`, `stream`, `scene`, plus `engine`
+[ONVIF discovery](camera-model.md#onvif-discovery). With capability
+`encoders`, `GET /encoders` lists the encoders the engine's ffmpeg can use,
+hardware ones included, and what `encoder: auto` picks; the doctor tests
+them again, plans name what `auto` resolves to, and a stream's state names
+its encoder. See [Encoders](camera-model.md#encoders). v2 events (`camera`, `stream`, `scene`, plus `engine`
 and `config`) name cameras by ID and have their own cursors; a v1
 `Last-Event-ID` returns `409 event_cursor_wrong_instance`.
 

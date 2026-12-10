@@ -27,6 +27,26 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Encoder detection** (capability `encoders`). The engine tests which
+  encoders its ffmpeg can really use, VideoToolbox on macOS and NVENC on
+  Linux included, with a short encode of a test pattern. `GET /api/v2/encoders`
+  lists them, `POST /diagnostics/doctor` tests them again, and `vcam doctor`
+  prints them, on this machine or on an engine.
+- **`encoder: auto`** in a stream's `video` settings picks the usable hardware
+  encoder for its codec, or the software one. A stream rendered on a clock
+  keeps the software encoder. Plans name what `auto` resolves to (`encoders`)
+  and warn with `encoder_unusable` when a named encoder failed its test
+  (`warnings`); a stream's state names the encoder it runs (`encoder`).
+- `encoders()` in the Python client.
+
+### Changed
+
+- A stream that names a VideoToolbox encoder encodes with `-realtime 1 -bf 0`,
+  and its `-maxrate` and `-bufsize` are 1.5x its bitrate: capped at the
+  bitrate, VideoToolbox delivered about 70 % of it.
+
 ## [0.10.0] - 2026-12-09
 
 ### Added

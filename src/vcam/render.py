@@ -24,8 +24,10 @@ import time
 from fractions import Fraction
 from pathlib import Path
 
+from . import encoders
 from .binaries import cache_dir
-from .ffmpeg import SOFTWARE_ENCODERS, _double_bitrate, _effective_bitrate, simulation_filters
+from .encoders import SOFTWARE_ENCODERS
+from .ffmpeg import _double_bitrate, _effective_bitrate, simulation_filters
 from .models import (
     CameraSpec,
     SimulationMode,
@@ -103,7 +105,8 @@ def render_recipe(camera: CameraSpec, rate: Fraction) -> list[str]:
         if camera.simulation.mode is SimulationMode.DEGRADED
         else max(1, round(DEFAULT_GOP_SECONDS * rate))
     )
-    encoder = video.ffmpeg_encoder
+    # A render loops frame-locked: `auto` takes the software encoder here.
+    encoder = encoders.resolve(video, on_clock=True)
     # Frames already arrive one per tick, so constant-rate output neither drops
     # nor repeats any; it makes the muxer record the exact rate, which some
     # ffmpeg releases (7.1) otherwise derive without the last frame.

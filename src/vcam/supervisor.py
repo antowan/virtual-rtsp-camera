@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from . import encoders
 from .capture_server import read_json, spec_hash, write_json
 from .errors import ProbeError, SupervisorError, VcamError
 from .ffmpeg import build_sensor_command, effective_mode
@@ -679,6 +680,8 @@ class Supervisor:
         self.mediamtx_binary = mediamtx_binary
         self.work_dir = work_dir
         self.ffmpeg = ffmpeg
+        # `encoder: auto` resolves against what this ffmpeg can really use.
+        encoders.configure(ffmpeg)
         self.ffprobe = ffprobe
         self.ffmpeg_log_level = ffmpeg_log_level
         self.health_file = health_file
@@ -2012,6 +2015,13 @@ class Supervisor:
                     "name": runtime.camera.name,
                     "url": runtime.read_url,
                     "mode": runtime.mode.value,
+                    "encoder": (
+                        encoders.resolve(
+                            runtime.camera.video, on_clock=runtime.camera.sync_group is not None
+                        )
+                        if runtime.mode is StreamMode.TRANSCODE
+                        else None
+                    ),
                     "source": display_source(runtime.camera.source),
                     "state": self._camera_state(runtime),
                     "running": runtime.process.running,

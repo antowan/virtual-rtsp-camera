@@ -1,6 +1,8 @@
 # Device cameras and encoder detection (camera model v2)
 
-> **Status: proposed.** Nothing here is implemented yet. It adds to the
+> **Status: partly implemented.** Encoder detection (`encoders`) is
+> implemented, as [Encoders](camera-model.md#encoders) describes; device
+> cameras (`device-cameras`) are proposed. It adds to the
 > [camera model v2](camera-model.md) under two new capabilities, `encoders`
 > and `device-cameras`, following its
 > [compatibility rules](camera-model.md#compatibility): a new `kind` value,
@@ -75,15 +77,58 @@ uses today:
 Not checked yet, and to settle with a spike before implementation:
 
 1. **Opening the camera** through the engine, with a main and a sub stream.
-   It was not run here: it turns the camera on and raises an OS prompt.
+   *Settled* on the MacBook Pro Camera: one ffmpeg read
+   `-f avfoundation -framerate 30 -video_size 1280x720 -pixel_format nv12`,
+   split it, and published a 1280x720 main with `h264_videotoolbox` and a
+   640x360 sub with `libx264` through MediaMTX. Both were readable after
+   5 s and 10 s, and 60 of 60 frames decoded on each.
 2. **Permission in VCam Studio.** That a signed, hardened app with the
    camera usage string and entitlement gets the prompt under its own name
    when Homebrew's ffmpeg, started by the engine, opens the camera.
+   *Partly settled.* macOS asks the app responsible for the process, not
+   ffmpeg: the same command run from Terminal raised a prompt for Terminal,
+   and once allowed, ran. Run under an app that declares no camera usage,
+   it raised no prompt at all: ffmpeg printed the device's formats and then
+   waited for access forever, and ignored `SIGTERM` while waiting. So:
+   - VCam Studio must ask for access itself (the bridge's
+     `request-camera-access`) before it turns devices on, as
+     [Desktop app](#desktop-app) plans.
+   - The engine must stop a device ffmpeg with `SIGKILL` after a deadline,
+     in probe and at start, and report `device_unavailable`.
+   - Still to check on a signed build (this Mac has no signing identity):
+     that the prompt names VCam Studio, and what an engine under `launchd`
+     gets.
 3. **Listing a device's formats on macOS.** ffmpeg prints them only when an
    open fails on an unsupported format. Whether that needs camera access
-   decides how [probe](#control-api-v2) behaves.
+   decides how [probe](#control-api-v2) behaves. *Settled:* it needs no
+   access. With camera access never asked for:
+   - An unsupported `-video_size` (`1x1`) makes ffmpeg print the sizes and
+     frame-rate ranges and exit at once, without turning the camera on:
+     `640x480`, `1280x720`, `1920x1080`, `1080x1920`, `1760x1328`,
+     `1328x1760` and `1552x1552`, each at 15 to 30 fps.
+   - A supported size with an unsupported `-pixel_format` prints the pixel
+     formats (`uyvy422`, `yuyv422`, `nv12`, `0rgb`, `bgr0`), but ffmpeg
+     then goes on to open the camera, so probe must kill it once the list is
+     printed.
+
+   The device list also shows `MacBook Pro Desk View Camera`, a second
+   device of the same camera, and `Capture screen 0`, which the backend
+   drops.
 4. **Rate control and keyframes** of the VideoToolbox encoders against the
-   settings a stream can set (`bitrate`, `gop`).
+   settings a stream can set (`bitrate`, `gop`). *Settled* on a MacBook Pro
+   (Apple M5 Pro, macOS 26.6, ffmpeg 9.1), with 10 s of a 720p30 test
+   pattern, clean and with noise, at 800k, 2M and 4M:
+   - Keyframes fall exactly every `gop` frames with `-g` and `-keyint_min`,
+     as with libx264.
+   - With `-maxrate` equal to `-b:v`, as libx264 gets, VideoToolbox lands at
+     about 70 % of the bitrate (1.40 Mb/s for 2M).
+   - With `-b:v` alone the average is on target, but a noisy picture peaks
+     at about twice the bitrate over one second.
+   - With `-maxrate` and `-bufsize` at 1.5x the bitrate, the average is on
+     target and the one-second peak is 1.2x to 1.4x the bitrate, against
+     1.1x to 1.2x for libx264. `-constant_bit_rate 1` peaks higher.
+
+   So VideoToolbox gets `-maxrate` and `-bufsize` at 1.5x the bitrate.
 5. **v4l2** in the Docker image with a USB camera passed in, and
    `h264_nvenc` on the Linux workstation.
 
@@ -134,10 +179,11 @@ change is planned, and the plan and the stream's state name the result.
 | Encoder | Options added | Notes |
 | --- | --- | --- |
 | `libx264`, `libx265` | `-preset <preset> -tune zerolatency` | As today |
-| `*_videotoolbox` | `-realtime 1 -bf 0` | `preset` does not apply; the plan says so |
+| `*_videotoolbox` | `-realtime 1 -bf 0`, and `-maxrate` and `-bufsize` at 1.5x `bitrate` | `preset` does not apply (check 4) |
 | `*_nvenc` | Set from the live test | `preset` does not apply |
 
-`bitrate`, `gop` and `-pix_fmt yuv420p` apply to every encoder as today.
+`bitrate`, `gop` and `-pix_fmt yuv420p` apply to every encoder as today;
+only VideoToolbox gets a different rate cap.
 
 ## Configuration
 

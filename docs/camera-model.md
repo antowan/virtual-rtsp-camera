@@ -407,7 +407,7 @@ replays:
 | `path` | `<camera-id>/<name>` | RTSP path; one or more ID segments joined by `/` |
 | `source` | none | Pre-encoded or upstream rendition of the sensor (see above); `input://<id>/<rendition>` for a rendition of a [saved input](#input) |
 | `mode` | `auto` | `auto`, `copy` or `transcode`; effects force `transcode` |
-| `video` | none | v1 video settings: codec, encoder, resolution, fps, bitrate, gop, preset |
+| `video` | none | v1 video settings: codec, encoder, resolution, fps, bitrate, gop, preset; `encoder: auto` picks a hardware encoder (capability `encoders`; see [Encoders](#encoders)) |
 | `audio` | `false` | Publish the audio track; not on a clock |
 | `transport` | `tcp` | Transport from the publisher to the media server |
 
@@ -493,7 +493,7 @@ engine without the field serves v1 only.
 | `GET /urls` | `[{camera, stream, kind, url}]` and `[{replay, kind, url}]`, without credentials |
 | `GET /config`, `POST /config/plan`, `/config/reload`, `/config/apply` | As v1, with v2 documents |
 | `GET /operations/{id}`, `/logs`, `/events` | As v1 |
-| `POST /diagnostics/doctor`, `/diagnostics/probe` | Probe accepts `{"source":…}` or `{"camera":id,"sensor":id}` |
+| `POST /diagnostics/doctor`, `/diagnostics/probe` | Probe accepts `{"source":…}` or `{"camera":id,"sensor":id}`; the doctor tests the encoders again (capability `encoders`) |
 | `GET /assets`, `POST /assets/probe` | Files under configured media roots (capability `assets`; see [Assets](#assets)) |
 | `PUT /assets/roots` | Replace the media roots (capability `asset-roots`; see [Assets](#assets)) |
 | `GET /ingest`, `POST /ingest/manifest` | The simulator ingest, the feeds publishing to it, and the cameras a simulator manifest describes (capability `ingest-feeds`; see [Simulator ingest](#simulator-ingest)) |
@@ -502,6 +502,7 @@ engine without the field serves v1 only.
 | `POST /inputs`, `PUT /inputs/{id}`, `PATCH /inputs/{id}`, `DELETE /inputs/{id}` | Save, replace, change or remove an input (capability `network-inputs`) |
 | `POST /inputs/scan` | ONVIF devices on the network or at an address (capability `onvif-discovery`; see [ONVIF discovery](#onvif-discovery)) |
 | `POST /inputs/describe` | A device's identity, stream URLs and a draft input (capability `onvif-discovery`) |
+| `GET /encoders` | The encoders the engine's ffmpeg can use, and what `encoder: auto` picks (capability `encoders`; see [Encoders](#encoders)) |
 
 ### Compatibility
 
@@ -828,6 +829,61 @@ network and reads their stream URLs, so a client saves a camera as an
   and certificates are not checked, as for a relay. The XML parser refuses
   DTDs and entities.
 
+### Encoders
+
+Capability `encoders`. A transcoded stream uses `libx264` or `libx265` unless
+`video.encoder` names another ffmpeg encoder. The engine tests which encoders
+its ffmpeg can really use, hardware ones included, and `encoder: auto` picks
+one:
+
+| Platform | H.264 | H.265 |
+| --- | --- | --- |
+| macOS | `h264_videotoolbox` | `hevc_videotoolbox` |
+| Linux | `h264_nvenc` | `hevc_nvenc` |
+| Any | `libx264` | `libx265` |
+
+- **Detection.** Each candidate that `ffmpeg -encoders` lists is tested with
+  a 30-frame encode of a 640x360 test pattern, with the options the engine
+  would use, and has 10 s to finish. Being listed is not enough: an NVENC
+  build without a GPU lists `h264_nvenc` and fails to open it. Detection runs
+  on first need (`GET /encoders`, a stream with `encoder: auto`), its result
+  is kept while the engine runs, and `POST /diagnostics/doctor` runs it
+  again.
+- **`auto`** is the first usable hardware encoder for the stream's `codec`,
+  or the software one when there is none. A stream rendered on a clock
+  (`sync-transcode`) always gets the software encoder: renders loop
+  frame-locked, and no hardware encoder has been checked for that. An unset
+  `encoder` keeps meaning the software encoder, so existing files produce the
+  same bitstream.
+- **Failure.** A hardware encoder that fails while running fails its stream
+  like any publisher error; the engine does not switch encoder on its own.
+- **Options.** The software encoders get `-preset` and `-tune zerolatency`
+  as before. VideoToolbox gets `-realtime 1 -bf 0` and no preset, and its
+  `-maxrate` and `-bufsize` are 1.5x `bitrate`: capped at `bitrate`, it
+  lands at about 70 % of it. Other encoders get `bitrate` and `gop` only.
+
+`GET /encoders`:
+
+```json
+{
+  "encoders": [
+    {"name": "h264_videotoolbox", "codec": "h264", "hardware": true, "usable": true},
+    {"name": "hevc_videotoolbox", "codec": "h265", "hardware": true, "usable": true},
+    {"name": "libx264", "codec": "h264", "hardware": false, "usable": true},
+    {"name": "libx265", "codec": "h265", "hardware": false, "usable": true}
+  ],
+  "auto": {"h264": "h264_videotoolbox", "h265": "hevc_videotoolbox"}
+}
+```
+
+`encoders` lists the candidates of the engine's platform; one its ffmpeg does
+not list is `usable: false`. The doctor's report carries the same object
+under `encoders`, or `null` without ffmpeg. A plan names what `auto`
+resolves to for each stream that asks for it (`encoders`), and warns with
+`encoder_unusable` when a named encoder failed detection (`warnings`); see
+[Impact and confirmation](#impact-and-confirmation). A running stream reports
+the encoder it uses in its state.
+
 ### Impact and confirmation
 
 Every configuration change (`POST`, `PUT`, `PATCH`, `DELETE` on cameras and
@@ -875,7 +931,9 @@ from `GET /scenes/{id}` when asking for confirmation.
   "scenes": [{"id": "entrance", "effect": "reform"}],
   "servers": [],
   "replays": [],
-  "restart_required": []
+  "restart_required": [],
+  "encoders": [{"camera": "gate", "stream": "sub", "encoder": "h264_videotoolbox"}],
+  "warnings": []
 }
 ```
 
@@ -885,6 +943,12 @@ Scene effects: `form`, `reform`, `dissolve`, `none`. Server and replay effects:
 restarts only because of something else carries a `reason`. For a scene, the
 reason follows the scene's effect: `scene entrance forms`, `scene entrance
 re-forms` or `scene entrance dissolves`.
+
+With capability `encoders`, `encoders` names what `encoder: auto` resolves
+to for each stream that sets it, and `warnings` lists
+`{camera, stream, code, message}` entries; `encoder_unusable` says that a
+named encoder failed its test. A warning does not refuse the change. See
+[Encoders](#encoders).
 
 A dry run and a refused disruptive change both keep their plan: apply it with
 `POST /config/apply` (`plan_id`, `allow_disruption`) instead of repeating the
@@ -927,8 +991,8 @@ keep.
     "status": "running",
     "streams": [
       {"name": "main", "status": "running", "effective_mode": "copy",
-       "url": "rtsp://host:8554/gate/main", "generation": 3, "restarts": 0,
-       "last_error": null}
+       "encoder": null, "url": "rtsp://host:8554/gate/main", "generation": 3,
+       "restarts": 0, "last_error": null}
     ]
   }
 }
@@ -938,7 +1002,9 @@ keep.
 `sync_sensors: false`), `kind` (`file`, `rtsp` or `udp`),
 `credentials` and `state` are read-only, as is a sensor's `input`, present
 when its source is a [saved input](#saved-inputs). Scene membership is edited
-through `/scenes`.
+through `/scenes`. A stream's `encoder` in `state` is the encoder its running
+publisher uses, with `auto` resolved, and `null` when it copies its source or
+is not running (capability `encoders`).
 
 Stream `status` is `starting`, `running`, `restarting`, `stopped`, `suspended`,
 `waiting-for-source`, `failed` or `unknown`. The engine normalizes runtime
@@ -1083,16 +1149,17 @@ feature whose capability is missing; they do not probe for `404`.
 | `ingest-feeds` | The simulator ingest and its feeds (`/ingest`), and the `ingest` event ([Simulator ingest](#simulator-ingest)) |
 | `network-inputs` | Saved inputs (`/inputs`), `input://` sources and the `input` event ([Saved inputs](#saved-inputs)) |
 | `onvif-discovery` | Finding ONVIF cameras and reading their stream URLs (`/inputs/scan`, `/inputs/describe`) ([ONVIF discovery](#onvif-discovery)) |
+| `encoders` | Encoder detection (`GET /encoders`), `encoder: auto`, and the encoders in the doctor, plans and stream state ([Encoders](#encoders)) |
 | `config-plan`, `diagnostics`, `sse` | As v1 |
 | `replay-scenes` | Capture replays as scene members, on one shared timeline |
 | `camera-credentials` | Per-camera `auth`, changed without restarting streams |
 | `capture-cameras` | Network captures as sensor sources, with an exact stream on the capture port ([Capture cameras](capture-cameras.md)) |
-| `network-faults`, `recordings`, `encoders`, `device-cameras`, `destinations`, `metrics` | Reserved for later phases |
+| `network-faults`, `recordings`, `device-cameras`, `destinations`, `metrics` | Reserved for later phases |
 
 Capabilities are offered from 0.8.0, the first release with `/api/v2`, except
 the reserved ones and these: `camera-credentials` and `capture-cameras` come
 in 0.9.0, `asset-roots`, `ingest-feeds`, `network-inputs` and
-`onvif-discovery` in 0.10.0. A feature
+`onvif-discovery` in 0.10.0, and `encoders` in the release after it. A feature
 added later comes with a new capability; a client hides it on engines that do
 not list it.
 
@@ -1160,10 +1227,11 @@ feature is in parentheses.
   sensor source next to files and live URLs, with an exact stream on a shared
   capture port and derived streams on the camera's port.
 - **Device cameras and encoder detection** (`device-cameras`, `encoders`),
-  proposed in [Device cameras](device-cameras.md) for a release after
-  0.10.0: a camera attached to the engine's host becomes a sensor
-  source, and the engine detects the encoders its ffmpeg can use, hardware
-  ones included.
+  described in [Device cameras](device-cameras.md) for a release after
+  0.10.0: the engine detects the encoders its ffmpeg can use, hardware ones
+  included (`encoders`, implemented; see [Encoders](#encoders)), and a camera
+  attached to the engine's host becomes a sensor source (`device-cameras`,
+  proposed).
 - **Destinations** (`destinations`), proposed in
   [Destinations](destinations.md): the engine sends a stream to a service
   outside it, such as a YouTube live stream or an RTMP server, started and

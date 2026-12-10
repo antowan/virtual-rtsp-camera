@@ -47,6 +47,7 @@ cameras:
       gop: 30
       preset: veryfast
       # encoder: h264_nvenc    # explicit ffmpeg encoder, overrides `codec`
+      # encoder: auto          # version 2: the usable hardware encoder for `codec`
 
   - name: cam3
     source: videos/cam3.mp4

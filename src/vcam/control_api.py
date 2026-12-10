@@ -33,7 +33,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.cors import CORSMiddleware
 from starlette.types import Message, Receive, Scope, Send
 
-from . import __version__, assets, diagnostics, discovery, onvif_client
+from . import __version__, assets, diagnostics, discovery, encoders, onvif_client
 from .control import ControlError, Controller, EventLog
 from .control_models import (
     Action,
@@ -968,6 +968,11 @@ def _v2_router(controller: Controller) -> APIRouter:
             return CameraSpec(name="probe", source=stack.resolve(sensor.source))
 
         return _probe(controller, target)
+
+    @v2.get("/encoders")
+    def list_encoders() -> dict[str, Any]:
+        # Detected on first use, then kept; the doctor runs detection again.
+        return encoders.configure(controller.supervisor.ffmpeg).detection().to_dict()
 
     def media_roots() -> list[assets.MediaRoot]:
         # Read per request: applying new roots needs no restart.

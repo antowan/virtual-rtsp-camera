@@ -20,6 +20,7 @@ import yaml
 from pydantic import BaseModel, ValidationError
 from ruamel.yaml.comments import CommentedMap, CommentedSeq
 
+from . import encoders
 from .config import text_version
 from .model_v2 import (
     CameraV2,
@@ -45,6 +46,7 @@ CAPABILITIES = [
     "capture-cameras",
     "config-plan",
     "diagnostics",
+    "encoders",
     "ingest-feeds",
     "network-inputs",
     "onvif-discovery",
@@ -150,6 +152,8 @@ class V2Views:
             "name": stream.name,
             "status": status,
             "effective_mode": live.get("mode") if live else None,
+            # The encoder a transcoded stream runs, with `auto` resolved.
+            "encoder": live.get("encoder") if live else None,
             "url": self.url(port, path),
             "generation": live.get("generation") if live else None,
             "restarts": live.get("restarts", 0) if live else 0,
@@ -171,6 +175,7 @@ class V2Views:
             "name": stream.name,
             "status": status,
             "effective_mode": "exact",
+            "encoder": None,
             "url": self.url(port, path),
             "generation": None,
             "restarts": live.get("restarts", 0) if live else 0,
@@ -760,7 +765,36 @@ def impact(
             for replay_id in replay_ids
         ],
         "restart_required": list(plan.restart_required),
+        **encoder_notes(after),
     }
+
+
+def encoder_notes(stack: StackV2) -> dict[str, list[dict[str, Any]]]:
+    """What ``encoder: auto`` resolves to per stream, and named encoders that failed detection.
+
+    Named encoders are only checked once detection has run; a plan never runs
+    it for them. A stream that copies its source encodes nothing either way.
+    """
+    resolved: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    for camera in stack.cameras:
+        on_clock = stack.clock_of(camera) != "none"
+        for stream in camera.streams:
+            video = stream.video
+            if video is None or video.encoder is None:
+                continue
+            ref = {"camera": camera.id, "stream": stream.name}
+            if video.encoder == encoders.AUTO:
+                resolved.append({**ref, "encoder": encoders.resolve(video, on_clock=on_clock)})
+            elif encoders.unusable(video):
+                warnings.append(
+                    {
+                        **ref,
+                        "code": "encoder_unusable",
+                        "message": f"encoder {video.encoder} failed its test on this engine",
+                    }
+                )
+    return {"encoders": resolved, "warnings": warnings}
 
 
 def admission_reasons(
