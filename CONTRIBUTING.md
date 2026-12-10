@@ -15,7 +15,7 @@ This project is maintained in limited spare time. Contributions are welcome, but
 - Bug fixes with clear reproduction steps.
 - Documentation improvements tied to current behavior.
 - Tests that improve confidence without broad refactors.
-- Small, scoped enhancements aligned with the roadmap.
+- Small, scoped enhancements aligned with the project's scope.
 
 ## What is likely to be declined
 
@@ -27,8 +27,8 @@ This project is maintained in limited spare time. Contributions are welcome, but
 ## Development
 
 ```bash
-uv sync
-uv run pytest
+uv sync --extra control --extra prototype
+uv run --extra control --extra prototype pytest
 ```
 
 If your change affects behavior, update docs and tests in the same pull request.
@@ -72,5 +72,5 @@ request as a draft while it is not ready: drafts run no CI.
 ## Review and maintenance policy
 
 - Reviews are best-effort and may take time.
-- Maintainer may close or defer items outside the roadmap.
+- Maintainer may close or defer items outside the project's scope.
 - Inactive PRs/issues may be marked stale and eventually closed.

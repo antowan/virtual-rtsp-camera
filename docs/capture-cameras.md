@@ -51,7 +51,7 @@ A camera has three kinds of input, and all three attach the same way:
 | Input | Sensor `source` | Sensor `kind` | What the camera plays |
 | --- | --- | --- | --- |
 | Video file | `media/gate.mp4` | `file` | The file, looped, on its own clock or a scene's |
-| Live URL | `rtsp://…`, `udp://…` | `live` | An upstream device, relayed |
+| Live URL | `rtsp://…`, `udp://…` | `rtsp` or `udp` | An upstream device, relayed |
 | Network capture | `media/lobby.pcap` | `capture` | A recorded camera, replayed packet for packet |
 
 Today a capture is not an input. It is a separate `replays:` entry with its own
@@ -132,7 +132,7 @@ add three optional fields that only a capture sensor accepts:
 | --- | --- | --- |
 | `sdp` | none | SDP file describing the tracks when the capture has no RTSP `DESCRIBE` |
 | `speed` | `1` | Playback rate. Must be `1` when the camera has derived streams or is in a scene |
-| `track` | first video track | The track derived streams decode, by SDP control or index |
+| `track` | first video track | The track derived streams decode, by SDP control or index (not yet implemented) |
 
 The file-sensor timeline fields do not apply: `loop` is always `true`,
 `realtime` always `true`, and `start_offset` and `source_timeout` are refused.
@@ -165,8 +165,8 @@ Rule 6 of the model, "A camera has one RTSP port", becomes:
 | Field | Default | Notes |
 | --- | --- | --- |
 | `captures.port` | `8600` | Must differ from every camera, server and replay port |
-| `captures.host` | `server.host` | The capture server also listens on loopback, for derived streams |
-| `captures.max_memory` | `2GB` | Cap on the parsed captures the capture server holds |
+| `captures.host` | `server.host` | The capture server also listens on loopback, for derived streams (not yet implemented) |
+| `captures.max_memory` | `2GB` | Cap on the parsed captures the capture server holds (not yet implemented) |
 
 `captures` is a top-level section, not part of `server`, so changing it
 restarts only the capture cameras and never the engine. The capture server
@@ -194,9 +194,9 @@ to align them is left for later.
   programs by rewriting a programs file (mode `0600`) that the server follows,
   and waits for the server's status file to report each change applied, so a
   change to one capture camera disconnects only that camera's readers. The server dispatches each
-  request by its URL path. Today's `ReplayServer` serves one path per process
-  (`rtsp_replay.py`); the per-program state moves into a program object, and
-  the listener and dispatch stay shared.
+  request by its URL path. Before 0.9.0, the `ReplayServer` served one path
+  per process (`rtsp_replay.py`); the per-program state moved into a program
+  object, and the listener and dispatch are shared.
 - **Shared timeline, always.** Every program plays one timeline for all of
   its readers, like a real camera: a reader that connects late joins at
   "now", not at the start of the capture. The server already does this for
@@ -207,17 +207,18 @@ to align them is left for later.
   accepts from loopback only. The program exists even when the camera has no
   exact stream, for example with effects.
 - **Start order.** Capture programs start before the publishers that read
-  them. Today replays start last (`supervisor.py`), and a relay that finds no
-  source backs off for up to 30 s. A program that restarts also restarts its
+  them. Before 0.9.0 replays started last (`supervisor.py`), and a relay that
+  found no source backed off for up to 30 s. A program that restarts also restarts its
   derived streams, which get a fresh session instead of a timeout.
 - **Admission** probes the capture with `probe_capture`, as `/api/v2/assets`
-  already does. It refuses a file that cannot be parsed (`invalid_capture`), a
-  file over the existing capture size limit (`capture_too_large`), and a
-  capture with no video track when the camera has derived streams
-  (`capture_no_video`).
+  already does. It refuses a file that cannot be parsed (`unreadable_source`).
+  *Not yet implemented:* a file over the existing capture size limit
+  (`capture_too_large`), and a capture with no video track when the camera
+  has derived streams (`capture_no_video`).
 - **Memory.** The server keeps every capture parsed in RAM, about six times
-  its file size. The plan reports the estimate, and admission refuses a
-  change that would take the capture server over `captures.max_memory`.
+  its file size. *Not yet implemented:* the plan reports the estimate, and
+  admission refuses a change that would take the capture server over
+  `captures.max_memory`.
 - **Failure.** If the capture server crashes, every exact stream drops and
   every program restarts with the server. The supervisor restarts it with the
   same backoff as MediaMTX. A derived stream that fails `max_restarts` times
@@ -240,16 +241,17 @@ Capability `capture-cameras`. Engines without it keep the 0.8.0 behaviour: a
 `unreadable_source`.
 
 - **Sensors.** `kind` gains the value `capture`. It stays read-only and derived
-  from `source`. Capture sensors carry `sdp`, `speed` and `track`.
+  from `source`. Capture sensors carry `sdp` and `speed` (`track` is not yet
+  implemented).
 - **Streams.** A read-only `exact: true` marks the exact stream. Its `port` is
   the capture port, and `GET /urls` lists it with that port.
 - **State.** `state.streams[]` of an exact stream gives the program's
-  `status`, `readers`, `loops` and `late_packets`, the count the replay server
-  already logs as a warning.
+  `status`, `readers` and `late_packets`, the count the replay server
+  already logs as a warning (`loops` is not yet implemented).
 - **Actions.** `start`, `stop` and `restart` on a capture camera act on its
   program and its derived streams. They still affect only their target camera.
 - **Plans** list the program of each capture camera that is added, changed or
-  removed, its memory estimate, and a change of `captures.port` as a restart
+  removed, its memory estimate (not yet implemented), and a change of `captures.port` as a restart
   of every capture camera. A stream changing between exact and derived is an
   `update` with a `restart`, and the plan says why.
 - **Assets.** `/api/v2/assets` already lists captures with `kind: "capture"`
@@ -260,12 +262,12 @@ Capability `capture-cameras`. Engines without it keep the 0.8.0 behaviour: a
 ## Python client and CLI
 
 - **Client.** No new method: a capture camera is created with
-  `put_camera`/`post_camera` and a capture `source`. `urls()` returns each
+  `create_camera()` and a capture `source`. `urls()` returns each
   stream's real port. Scripts check `"capture-cameras" in status["capabilities"]`.
 - **CLI.** `vcam camera add SOURCE` accepts a capture and reports both URLs
-  when the camera has an exact and a derived stream. `vcam camera list` marks
-  the exact stream. `vcam replay` stays for standalone use, without an engine.
-- **Conversion.** `vcam config migrate --replays-to-cameras` rewrites every
+  when the camera has an exact and a derived stream. `vcam camera list`
+  shows the exact stream's URL on the capture port. `vcam replay` stays for standalone use, without an engine.
+- **Conversion** (not yet implemented). `vcam config migrate --replays-to-cameras` rewrites every
   `replays:` entry as a capture camera with one exact `main`, and lists what
   changes for readers: the port becomes the capture port, the path becomes
   `<id>/main`, and readers share one timeline.
@@ -279,7 +281,7 @@ engine lists `capture-cameras`:
   next to video files, and `POST /assets/probe` gives their tracks. A
   client that lists only video files as sources lists captures too once
   the capability is there.
-- **Kinds.** `kind: capture` is neither `file` nor `live`. A client that
+- **Kinds.** `kind: capture` is neither `file` nor `rtsp`/`udp`. A client that
   tells live cameras by "not a file" would class a capture as live, so it
   checks `kind`.
 - **The exact stream** has `exact: true` and its own `port`, the capture
@@ -290,7 +292,8 @@ engine lists `capture-cameras`:
 - **Scenes.** Capture cameras with only an exact stream can join a scene;
   the others are refused with a reason a client can show.
 - **Replays.** `replays:` entries stay read-only in the API.
-  `vcam config migrate --replays-to-cameras` converts them.
+  `vcam config migrate --replays-to-cameras` will convert them (not yet
+  implemented).
 
 ## Docker
 

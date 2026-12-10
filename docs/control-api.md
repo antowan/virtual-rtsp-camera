@@ -146,8 +146,7 @@ take `If-Match` and `Idempotency-Key` as below, plus the query flags
 need a `version: 2` file. With capability `scene-actions`, `POST
 /scenes/{id}/actions` and actions on a camera with its own clock stop, start or
 restart that clock alone. With capability `camera-rejoin`, actions on a scene
-member stop it alone or rejoin it on the scene's running epoch (without it they
-return `409 scene_action_required`). With capability `scoped-apply`, changes restart
+member stop it alone or rejoin it on the scene's running epoch. With capability `scoped-apply`, changes restart
 only the cameras, clocks and replays they affect. With capability
 `shared-pipeline`, the streams of a sensor outside a clock share one ffmpeg, so
 they start, stop and restart together. With capability `assets`, `GET /assets`

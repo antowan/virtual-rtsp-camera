@@ -47,7 +47,7 @@ cameras:
       gop: 30
       preset: veryfast
       # encoder: h264_nvenc    # explicit ffmpeg encoder, overrides `codec`
-      # encoder: auto          # version 2: the usable hardware encoder for `codec`
+      # encoder: auto          # the usable hardware encoder for `codec`, else the software one
 
   - name: cam3
     source: videos/cam3.mp4
@@ -67,7 +67,7 @@ uv run vcam run -c cameras.yaml --mode transcode --resolution 640x360 --fps 10
 Other per-camera knobs: `--loop/--no-loop`, `--realtime/--no-realtime` (drop `-re` pacing
 to push as fast as possible), `--start-offset` (seek into the file so feeds are de-synced),
 `--transport tcp|udp`, `--audio/--no-audio`, and `--encoder` for hardware encoders
-(e.g. `--encoder h264_nvenc` on hardware that supports it).
+(e.g. `--encoder h264_nvenc` on hardware that supports it, or `--encoder auto`).
 
 Legacy `streams.yaml` manifests (`streams:` with `offset_seconds`) are accepted too:
 

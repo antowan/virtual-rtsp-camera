@@ -49,6 +49,9 @@ own their listener so no component can re-packetise the captured RTP.
 | `vcam config show\|plan\|apply\|reload` | Preview, then explicitly apply full or hand-edited configs |
 | `vcam config migrate [--dry-run]` | Rewrite a v1 config as [camera model v2](docs/camera-model.md); keeps a `.v1.bak` |
 | `vcam events` / `vcam logs` | Follow the change feed / recent engine log records |
+| `vcam inputs list\|add\|remove\|scan\|describe` | Save network or ONVIF cameras by name, read as `input://ID` (`version: 2`) |
+| `vcam ingest` | List the simulator feeds publishing to a running engine's ingest |
+| `vcam import-sim MANIFEST [-o file]` | Convert a simulator `sim-streams.json` into `cameras.yaml` |
 
 ## Use case 1 — one clip, one camera, right now
 
@@ -113,7 +116,7 @@ uv run vcam run -s videos/cam1.mp4 --mode copy
 uv run vcam run -s videos/cam1.mp4 \
   --mode transcode --resolution 1280x720 --fps 15 --bitrate 2M --gop 30
 
-# hardware encode on Jetson / NVIDIA
+# hardware encode on a host with an NVIDIA GPU (`vcam doctor` lists the usable encoders)
 uv run vcam run -c cameras.yaml --mode transcode --encoder h264_nvenc
 ```
 
@@ -138,8 +141,8 @@ uv run vcam run -s videos/cam1.mp4 --simulation flaky \
   --simulation-interval 30 --simulation-duration 5
 ```
 
-`flaky` and `stutter` are driven by the supervisor at run time; the others are baked into
-the encoder filter chain. Extra ffmpeg filters: `--simulation-filters 'gblur=sigma=2'`.
+`flaky` is driven by the supervisor at run time (the stream really drops); the others,
+`stutter` included, are baked into the encoder filter chain. Extra ffmpeg filters: `--simulation-filters 'gblur=sigma=2'`.
 
 ## Use case 6 — replay a real camera's packets
 
@@ -149,7 +152,7 @@ same sequence numbers, same fragmentation, same timing.
 
 ```bash
 # capture (UDP or TCP-interleaved, both work)
-sudo tcpdump -i eth0 -s 0 -w camera.pcap host 192.168.1.64 and tcp port 554
+sudo tcpdump -i eth0 -s 0 -w camera.pcap host 192.0.2.64
 
 uv sync --extra replay                              # scapy is an optional extra
 uv run vcam replay camera.pcap --list-tracks        # what's in it?
@@ -196,7 +199,7 @@ cameras:
 
 ```bash
 uv run vcam run -s videos/cam1.mp4 --username reader --password s3cret
-# -> ******127.0.0.1:8554/cam1
+# -> rtsp://reader:s3cret@127.0.0.1:8554/cam1
 ```
 
 Readers must authenticate; local publishers keep working without a password, and anonymous
@@ -223,10 +226,10 @@ docker run --rm -v "$PWD/videos:/vcam/videos" \
   --entrypoint /opt/vcam/scripts/make-sample-videos.sh vcam:latest /vcam/videos
 ```
 
-Multi-arch (aarch64 EdgeAI boxes):
+Multi-arch (aarch64 hosts, such as a Jetson):
 
 ```bash
-docker buildx build --platform linux/arm64,linux/amd64 -t vcam:latest --push .
+docker buildx build --platform linux/arm64,linux/amd64 -t <registry>/<namespace>/vcam:latest --push .
 ```
 
 ## Use case 10 — operate / debug a running stack

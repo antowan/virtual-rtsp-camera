@@ -66,7 +66,7 @@ flowchart LR
 
 ### Feasibility
 
-Checked on a MacBook Pro with Homebrew ffmpeg 9.1 and MediaMTX v1.22.1:
+Checked on an Apple silicon Mac with Homebrew ffmpeg 9.1 and MediaMTX v1.22.1:
 
 - ffmpeg lists the `rtmp` and `rtmps` protocols and the `flv` muxer.
 - **Push.** A 640x360 H.264 stream without audio, served by MediaMTX, was
@@ -102,7 +102,7 @@ Not checked yet, and to settle with a spike before implementation:
 1. **A real push to YouTube** over RTMPS with a real key. It needs a
    YouTube account and puts footage online, so it was not run here.
 2. **YouTube's URL.** YouTube Studio shows it. `a.rtmps.youtube.com`
-   resolves from this machine, but the default below,
+   resolves, but the default below,
    `rtmps://a.rtmps.youtube.com/live2`, is written from memory.
 3. **Video without audio.** YouTube's page does not say whether an audio
    track is required; user reports say a stream without one is not accepted.
@@ -296,10 +296,10 @@ Capability `destinations`. Paths are relative to `/api/v2`.
   destinations that name the stream, each with its status.
 - **Events.** A `destination` event carries `{id, status}`; `removed` when
   deleted.
-- **Plans** gain two lists. `destinations` holds `{id, effect}`, with the
-  effects `add`, `remove`, `update`, `restart` and `interrupt`. `warnings`
-  holds `{code, message}`; the [device cameras](device-cameras.md) proposal
-  uses the same list.
+- **Plans** gain `destinations`, which holds `{id, effect}`, with the
+  effects `add`, `remove`, `update`, `restart` and `interrupt`. Destination
+  checks go into the plan's existing `warnings` list (added with capability
+  `encoders`) as `{destination, code, message}` entries.
   - A change to `url`, `key`, `camera`, `stream` or `audio` restarts a
     started destination. Other changes restart nothing.
   - A camera change that restarts or removes a stream **interrupts** the
@@ -321,9 +321,10 @@ Engines without `destinations` refuse the section as an unknown field, as
 
 ## Python client and CLI
 
-- **Client.** `destinations()`, `get_destination(id)`,
-  `put_destination(...)`, `patch_destination(...)`,
-  `delete_destination(id)` and `destination_action(id, action)`.
+- **Client.** `destinations()`, `destination(id)`,
+  `create_destination(...)`, `replace_destination(...)`,
+  `patch_destination(...)`, `delete_destination(id)` and
+  `destination_action(id, action)`, named as for cameras and inputs.
 - **CLI.** `vcam destinations` lists them with their status.
   `vcam destination add youtube --kind youtube --stream desk/live` creates
   one and reads the key from a prompt or from standard input, never from an

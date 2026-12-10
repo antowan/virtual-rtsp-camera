@@ -51,7 +51,7 @@ for remote clients and TLS.
 The service runs under your **user systemd** session (`systemctl --user`), so it
 starts when you log in and stops when you log out.
 
-On headless servers (the EdgeAI Jetson, CI boxes) you usually want it to survive
+On headless servers (a Jetson, CI boxes) you usually want it to survive
 logout.  Enable lingering once:
 
 ```bash
@@ -70,12 +70,24 @@ The LaunchAgent starts at login and is restarted automatically on crash.
 Logs land in `~/Library/Logs/vcam-vcam.log` (or `vcam-<name>.log` for a custom
 `--name`).
 
-If ffmpeg is installed via Homebrew (i.e., in `/opt/homebrew/bin`) you may need
-to install vcam with the same shell so that PATH is captured correctly:
+launchd does not use your shell's `PATH`, so an ffmpeg installed with Homebrew
+(in `/opt/homebrew/bin`) is not found by the service. Add it to the plist,
+then restart the service:
+
+```xml
+<key>EnvironmentVariables</key>
+<dict>
+  <key>PATH</key>
+  <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+</dict>
+```
 
 ```bash
-vcam service install         # run from a shell where `which ffmpeg` returns a path
+vcam service stop && vcam service start
 ```
+
+`vcam service install` rewrites the plist, so add the entry again after a
+reinstall.
 
 ## Distribution notes
 
@@ -91,5 +103,4 @@ pipx install .
 vcam service install
 ```
 
-A `.deb` package or Homebrew formula is optional and only worth adding if you need
-a system-wide `apt install` workflow (e.g., managed fleet deployment).
+No `.deb` package or Homebrew formula is provided.

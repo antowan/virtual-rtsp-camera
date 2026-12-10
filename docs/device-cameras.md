@@ -60,7 +60,7 @@ Out of scope:
 
 ### Feasibility
 
-Checked on a MacBook Pro with Homebrew ffmpeg 9.1:
+Checked on an Apple silicon Mac with Homebrew ffmpeg 9.1:
 
 - `ffmpeg -f avfoundation -list_devices true -i ""` lists the cameras without
   opening them and without an OS prompt. It printed `MacBook Pro Camera` and
@@ -93,7 +93,7 @@ Not checked yet, and to settle with a spike before implementation:
      [Apps that run the engine](#apps-that-run-the-engine)).
    - The engine must stop a device ffmpeg with `SIGKILL` after a deadline,
      in probe and at start, and report `device_unavailable`.
-   - Still to check on a signed build (this Mac has no signing identity):
+   - Still to check on a signed build, which was not available for this check:
      that the prompt names the app, and what an engine under `launchd`
      gets.
 3. **Listing a device's formats on macOS.** ffmpeg prints them only when an
@@ -113,8 +113,8 @@ Not checked yet, and to settle with a spike before implementation:
    device of the same camera, and `Capture screen 0`, which the backend
    drops.
 4. **Rate control and keyframes** of the VideoToolbox encoders against the
-   settings a stream can set (`bitrate`, `gop`). *Settled* on a MacBook Pro
-   (Apple M5 Pro, macOS 26.6, ffmpeg 9.1), with 10 s of a 720p30 test
+   settings a stream can set (`bitrate`, `gop`). *Settled* on an Apple
+   silicon Mac with ffmpeg 9.1, with 10 s of a 720p30 test
    pattern, clean and with noise, at 800k, 2M and 4M:
    - Keyframes fall exactly every `gop` frames with `-g` and `-keyint_min`,
      as with libx264.
@@ -139,12 +139,12 @@ nothing.
 
 ### Detection
 
-At start the engine tests each candidate that its ffmpeg lists:
+On first need (`GET /encoders`, a plan, or a stream with `encoder: auto`) the engine tests each candidate that its ffmpeg lists:
 
 | Platform | H.264 | H.265 |
 | --- | --- | --- |
 | macOS | `h264_videotoolbox` | `hevc_videotoolbox` |
-| Linux with an NVIDIA GPU | `h264_nvenc` | `hevc_nvenc` |
+| Linux (usable only with an NVIDIA GPU) | `h264_nvenc` | `hevc_nvenc` |
 | Any | `libx264` | `libx265` |
 
 The test encodes 30 frames of `testsrc2` at 640x360 to `null`, with the
@@ -178,7 +178,7 @@ change is planned, and the plan and the stream's state name the result.
 | --- | --- | --- |
 | `libx264`, `libx265` | `-preset <preset> -tune zerolatency` | As today |
 | `*_videotoolbox` | `-realtime 1 -bf 0`, and `-maxrate` and `-bufsize` at 1.5x `bitrate` | `preset` does not apply (check 4) |
-| `*_nvenc` | Set from the live test | `preset` does not apply |
+| `*_nvenc` | None; `-maxrate` at `bitrate` and `-bufsize` at 2x | `preset` does not apply; to revisit after check 5 |
 
 `bitrate`, `gop` and `-pix_fmt yuv420p` apply to every encoder as today;
 only VideoToolbox gets a different rate cap.
@@ -320,8 +320,8 @@ input for the host's platform, whether or not `devices.enabled` is on:
 - **Validation codes:** `devices_disabled`, `device_in_use`,
   `device_not_found` for a slug that matches several devices or a malformed
   ID. **Admission reason code:** `device_format_unsupported`.
-- **Plans** show the resolved encoder of each stream, and warn when a device
-  is not attached.
+- **Plans** show what `auto` resolves to for each stream that sets it
+  (device streams default to it), and warn when a device is not attached.
 
 Engines without `device-cameras` refuse a `device://` source as an invalid
 source, as 0.8.0 does.
@@ -329,7 +329,7 @@ source, as 0.8.0 does.
 ## Python client and CLI
 
 - **Client.** `devices()`, `probe_device(source)` and `encoders()`. A device
-  camera is created with `put_camera`/`post_camera`.
+  camera is created with `create_camera()`.
 - **CLI.** `vcam devices` lists the host's devices and whether they are
   enabled. `vcam camera add device://…` creates a device camera and says how
   to turn `devices.enabled` on when it is off. `vcam doctor` lists the
@@ -460,6 +460,6 @@ bundles it, or with `vcam run`.
 - **Bundling ffmpeg** with the engine or an app that runs it. A build
   with only the VideoToolbox encoders may avoid the licence terms of
   `libx264`; that needs a licence review.
-- **Image transforms** on a device feed, such as the AI effects of the
-  earlier virtual webcam app. A native helper can capture, transform and
+- **Image transforms** on a device feed, such as background blur or other
+  AI effects. A native helper can capture, transform and
   publish into the engine's ingest today, and a relay camera serves it.

@@ -164,6 +164,7 @@ timeline instead of starting from the beginning.
 | --- | --- | --- |
 | File camera (`loop: true`, real time) | Yes | VCAM owns its timeline |
 | Capture replay (`loop: true`, `speed: 1`) | Yes, capability `replay-scenes` | VCAM owns its timeline; readers share it |
+| Capture camera with only its exact stream | Yes, capability `capture-cameras` | As a replay; see [Capture cameras](capture-cameras.md) |
 | Live camera (`rtsp://`, `udp://`) | Never | The upstream owns the timeline; VCAM relays it as it arrives. Cameras filming live are already aligned by real time |
 | Camera with `sync_sensors: false` | Never | It has no clock to share |
 | Non-looping file camera or replay | Never | No loop to align |
@@ -343,7 +344,7 @@ cameras:
         simulation: {mode: noise, noise_level: 20}
     streams:
       - {name: main, sensor: cam}
-      - {name: sub, sensor: cam, mode: transcode, video: {resolution: 640x360, bitrate: 800k}}
+      - {name: sub, sensor: cam, mode: transcode, video: {resolution: 640x360, bitrate: 800k, encoder: auto}}
 
   - id: yard                           # relay of a saved input and of its sub stream
     sensors: [{id: cam, source: input://yard-cam}]
@@ -397,6 +398,7 @@ replays:
 | `start_offset` | `0` | Seconds; files only, not on a clock |
 | `source_timeout` | `5` | Live read timeout in seconds |
 | `simulation` | `normal` | v1 [simulation modes](simulation-modes.md), applied to every stream of the sensor |
+| `sdp`, `speed` | none, `1` | Capture sensors only; see [Capture cameras](capture-cameras.md) |
 
 ### Stream
 
@@ -416,7 +418,7 @@ replays:
 | Field | Notes |
 | --- | --- |
 | `id` | Engine-wide unique |
-| `cameras` | File camera IDs |
+| `cameras` | File camera IDs, or capture cameras with only their exact stream |
 | `replays` | Capture replay IDs (capability `replay-scenes`) |
 
 Each camera or replay is in at most one scene. A scene is active with two or
@@ -886,8 +888,8 @@ the encoder it uses in its state.
 
 ### Impact and confirmation
 
-Every configuration change (`POST`, `PUT`, `PATCH`, `DELETE` on cameras and
-scenes) accepts two query flags:
+Every configuration change (`POST`, `PUT`, `PATCH`, `DELETE` on cameras,
+scenes, saved inputs, the ingest and media roots) accepts two query flags:
 
 - `dry_run=true` validates, runs media admission, and returns `200` with the
   plan. Nothing changes.
@@ -929,10 +931,10 @@ from `GET /scenes/{id}` when asking for confirmation.
     {"id": "door", "effect": "restart", "reason": "scene entrance re-forms"}
   ],
   "scenes": [{"id": "entrance", "effect": "reform"}],
-  "servers": [],
+  "servers": [{"port": 8554, "effect": "none"}, {"port": 8555, "effect": "none"}],
   "replays": [],
   "restart_required": [],
-  "encoders": [{"camera": "gate", "stream": "sub", "encoder": "h264_videotoolbox"}],
+  "encoders": [{"camera": "lobby", "stream": "sub", "encoder": "h264_videotoolbox"}],
   "warnings": []
 }
 ```
@@ -952,13 +954,14 @@ named encoder failed its test. A warning does not refuse the change. See
 
 A dry run and a refused disruptive change both keep their plan: apply it with
 `POST /config/apply` (`plan_id`, `allow_disruption`) instead of repeating the
-request. Camera and scene changes need a `version: 2` file; on a v1 file they
+request. Configuration changes through `/api/v2` need a `version: 2` file; on a v1 file they
 return `409 config_version_mismatch`. Migrate the file, or plan a v2 document
 through `POST /config/plan`.
 
 **Writing back what you read.** A request body may include the read-only
 fields of a response (`scene`, `clock`, `state`, sensor `kind`,
-`credentials` and `input`, and an input's `in_use_by`); they are ignored. Responses show `auth` without its
+`credentials` and `input`, stream `port` and `exact`, and an input's
+`in_use_by`); they are ignored. Responses show `auth` without its
 password; an `auth` without `password` keeps the stored password, so a
 round-tripped `GET` keeps the camera's credentials. Send `"auth": null` (or a
 `PUT` without `auth`) to remove them. A reported `port` equal to the server default
@@ -985,7 +988,8 @@ keep.
   ],
   "streams": [
     {"name": "main", "sensor": "visible", "path": "gate/main", "source": null,
-     "mode": "auto", "video": null, "audio": false, "transport": "tcp"}
+     "port": 8554, "exact": false, "mode": "auto", "video": null,
+     "audio": false, "transport": "tcp"}
   ],
   "state": {
     "status": "running",
@@ -999,12 +1003,13 @@ keep.
 ```
 
 `scene`, `clock` (`none`, `camera` or `scene`; always `none` with
-`sync_sensors: false`), `kind` (`file`, `rtsp` or `udp`),
-`credentials` and `state` are read-only, as is a sensor's `input`, present
-when its source is a [saved input](#saved-inputs). Scene membership is edited
+`sync_sensors: false`), `kind` (`file`, `capture`, `rtsp` or `udp`),
+`credentials` and `state` are read-only, as are a sensor's `input`, present
+when its source is a [saved input](#saved-inputs), and a stream's `port` and
+`exact`. Scene membership is edited
 through `/scenes`. A stream's `encoder` in `state` is the encoder its running
-publisher uses, with `auto` resolved, and `null` when it copies its source or
-is not running (capability `encoders`).
+publisher uses, with `auto` resolved, and `null` when it copies its source
+(capability `encoders`).
 
 Stream `status` is `starting`, `running`, `restarting`, `stopped`, `suspended`,
 `waiting-for-source`, `failed` or `unknown`. The engine normalizes runtime
@@ -1083,10 +1088,11 @@ status (see [Compatibility](#compatibility)).
 | 404 | `input_not_found` | Unknown saved input, or a probe of an unknown input or rendition |
 | 409 | `input_in_use` | Removing a saved input that a camera reads (`details.cameras`, `details.in_use_by`) |
 | 422 / 502 | `onvif_unauthorized`, `onvif_unsupported` / `onvif_unreachable` | An ONVIF lookup failed ([ONVIF discovery](#onvif-discovery)) |
-| 409 | `disruption_required` | Disruptive camera or scene change without `allow_disruption=true` |
+| 409 | `disruption_required` | Disruptive configuration change without `allow_disruption=true` |
 | 409 | `disruption_not_acknowledged` | Disruptive `/config/apply` or engine action without `allow_disruption: true` in the body |
 | 409 | `path_in_use`, `listener_unavailable`, `id_in_use` | Address or ID conflict |
-| 409 | `config_version_mismatch` | A camera or scene change on a v1 file; a v1 document planned while the file is v2 |
+| 409 | `config_version_mismatch` | A configuration change on a v1 file; a v1 document planned while the file is v2 |
+| 409 | `source_changed` | A source file changed between admission and apply; repeat the request |
 | 409 | `config_migration_required` | The file's layout cannot take a granular edit (YAML aliases, or `cameras` not a list of mappings); send a full document through `/config/plan` |
 | 409 | `reload_required`, `plan_stale` | The file changed outside the API, or since the plan; plan again |
 | 409 | `restart_required` | The change touches settings only a new `vcam run` applies (`details.reasons`) |

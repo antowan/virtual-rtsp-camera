@@ -46,6 +46,10 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A stream that names a VideoToolbox encoder encodes with `-realtime 1 -bf 0`,
   and its `-maxrate` and `-bufsize` are 1.5x its bitrate: capped at the
   bitrate, VideoToolbox delivered about 70 % of it.
+- Releases smoke-test and scan the Docker image before pushing it, and pull
+  requests run lint and the Ubuntu tests; macOS tests run with each release.
+  `scripts/preflight.sh` runs CI's checks locally (see
+  [CONTRIBUTING](CONTRIBUTING.md)).
 
 ## [0.10.0] - 2026-12-09
 
@@ -335,10 +339,6 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Clarify that native Linux containers share the host kernel clock and that
   granting `CAP_SYS_TIME` can affect the host; clock adjustment is safe only
   in an isolated VM or when changing the host clock is explicitly intended.
-- Document the related RTCP-SR timestamp correction in
-  [edge-ai/aibox-webserver-backend-ms3#905](https://github.com/edge-ai/aibox-webserver-backend-ms3/pull/905).
-
----
 
 ---
 
@@ -561,7 +561,7 @@ separate qualification; these results are not a universal synchronization SLA.
 
 ---
 
-## [0.1.0] - 2025-08-25
+## [0.1.0] - 2026-08-25
 
 ### Added
 
@@ -594,11 +594,11 @@ separate qualification; these results are not a universal synchronization SLA.
 [0.5.0]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.3.1...v0.4.0
-[0.3.1]: https://github.com/antoine-em/virtual-rtsp-camera/compare/v0.3.0...v0.3.1
-[0.3.0]: https://github.com/antoine-em/virtual-rtsp-camera/compare/v0.2.0...v0.3.0
-[0.2.0]: https://github.com/antoine-em/virtual-rtsp-camera/compare/v0.1.4...v0.2.0
-[0.1.4]: https://github.com/antoine-em/virtual-rtsp-camera/compare/v0.1.3...v0.1.4
-[0.1.3]: https://github.com/antoine-em/virtual-rtsp-camera/compare/v0.1.2...v0.1.3
-[0.1.2]: https://github.com/antoine-em/virtual-rtsp-camera/compare/v0.1.1...v0.1.2
-[0.1.1]: https://github.com/antoine-em/virtual-rtsp-camera/compare/v0.1.0...v0.1.1
-[0.1.0]: https://github.com/antoine-em/virtual-rtsp-camera/releases/tag/v0.1.0
+[0.3.1]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.3.0...v0.3.1
+[0.3.0]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.1.4...v0.2.0
+[0.1.4]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.1.3...v0.1.4
+[0.1.3]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.1.2...v0.1.3
+[0.1.2]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.1.1...v0.1.2
+[0.1.1]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.1.0...v0.1.1
+[0.1.0]: https://github.com/antowan/virtual-rtsp-camera/releases/tag/v0.1.0
