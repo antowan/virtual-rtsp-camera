@@ -631,8 +631,147 @@ def test_config_migrate_backups_never_block_a_retry(tmp_path: Path) -> None:
     assert not list(tmp_path.glob(".*.bak*.vcam-lock"))
 
 
+LEGACY_REPLAYS = (
+    "version: 2\n"
+    "# lane cameras\n"
+    "cameras:\n"
+    "  - id: front\n"
+    "    sensors: [{id: cam, source: front.mp4}]\n"
+    "    streams: [{name: main, sensor: cam}]\n"
+    "replays:\n"
+    "  - {id: lobby, source: media/lobby.pcap, port: 8555, loop: false}\n"
+)
+
+
+def test_config_migrate_replays_to_cameras_lists_then_writes(tmp_path: Path) -> None:
+    path = tmp_path / "cameras.yaml"
+    path.write_text(LEGACY_REPLAYS, encoding="utf-8")
+    convert = ("config", "migrate", "--replays-to-cameras", "--config", str(path))
+
+    listed = invoke(*convert)
+    assert listed.exit_code == 2
+    assert "rtsp://127.0.0.1:8555/lobby" in listed.output
+    assert "rtsp://127.0.0.1:8600/lobby/main" in listed.output
+    assert "now loops" in listed.output and "--yes" in listed.output
+    assert path.read_text(encoding="utf-8") == LEGACY_REPLAYS
+    assert not list(tmp_path.glob("*.bak*"))
+
+    preview = invoke(*convert, "--dry-run")
+    assert preview.exit_code == 0, preview.output
+    document = yaml.safe_load(preview.stdout)
+    assert [c["id"] for c in document["cameras"]] == ["front", "lobby"]
+    assert "rtsp://127.0.0.1:8600/lobby/main" in preview.stderr
+    assert path.read_text(encoding="utf-8") == LEGACY_REPLAYS
+
+    result = invoke(*convert, "--yes")
+    assert result.exit_code == 0, result.output
+    assert "Converted 1 replay to capture cameras" in result.output
+    assert (tmp_path / "cameras.yaml.replays.bak").read_text(encoding="utf-8") == LEGACY_REPLAYS
+    assert path.read_text(encoding="utf-8") == preview.stdout
+    assert "# lane cameras" in path.read_text(encoding="utf-8")
+    served = load_stack(path)
+    assert [(r.port, r.path) for r in served.replays] == [(8600, "lobby/main")]
+
+    again = invoke(*convert, "--yes")
+    assert again.exit_code == 0 and "no replays: entries to convert" in again.output
+    assert len(list(tmp_path.glob("*.bak*"))) == 1
+
+
+def test_config_migrate_replays_needs_a_free_capture_port(tmp_path: Path) -> None:
+    path = tmp_path / "cameras.yaml"
+    taken = LEGACY_REPLAYS.replace("    streams:", "    port: 8600\n    streams:", 1)
+    path.write_text(taken, encoding="utf-8")
+    convert = ("config", "migrate", "--replays-to-cameras", "--config", str(path), "--yes")
+
+    refused = invoke(*convert)
+    assert refused.exit_code == 1
+    assert "8600 is already used by camera 'front'" in refused.output
+    assert "--capture-port" in refused.output
+    assert path.read_text(encoding="utf-8") == taken
+
+    result = invoke(*convert, "--capture-port", "8700")
+    assert result.exit_code == 0, result.output
+    assert yaml.safe_load(path.read_text(encoding="utf-8"))["captures"] == {"port": 8700}
+    assert [(r.port, r.path) for r in load_stack(path).replays] == [(8700, "lobby/main")]
+
+
+def test_config_migrate_refuses_a_capture_port_without_replays_to_cameras(tmp_path: Path) -> None:
+    path = tmp_path / "cameras.yaml"
+    path.write_text(LEGACY_REPLAYS, encoding="utf-8")
+    result = invoke("config", "migrate", "--config", str(path), "--capture-port", "8700")
+    assert result.exit_code == 2 and "--capture-port needs --replays-to-cameras" in result.output
+
+
+class _EngineV2:
+    """The v2 side of a running engine that owns the config, as the CLI sees it."""
+
+    def __init__(self, capabilities: set[str]) -> None:
+        self.capabilities = frozenset(capabilities)
+        self.calls: list[tuple] = []
+
+    def plan(self, text: str, *, revision: str | None = None) -> dict:
+        self.calls.append(("plan", text, revision))
+        return {
+            "plan_id": "p1",
+            "base_revision": revision,
+            "disruptive": False,
+            "cameras": [{"id": "front", "effect": "none"}, {"id": "lobby", "effect": "add"}],
+        }
+
+    def apply(self, plan: dict, *, allow_disruption: bool = False, wait: bool = True) -> dict:
+        self.calls.append(("apply", plan["plan_id"], allow_disruption))
+        return {"id": "op1", "status": "succeeded"}
+
+
+class _Engine:
+    ephemeral = False
+
+    def __init__(self, v2: _EngineV2) -> None:
+        self.v2 = v2
+
+    def require_v2(self, what: str) -> _EngineV2:
+        return self.v2
+
+
+def test_config_migrate_replays_goes_through_the_engine_that_owns_the_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+
+    from vcam import control_cli
+
+    path = tmp_path / "cameras.yaml"
+    path.write_text(LEGACY_REPLAYS, encoding="utf-8")
+    engine = _EngineV2({"v2-writes", "capture-cameras"})
+    monkeypatch.setattr(control_cli, "discover", lambda config, required: _Engine(engine))
+    convert = ("config", "migrate", "--replays-to-cameras", "--config", str(path))
+
+    listed = invoke(*convert)
+    assert listed.exit_code == 2
+    assert "Engine plan:" in listed.output and "add      camera lobby" in listed.output
+    assert [call[0] for call in engine.calls] == ["plan"]
+    _, text, revision = engine.calls[0]
+    assert revision == hashlib.sha256(LEGACY_REPLAYS.encode()).hexdigest()
+    assert [c["id"] for c in yaml.safe_load(text)["cameras"]] == ["front", "lobby"]
+
+    result = invoke(*convert, "--yes")
+    assert result.exit_code == 0, result.output
+    assert engine.calls[-1] == ("apply", "p1", True)
+    assert "applied" in result.output
+    # The engine writes the file; the CLI keeps the original beside it.
+    assert path.read_text(encoding="utf-8") == LEGACY_REPLAYS
+    assert (tmp_path / "cameras.yaml.replays.bak").read_text(encoding="utf-8") == LEGACY_REPLAYS
+
+    older = _EngineV2({"v2-writes"})
+    monkeypatch.setattr(control_cli, "discover", lambda config, required: _Engine(older))
+    refused = invoke(*convert, "--yes")
+    assert refused.exit_code == 2 and "capability capture-cameras" in refused.output
+    assert older.calls == []
+
+
 def test_config_group_keeps_control_commands_and_migrate() -> None:
     result = invoke("config", "--help")
     assert result.exit_code == 0
     for command in ("show", "plan", "apply", "reload", "migrate"):
         assert command in result.output
+    assert "--replays-to-cameras" in invoke("config", "migrate", "--help").output

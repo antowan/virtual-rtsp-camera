@@ -2,13 +2,24 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
 import yaml
 from pydantic import ValidationError
 
-from vcam.config import ConfigError, dump_stack, find_default_config, load_stack, save_stack
+from vcam.config import (
+    CapturePortTaken,
+    ConfigError,
+    dump_stack,
+    find_default_config,
+    load_stack,
+    parse_stack_text,
+    replays_to_cameras,
+    save_stack,
+)
+from vcam.model_v2 import StackV2
 from vcam.models import AuthSpec, CameraSpec, CameraStack, ServerSpec, StreamMode
 
 
@@ -260,3 +271,215 @@ def test_save_and_reload_preserves_settings(tmp_path: Path, video_file: Path) ->
 def test_dump_is_valid_yaml(stack: CameraStack) -> None:
     payload = yaml.safe_load(dump_stack(stack))
     assert [camera["name"] for camera in payload["cameras"]] == ["cam1", "cam2"]
+
+
+# ---------------------------------------------------------------------------
+# vcam config migrate --replays-to-cameras
+# ---------------------------------------------------------------------------
+
+REPLAYS = """\
+version: 2
+# lane cameras
+cameras:
+  - id: front  # north gate
+    sensors: [{id: cam, source: front.mp4}]
+    streams: [{name: main, sensor: cam}]
+  - id: dock
+    sensors: [{id: cam, source: dock.mp4}]
+    streams: [{name: main, sensor: cam}]
+scenes:
+  - id: lane
+    cameras: [front]
+    replays: [lobby]
+replays:
+  - id: lobby
+    source: media/lobby.pcap
+    port: 8600
+  - id: dock-8601  # migrated from v1, where a camera was also named dock
+    path: dock
+    source: media/dock.pcapng
+    sdp: media/dock.sdp
+    port: 8601
+    enabled: false
+    speed: 2
+"""
+
+
+def test_replays_become_exact_only_capture_cameras(tmp_path: Path) -> None:
+    conversion = replays_to_cameras(REPLAYS, tmp_path / "cameras.yaml")
+
+    assert conversion.cameras == ("lobby", "dock-8601")
+    assert "# lane cameras" in conversion.text and "# north gate" in conversion.text
+    data = yaml.safe_load(conversion.text)
+    assert "replays" not in data and "captures" not in data
+    assert data["cameras"][2:] == [
+        {
+            "id": "lobby",
+            "sensors": [{"id": "cam", "source": "media/lobby.pcap"}],
+            "streams": [{"name": "main", "sensor": "cam"}],
+        },
+        {
+            "id": "dock-8601",
+            "enabled": False,
+            "sensors": [
+                {
+                    "id": "cam",
+                    "source": "media/dock.pcapng",
+                    "sdp": "media/dock.sdp",
+                    "speed": 2,
+                }
+            ],
+            "streams": [{"name": "main", "sensor": "cam"}],
+        },
+    ]
+    assert data["scenes"] == [{"id": "lane", "cameras": ["front", "lobby"]}]
+
+    # The engine serves one program per camera on the capture port, at <id>/main,
+    # with sources still beside the config.
+    served = parse_stack_text(conversion.text, tmp_path / "cameras.yaml")
+    programs = {replay.name: replay for replay in served.replays}
+    assert {name: (p.port, p.path) for name, p in programs.items()} == {
+        "lobby/cam": (8600, "lobby/main"),
+        "dock-8601/cam": (8600, "dock-8601/main"),
+    }
+    assert programs["lobby/cam"].sync_group == "lane"
+    assert programs["dock-8601/cam"].source == tmp_path / "media" / "dock.pcapng"
+    assert programs["dock-8601/cam"].sdp == tmp_path / "media" / "dock.sdp"
+    assert programs["dock-8601/cam"].speed == 2 and not programs["dock-8601/cam"].enabled
+
+
+def test_the_conversion_lists_what_changes_for_readers() -> None:
+    text = REPLAYS.replace("    speed: 2\n", "    loop: false\n    rewrite_on_loop: false\n")
+    changes = {c.subject: c for c in replays_to_cameras(text, None).changes}
+
+    lobby = changes["replay 'lobby'"]
+    # The replay held 8600 itself: its readers keep the port and change path.
+    assert (lobby.before, lobby.after) == (
+        "rtsp://127.0.0.1:8600/lobby",
+        "rtsp://127.0.0.1:8600/lobby/main",
+    )
+    assert lobby.notes == ("stays on the timeline of scene 'lane'",)
+
+    dock = changes["replay 'dock-8601'"]
+    assert (dock.before, dock.after) == (
+        "rtsp://127.0.0.1:8601/dock",
+        "rtsp://127.0.0.1:8600/dock-8601/main",
+    )
+    assert dock.notes[0].startswith("readers share one timeline")
+    assert any("now loops" in note for note in dock.notes)
+    assert any("rewrite_on_loop: false is dropped" in note for note in dock.notes)
+
+
+def test_a_dormant_scene_gives_no_shared_timeline_note() -> None:
+    text = REPLAYS.replace("  - id: front  # north gate\n", "  - id: front\n    enabled: false\n")
+    lobby = replays_to_cameras(text, None).changes[0]
+    assert lobby.notes[0].startswith("readers share one timeline")
+
+
+@pytest.mark.parametrize(
+    ("extra", "holder"),
+    [
+        ("    port: 8600\n", "camera 'front'"),
+        ("server: {api_port: 8600}\n", "server.api_port"),
+    ],
+)
+def test_a_capture_port_taken_by_what_stays_is_refused(extra: str, holder: str) -> None:
+    text = (
+        "version: 2\n"
+        "cameras:\n"
+        "  - id: front\n"
+        "    sensors: [{id: cam, source: front.mp4}]\n"
+        "    streams: [{name: main, sensor: cam}]\n"
+        "replays: [{id: lobby, source: lobby.pcap, port: 8555}]\n"
+    )
+    if extra.startswith("server"):
+        text = text.replace("version: 2\n", "version: 2\n" + extra)
+    else:
+        text = text.replace("    streams:", extra + "    streams:")
+    with pytest.raises(CapturePortTaken) as refused:
+        replays_to_cameras(text, None)
+    assert (refused.value.port, refused.value.holder) == (8600, holder)
+
+    moved = replays_to_cameras(text, None, capture_port=8700)
+    data = yaml.safe_load(moved.text)
+    assert data["captures"] == {"port": 8700}
+    assert list(data).index("captures") < list(data).index("cameras")
+    assert moved.changes[0].after.endswith(":8700/lobby/main")
+
+
+def test_a_new_capture_port_moves_the_existing_capture_cameras() -> None:
+    text = (
+        "version: 2\n"
+        "captures: {port: 8600}  # published by docker run -p\n"
+        "cameras:\n"
+        "  - id: hall\n"
+        "    sensors: [{id: cam, source: hall.pcap}]\n"
+        "    streams: [{name: main, sensor: cam}]\n"
+        "replays: [{id: lobby, source: lobby.pcap, port: 8555}]\n"
+    )
+    conversion = replays_to_cameras(text, None, capture_port=8700)
+    assert "captures: {port: 8700}  # published by docker run -p" in conversion.text
+    hall = conversion.changes[-1]
+    assert (hall.subject, hall.before, hall.after) == (
+        "camera 'hall'",
+        "rtsp://127.0.0.1:8600/hall/main",
+        "rtsp://127.0.0.1:8700/hall/main",
+    )
+
+
+def test_an_inline_document_converts_to_a_valid_one() -> None:
+    text = (
+        "version: 2\n"
+        "cameras: []\n"
+        "scenes: [{id: pair, replays: [a, b]}]\n"
+        "replays: [{id: a, source: a.pcap, port: 8555}, {id: b, source: b.pcap, port: 8556}]\n"
+    )
+    conversion = replays_to_cameras(text, None)
+    stack = StackV2.model_validate(yaml.safe_load(conversion.text))
+    assert [camera.id for camera in stack.cameras] == ["a", "b"]
+    assert [(s.id, s.cameras, s.replays) for s in stack.scenes] == [("pair", ["a", "b"], [])]
+    assert "  - id: a\n" in conversion.text  # block style, not one long inline list
+
+
+def test_nothing_to_convert_returns_the_document_unchanged() -> None:
+    text = "version: 2\ncameras: []\n"
+    conversion = replays_to_cameras(text, None)
+    assert (conversion.text, conversion.cameras, conversion.changes) == (text, (), ())
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        (
+            "replays: [{name: a, source: a.pcap, port: 8555}]\n",
+            "migrate it with `vcam config migrate` first",
+        ),
+        ("version: 3\n", "unsupported config version 3"),
+        ("version: 2\nreplays: [{id: a, source: a.bin, port: 8555}]\n", ".pcap or .pcapng"),
+        ("version: 2\nreplays: [{id: a, port: 8555}]\n", "replays.0.source"),
+        (
+            "version: 2\n"
+            "cameras:\n"
+            "  - id: hall\n"
+            "    sensors: [{id: cam, source: hall.mp4}]\n"
+            "    streams: &main [{name: main, sensor: cam}]\n"
+            "  - id: yard\n"
+            "    sensors: [{id: cam, source: yard.mp4}]\n"
+            "    streams: *main\n"
+            "replays: [{id: a, source: a.pcap, port: 8555}]\n",
+            "uses YAML aliases",
+        ),
+        (
+            "version: 2\n"
+            "cameras:\n"
+            "  - id: hall\n"
+            "    sensors: [{id: cam, source: hall.pcap}]\n"
+            "    streams: [{name: main, sensor: cam, path: a/main}]\n"
+            "replays: [{id: a, source: a.pcap, port: 8555}]\n",
+            "duplicate stream path",
+        ),
+    ],
+)
+def test_conversions_that_are_refused(text: str, message: str) -> None:
+    with pytest.raises(ConfigError, match=re.escape(message)):
+        replays_to_cameras(text, None)

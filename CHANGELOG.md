@@ -29,6 +29,16 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **`vcam config migrate --replays-to-cameras`** rewrites every `replays:`
+  entry of a version 2 file as a capture camera with one exact `main` stream,
+  keeping the replay's ID, and moves scene replays to the scene's cameras.
+  It first lists what changes for readers (the capture port, the path
+  `<id>/main`, one shared timeline, and a dropped `loop: false` or
+  `rewrite_on_loop: false`), then writes only with `--yes`. It keeps the
+  file's comments and the original as `<file>.replays.bak`. `--capture-port`
+  moves the capture port when a camera or server holds it. When a running
+  `vcam run --control` owns the file, the change is planned and applied
+  through `/api/v2`.
 - **Encoder detection** (capability `encoders`). The engine tests which
   encoders its ffmpeg can really use, VideoToolbox on macOS and NVENC on
   Linux included, with a short encode of a test pattern. `GET /api/v2/encoders`

@@ -27,6 +27,8 @@ Implemented, with capability `capture-cameras`:
   to the camera. Unreadable captures are refused with `unreadable_source`, as
   for replays, and the existing capture size limit (`VCAM_MAX_CAPTURE_BYTES`)
   applies.
+- `vcam config migrate --replays-to-cameras`, which rewrites `replays:`
+  entries as capture cameras (see [Converting replays](#converting-replays)).
 
 Changed from the proposal:
 
@@ -42,7 +44,6 @@ Not yet implemented, each a later addition:
   track.
 - The reason codes `capture_too_large` and `capture_no_video`, and `loops` in
   exact-stream state.
-- `vcam config migrate --replays-to-cameras`.
 
 ## Goal
 
@@ -267,10 +268,76 @@ Capability `capture-cameras`. Engines without it keep the 0.8.0 behaviour: a
 - **CLI.** `vcam camera add SOURCE` accepts a capture and reports both URLs
   when the camera has an exact and a derived stream. `vcam camera list`
   shows the exact stream's URL on the capture port. `vcam replay` stays for standalone use, without an engine.
-- **Conversion** (not yet implemented). `vcam config migrate --replays-to-cameras` rewrites every
+- **Conversion.** `vcam config migrate --replays-to-cameras` rewrites every
   `replays:` entry as a capture camera with one exact `main`, and lists what
   changes for readers: the port becomes the capture port, the path becomes
-  `<id>/main`, and readers share one timeline.
+  `<id>/main`, and readers share one timeline. See
+  [Converting replays](#converting-replays).
+
+## Converting replays
+
+`replays:` entries stay read-only in the API: `GET /replays` lists them and
+no endpoint changes them. `vcam config migrate --replays-to-cameras` rewrites
+them in the file in one step:
+
+```bash
+vcam config migrate --replays-to-cameras             # list what changes; write nothing
+vcam config migrate --replays-to-cameras --dry-run   # also print the new document
+vcam config migrate --replays-to-cameras --yes       # make the change
+```
+
+Each replay becomes a capture camera with the replay's ID, one sensor `cam`
+that reads the same capture, and one exact `main` stream, the shortest form
+that `vcam camera add` writes:
+
+```yaml
+# before
+replays:
+  - {id: lobby, source: media/lobby.pcap, port: 8555}
+
+# after
+cameras:
+  - id: lobby
+    sensors: [{id: cam, source: media/lobby.pcap}]
+    streams: [{name: main, sensor: cam}]   # rtsp://host:8600/lobby/main
+```
+
+- **What changes for readers** is listed before anything is written, one
+  row per replay: the port becomes the capture port (`captures.port`, 8600
+  by default), the path becomes `<id>/main`, and readers share one timeline,
+  so a reader that connects late joins mid-playback instead of at the start.
+  A replay in an active scene stays on the scene's timeline.
+- **IDs.** The camera keeps the replay's ID. IDs are already unique across
+  cameras, scenes and replays, so it cannot clash. A replay that the v1
+  migration renamed (ID `dock-8601`, path `dock`) keeps that ID, and its
+  path becomes `dock-8601/main`.
+- **Kept.** `enabled` moves to the camera, `sdp` and `speed` to its sensor,
+  and a replay in a scene joins the scene's `cameras`.
+- **Dropped.** A capture camera always loops and always rewrites sequence
+  numbers and timestamps across loops. `loop: false` and
+  `rewrite_on_loop: false` are dropped, and the list says so for each
+  replay that set them.
+- **The capture port.** A converted replay frees its own port, so a replay
+  that held 8600 no longer blocks capture cameras, and its readers keep the
+  port. When a camera, `server.rtsp_port`, `server.api_port` or
+  `ingest.rtsp_port` holds the capture port, the command names it and
+  writes nothing; `--capture-port N` sets `captures.port` in the same
+  rewrite. Existing capture cameras move with it, and the list shows them.
+- **Refused**, with nothing written: a version 1 file (run
+  `vcam config migrate` first), a replay whose source is not a `.pcap` or
+  `.pcapng` file, a document that uses YAML aliases, and a result that would
+  not validate, such as a camera that already sets the path `<id>/main` on
+  the capture port.
+- **The file.** The rest of the file keeps its comments; comments inside the
+  removed entries are not carried over. The original is kept beside it as
+  `<file>.replays.bak` (`.replays.bak.2`, `.3`… when an older, different
+  backup is there).
+- **A running engine.** When a `vcam run --control` instance owns the file,
+  the command plans the new document through `POST /api/v2/config/plan`
+  against the file's revision, prints the plan, and applies it with `--yes`,
+  as `vcam config apply FILE` does. The engine needs capability
+  `capture-cameras`. The command runs on the engine's host: it reads the
+  file itself, since the API returns the document with secrets redacted.
 
 ## Clients
 
@@ -292,8 +359,9 @@ engine lists `capture-cameras`:
 - **Scenes.** Capture cameras with only an exact stream can join a scene;
   the others are refused with a reason a client can show.
 - **Replays.** `replays:` entries stay read-only in the API.
-  `vcam config migrate --replays-to-cameras` will convert them (not yet
-  implemented).
+  `vcam config migrate --replays-to-cameras` converts them on the engine's
+  host (see [Converting replays](#converting-replays)); after the plan is
+  applied, they are listed as capture cameras.
 
 ## Docker
 
@@ -305,7 +373,8 @@ adds `EXPOSE 8600`.
 - **Files.** Every 0.8.0 file means the same in 0.9.0. `replays:` keeps its
   per-reader timelines, its own ports and its `loop`, `speed` and
   `rewrite_on_loop` fields. It is deprecated in the docs and stays until a
-  new file format version.
+  new file format version. `vcam config migrate --replays-to-cameras`
+  converts it.
 - **API.** `kind: "capture"`, `exact`, the new sensor fields and the new
   reason codes are additions allowed within v2. A client that does not know
   them follows the compatibility rules: an unknown `kind` is shown as such,

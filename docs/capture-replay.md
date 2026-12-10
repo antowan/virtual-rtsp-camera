@@ -110,3 +110,8 @@ replays:
 
 `vcam run` starts replays alongside cameras, and `vcam list` / `vcam urls` / the health file
 report them. A stack of only replays starts no MediaMTX at all.
+
+In a `version: 2` file, a capture can instead be the sensor of a
+[capture camera](capture-cameras.md), served with every other capture on one
+port. `vcam config migrate --replays-to-cameras` rewrites existing `replays:`
+entries that way; see [Converting replays](capture-cameras.md#converting-replays).

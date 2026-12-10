@@ -430,6 +430,8 @@ v1 `ReplaySpec` fields, with `id` in place of `name` and an optional `path`
 (default `id`). A replay serves `rtsp://<host>:<port>/<path>` on its own
 listener and has no sensors, streams or effects. A replay in a scene must keep
 `loop: true`, `speed: 1` and `rewrite_on_loop: true`.
+`vcam config migrate --replays-to-cameras` rewrites replays as
+[capture cameras](capture-cameras.md#converting-replays).
 
 ### Input
 
