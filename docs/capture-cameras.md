@@ -1,7 +1,7 @@
 # Capture cameras (camera model v2, 0.9.0)
 
-> **Status: shipped in vcam 0.9.0** (engine and schema); the console and
-> some parts below are still to come (see [Implementation status](#implementation-status)).
+> **Status: shipped in vcam 0.9.0** (engine and schema); some parts below
+> are still to come (see [Implementation status](#implementation-status)).
 > It adds to the [camera model v2](camera-model.md) under the new capability
 > `capture-cameras`, following its [compatibility rules](camera-model.md#compatibility):
 > a new `kind` value, new optional fields, no change to existing behaviour.
@@ -43,7 +43,6 @@ Not yet implemented, each a later addition:
 - The reason codes `capture_too_large` and `capture_no_video`, and `loops` in
   exact-stream state.
 - `vcam config migrate --replays-to-cameras`.
-- The console changes in [Console](#console-vcam-studio).
 
 ## Goal
 
@@ -56,8 +55,8 @@ A camera has three kinds of input, and all three attach the same way:
 | Network capture | `media/lobby.pcap` | `capture` | A recorded camera, replayed packet for packet |
 
 Today a capture is not an input. It is a separate `replays:` entry with its own
-port, no streams, no effects and no place in the camera list, the console's
-camera editor or `vcam camera add`. With this proposal a capture is a sensor
+port, no streams, no effects and no place in the camera list or
+`vcam camera add`. With this proposal a capture is a sensor
 source like the other two. The camera keeps everything a camera has: an ID,
 streams, a sub stream, effects, credentials, actions and a place in scenes.
 
@@ -271,34 +270,27 @@ Capability `capture-cameras`. Engines without it keep the 0.8.0 behaviour: a
   changes for readers: the port becomes the capture port, the path becomes
   `<id>/main`, and readers share one timeline.
 
-## Console (VCam Studio)
+## Clients
 
-The camera editor gets one source step for all three kinds, in place of the
-current split between cameras and the read-only Replays page.
+What a client gets from the engine to offer capture cameras, when the
+engine lists `capture-cameras`:
 
-- **Source step** (`StepSensors.vue`, `SensorPanel.vue`): three choices, *Video
-  file*, *Live URL* and *Network capture*, each with its own picker. The
-  capture picker lists captures from the Media page with their probed tracks,
-  and shows `sdp`, `speed` and `track` under *Advanced*.
-- **Streams step** (`StepStreams.vue`, `StreamCard.vue`): the exact stream
-  shows an *Exact* badge and its capture-port URL, and its video settings are
-  disabled. Adding a sub stream shows that it is re-encoded and served on the
-  camera's port.
-- **Simulation step** (`StepSimulation.vue`): turning on an effect for a
-  capture camera warns that `main` stops being exact.
-- **Model** (`types.ts`, `utils/model.ts`): `SensorKind` gains `capture`.
-  `isLiveCamera` checks `kind === "live"` instead of "not a file", which today
-  would class a capture as live.
-- **Scenes** (`sceneRules.ts`): capture cameras with only an exact stream can be
-  picked; those with derived streams are listed as unavailable, with the reason.
-- **Lists** (`CameraCard.vue`, `StreamRow.vue`): a capture icon on the
-  camera, and the exact badge on its stream.
-- **Replays page** becomes *Legacy replays*, with a *Convert to camera* action.
-- **Media page** (`vcamClient.getAssets`): stops filtering to video, so
-  captures can be picked and probed.
-- **Locale**: `common.sensorKind.capture` and the new messages.
-
-Each part is shown only when the engine lists `capture-cameras`.
+- **Picking a capture.** `GET /assets` lists `.pcap` and `.pcapng` files
+  next to video files, and `POST /assets/probe` gives their tracks. A
+  client that lists only video files as sources lists captures too once
+  the capability is there.
+- **Kinds.** `kind: capture` is neither `file` nor `live`. A client that
+  tells live cameras by "not a file" would class a capture as live, so it
+  checks `kind`.
+- **The exact stream** has `exact: true` and its own `port`, the capture
+  port, in its URL. Its video settings cannot be set. A derived stream is
+  re-encoded and served on the camera's port.
+- **Effects.** Turning on an effect for a capture camera makes `main`
+  derived, and the plan says so.
+- **Scenes.** Capture cameras with only an exact stream can join a scene;
+  the others are refused with a reason a client can show.
+- **Replays.** `replays:` entries stay read-only in the API.
+  `vcam config migrate --replays-to-cameras` converts them.
 
 ## Docker
 
@@ -345,8 +337,6 @@ adds `EXPOSE 8600`.
   an exact stream in a scene with a file camera loops frame-locked with it.
   Credentials changed in place.
 - **Docker.** The same live check in the arm64 image with port 8600 published.
-- **Console.** e2e: create a capture camera with a sub stream, see both URLs,
-  convert a legacy replay.
 
 ## Alternatives considered
 

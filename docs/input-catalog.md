@@ -45,10 +45,8 @@ Implemented:
   against real cameras is not finished (see [Order of work](#order-of-work)).
   The points that differ from the first proposal are marked below.
 
-Not yet:
-
-- **Console and desktop app.** They live in the console repository and
-  follow each engine release.
+Clients follow each engine release. This document describes what they
+get from the API ([Clients](#clients)), not how they show it.
 
 ## Goal
 
@@ -64,8 +62,8 @@ own way, and all of them end as a sensor `source`:
 | Network camera | ONVIF discovery, or an address | `input://north-gate` | Plays as a relay from a typed URL; no discovery |
 | Local device | Listing the cameras of the engine's host | `device://…` | Not supported |
 
-The catalog is what the console shows: one page with every input the engine
-offers, and one source step in the camera editor that picks from it.
+The catalog gives a client every input the engine can reach, so that it can
+list them in one place and offer them as sources in a camera editor.
 
 Out of scope:
 
@@ -79,15 +77,15 @@ Out of scope:
 
 ## How it works
 
-- **The engine finds inputs, the console shows them.** An input must be
+- **The engine finds inputs, clients show them.** An input must be
   reachable from the engine's host: a file on its disk, a camera on its
-  network, a device on its USB bus. The console may run on another machine,
+  network, a device on its USB bus. A client may run on another machine,
   in a browser that can do none of this. So every listing is an engine
-  endpoint, and a console connected to a remote engine shows that engine's
+  endpoint, and a client connected to a remote engine shows that engine's
   inputs.
 - **One endpoint per kind, each behind a capability.** Files, feeds, network
   cameras and devices are found by different means and fail in different
-  ways. The console merges them into one page and hides a kind whose
+  ways. A client may merge them into one list and hides a kind whose
   capability is missing.
 - **Nothing is found in the background.** The engine lists files and feeds
   when asked, scans the network only on a request, and opens a device only
@@ -102,20 +100,20 @@ Out of scope:
 Checked on the 0.8.0 release, on `main`, and on the unmerged branches named
 below, before any part of this proposal was implemented.
 
-| Input | Engine | Catalog | Console (VCam Studio 0.2.0) |
-| --- | --- | --- | --- |
-| Video file | `file` sensor | `GET /assets` and `POST /assets/probe` over `control.media_roots` (capability `assets`) | Media page and file picker |
-| Network capture | `replays:` entries, read-only in the API. As a sensor source: on `main` for 0.9.0 (capability `capture-cameras`) | `/assets` lists and probes `.pcap` and `.pcapng` | Read-only Replays page; captures are left out of Media |
-| Simulator feed | `ingest` section: a separate MediaMTX the simulator publishes to, and cameras that relay it | `vcam import-sim` reads the simulator's manifest; CLI only, writes a version 1 file | None |
-| Network camera | Relay of `rtsp://` and `udp://` URLs | None | URL typed by hand |
-| Local device | None. Proposed in [Device cameras](device-cameras.md), not implemented | None | None |
+| Input | Engine | Catalog |
+| --- | --- | --- |
+| Video file | `file` sensor | `GET /assets` and `POST /assets/probe` over `control.media_roots` (capability `assets`) |
+| Network capture | `replays:` entries, read-only in the API. As a sensor source: on `main` for 0.9.0 (capability `capture-cameras`) | `/assets` lists and probes `.pcap` and `.pcapng` |
+| Simulator feed | `ingest` section: a separate MediaMTX the simulator publishes to, and cameras that relay it | `vcam import-sim` reads the simulator's manifest; CLI only, writes a version 1 file |
+| Network camera | Relay of `rtsp://` and `udp://` URLs | None |
+| Local device | None. Proposed in [Device cameras](device-cameras.md), not implemented | None |
 
 Two findings shape the plan:
 
 - **Files need no scanner.** The engine reads its media roots on each
   request, so a file copied into a root is listed at once, and a change of
-  roots needs no restart. What is missing is a way to set the roots from
-  the console.
+  roots needs no restart. What is missing is a way to set the roots
+  through the API.
 - **The simulator's protocol is already fixed.** It publishes RTSP over TCP
   to the engine's ingest and describes its cameras in `sim-streams.json`
   (schema `eais-sim-streams/1`); see
@@ -151,8 +149,7 @@ Nothing to add. [Capture cameras](capture-cameras.md) makes a capture a
 sensor source (capability `capture-cameras`), and `/assets` already lists
 and probes captures. The engine part is on `main` for 0.9.0; its
 [implementation status](capture-cameras.md#implementation-status) lists
-what is still to come. The console part is listed in that document and has
-not started.
+what is still to come.
 
 ## Simulator feeds
 
@@ -222,7 +219,7 @@ camera sensor source      rtsp://127.0.0.1:8654/sim/<camera-id>             rela
     undoes it. The first proposal had no write: a client would send a whole
     configuration document. It cannot, because the document it reads has
     its passwords redacted. `PUT /ingest?dry_run=true` with `{}` is the
-    plan the console shows before turning the ingest on.
+    plan a client shows before turning the ingest on.
 
 A simulator camera is a live relay: it has no timeline and cannot join a
 scene. The simulator keeps its own cameras in step.
@@ -303,7 +300,7 @@ another device's credentials. An input has at most 16 renditions.
   source behaves as today. Saving an input is optional.
 
 A reference, not a copy, because the API never returns a stored password: a
-console could not copy a saved URL into a sensor later. It also means a
+client could not copy a saved URL into a sensor later. It also means a
 camera's password is changed in one place.
 
 ### Discovery
@@ -374,7 +371,7 @@ way from a typed URL.
 *As implemented:*
 
 - **Draft input.** The answer carries `input`, the input described above
-  without `id` and `auth`, so the console and the CLI do not each build it.
+  without `id` and `auth`, so clients and the CLI do not each build it.
   Renditions are named after their profiles and keep distinct RTSP URLs
   only. A `uuid` in the request, from the scan, is copied into its `onvif`.
 - **Saved inputs.** `{"input": "north-gate"}` describes a saved input's
@@ -398,7 +395,7 @@ way from a typed URL.
   run in the control process and need the `control` extra.
 - **No SOAP library.** The lookup is five calls. A WSDL-based client would
   add its WSDL files and a large dependency to every install and to the
-  frozen engine of VCam Studio.
+  frozen (PyInstaller) engine.
 - **Parsing.** Answers come from the network, so the XML parser refuses
   DTDs and entities, a response is read up to 1 MiB, each request has 5 s,
   and only `http://` and `https://` service URLs are called.
@@ -417,7 +414,7 @@ way from a typed URL.
 Nothing to add. [Device cameras](device-cameras.md) proposes `GET /devices`,
 `POST /devices/probe` and the `device://` source (capabilities `encoders`
 and `device-cameras`). It rests on the same rule as this proposal: a device
-belongs to the engine's host. A console on a laptop connected to a remote
+belongs to the engine's host. A client on a laptop connected to a remote
 engine lists that engine's devices, not the laptop's webcam.
 
 ## Control API v2
@@ -477,61 +474,55 @@ is refused as an invalid source, and the endpoints answer `404`.
     password from a prompt or from `VCAM_INPUT_PASSWORD`. `scan` and
     `describe` come with `onvif-discovery`.
 
-## Console (VCam Studio)
+## Clients
 
-These changes are in the console repository. Each part is shown only when
-the engine lists its capability.
+What a client, such as a web console or a desktop app, gets from the
+engine to offer each kind of input. Each part applies only when the engine
+lists its capability, and a client hides a kind whose capability is
+missing.
 
-- **Media page** (`MediaPage.vue`, `useMediaLibrary.ts`) becomes the
-  catalog, with one section per kind: *Video files*, *Captures*, *Network
-  cameras*, *Simulator* and *Local devices*. Each entry says which cameras
-  use it and offers *New camera*.
-- **Video files:** *Add folder* and *Remove folder* in place of the
-  instructions to edit `media_roots` (`AddFootageHelp.vue`).
-- **Captures:** `vcamClient.getAssets` stops leaving them out, as
-  [capture cameras](capture-cameras.md#console-vcam-studio) describes.
-- **Network cameras:** *Find cameras* runs a scan and lists the devices.
-  Choosing one asks for its username and password, shows its profiles, and
-  saves it. *Add by address* and *Add a URL* cover what a scan does not
-  find. A saved input can be renamed, given new credentials, or removed
-  when no camera uses it.
-- **Simulator:** the feeds publishing now, with the address the simulator
-  must publish to. *A camera for each feed* reuses the dialog that creates
-  a camera for each file (`BulkCreateDialog.vue`). *Import manifest* reads
-  a `sim-streams.json` chosen in the browser. When the ingest is off, the
-  section explains what turning it on does and shows the plan.
-- **Source step** (`StepSensors.vue`, `SensorCard.vue`, `cameraEditor.ts`):
-  one choice per kind, each with a picker fed by the catalog. *Network
-  camera* lists saved inputs first and keeps the URL field. A saved input
-  with renditions offers a `sub` stream that relays the device's own.
-- **Model** (`types.ts`, `utils/model.ts`): `sourceKind` reads `input://`
-  as live. `camerasUsingSource` also matches references.
-- **Demo engine and tests** (`server/demoEngine.ts`,
-  `tests/fixtures/fake-engine`) serve the new endpoints with sample data,
-  so the end-to-end tests cover each flow without a network or a simulator.
+- **Video files and captures.** `GET /assets` lists the files under each
+  media root, and `POST /assets/probe` reads their tracks. `PUT
+  /assets/roots` adds or removes a root, so a client needs no file edit to
+  add a folder. Captures are listed with the video files; they become a
+  sensor source with [capture cameras](capture-cameras.md#clients).
+- **Network cameras.** `POST /inputs/scan` finds devices, on the network or
+  at an address. `POST /inputs/describe` with the device's username and
+  password returns its profiles and a draft input, which `POST /inputs`
+  saves. A camera that does not speak ONVIF is saved from a typed URL. A
+  saved input is renamed or given new credentials with `PATCH`, and removed
+  when its `in_use_by` is empty.
+- **Simulator.** `GET /ingest` lists the feeds and the `publish_url` the
+  simulator must publish to. `POST /ingest/manifest` turns a
+  `sim-streams.json` into cameras, which the client sends to
+  `POST /cameras`. While the ingest is off, `PUT /ingest?dry_run=true` with
+  `{}` is the plan of turning it on.
+- **Sources.** Every listed input carries the value to put in a sensor's
+  `source`. A saved input is `input://<id>`, and a stream that relays one of
+  its renditions sets `source: input://<id>/<name>`. A client that tells
+  live cameras from file cameras counts `input://` sources as live, and
+  matches a camera to an input by its sensors' `input` field.
+- **Changes.** The `ingest` and `input` events say when a feed or a saved
+  input changes, so a client does not poll.
 
-## Desktop app
+## Apps that run the engine
 
-These changes are in the console repository (`src-tauri/`, `desktop/`).
+An app that starts the engine on its own host, such as a desktop app that
+bundles a frozen engine, has a few things to arrange that the engine cannot
+do itself.
 
-- **A folder from the start.** The default configuration
-  (`DEFAULT_CONFIG` in `src-tauri/src/engine.rs`) names one media root, and
-  the app creates that folder. Today it names none, so the Media page of a
-  new install is empty until the file is edited. Existing profiles are not
-  rewritten; their empty Media page offers *Add folder*.
-- **Folder dialog.** A bridge route under `/__vcam/desktop/` opens the
-  system's folder dialog from the shell and returns the chosen path. The
-  console sends it to `PUT /assets/roots`. In a browser, *Add folder* takes
-  a typed path.
-- **Local network.** The app declares no privacy usage strings today.
-  macOS asks before an app reaches devices on the local network, and the
-  engine's scan and its relays of local cameras run as the app. The
-  `Info.plist` gains `NSLocalNetworkUsageDescription`.
-- **Camera.** As the device cameras proposal describes:
-  `NSCameraUsageDescription`, the camera entitlement, and bridge routes for
-  the permission.
-- **Engine version.** `desktop/engine.json` pins the engine the app ships.
-  Each step below needs an engine release and a new pin.
+- **Media roots.** The engine lists only its roots. A configuration without
+  one lists nothing until a root is added, so an app may name a default
+  folder, and create it, in the configuration it writes. The engine accepts
+  a root that does not exist yet and lists it as unavailable.
+- **Local network.** macOS asks before an app reaches devices on the local
+  network, and the engine's scan and its relays of local cameras run as the
+  app that started it. That app declares
+  `NSLocalNetworkUsageDescription` in its `Info.plist`. A probe the system
+  refuses to send is `503 scan_blocked`.
+- **Camera.** As the [device cameras](device-cameras.md#apps-that-run-the-engine)
+  proposal describes: the camera usage string, the camera entitlement, and
+  asking for access before devices are turned on.
 
 ## Docker
 
@@ -561,13 +552,13 @@ These changes are in the console repository (`src-tauri/`, `desktop/`).
   segment. Other cameras are added by address or URL.
 - **Stream URLs can change.** A device that gets a new address, or whose
   profiles are edited, keeps its saved input until someone looks it up
-  again. The `uuid` lets the console match it after a new scan.
+  again. The `uuid` lets a client match it after a new scan.
 - **Simulator feeds are listed while they publish**, or while a camera
   reads them. A feed that never published is known only through the
   manifest.
-- **Asset listings stay per directory**, at most 1000 entries each. The
-  console walks at most 60 folders and lists 2000 files; beyond that a path
-  is typed.
+- **Asset listings stay per directory**, at most 1000 entries each. A
+  client that shows a whole library walks the folders itself and sets its
+  own bounds; beyond them a path is typed.
 
 ## Testing
 
@@ -584,32 +575,26 @@ These changes are in the console repository (`src-tauri/`, `desktop/`).
   then plays through a camera created from the feed.
 - **Hardware.** The same scan and lookup against real cameras of at least
   two vendors, once, before release.
-- **Console.** End-to-end against the demo engine: add a folder, find and
-  save a camera, create a camera from a saved input with a sub stream,
-  create a camera for each simulator feed.
-- **Desktop.** The packaged smoke test adds a folder through the bridge
-  and lists a file in it.
 
 ## Order of work
 
-By readiness. Steps 1 and 2 are mostly console work, step 3 is a small
-engine addition, and steps 4 and 5 each start with a spike.
+By readiness. Steps 1 to 3 are small engine additions, and steps 4 and 5
+each start with a spike. Clients follow each step once its engine release
+is out.
 
-1. **Video files in VCam Studio.** `asset-roots`, the default folder and
-   the folder dialog.
-2. **Captures.** Release 0.9.0, which holds the engine part, then the
-   console part of [capture cameras](capture-cameras.md#console-vcam-studio).
-3. **Simulator feeds.** `ingest-feeds` and the Simulator section.
+1. **Video files.** `asset-roots`.
+2. **Captures.** Release 0.9.0, which holds the engine part of
+   [capture cameras](capture-cameras.md).
+3. **Simulator feeds.** `ingest-feeds`.
 4. **Network cameras.** `network-inputs`: saved inputs first, which need no
    network code, then scan and lookup (`onvif-discovery`).
 5. **Local devices.** The device cameras proposal: encoder detection, then
-   devices, then the permission in the desktop app.
+   devices.
 
 To settle before the step it blocks:
 
-- **Step 1.** Which folder the app creates, and whether macOS asks for
-  access when the engine lists a folder the user chose under Documents,
-  Desktop, Downloads or an external volume.
+- **Step 1.** Whether macOS asks for access when the engine lists a root
+  under Documents, Desktop, Downloads or an external volume.
 - **Step 3.** With the simulator team: that the current Unity build
   publishes to the ingest and writes the manifest as described, and
   whether it needs another protocol. *Settled by reading the simulator's
@@ -620,26 +605,26 @@ To settle before the step it blocks:
   camera started after the manifest was written may be missing from it;
   `GET /ingest` lists it once it publishes.
 - **Step 4.** A spike of the scan and the lookup against two real cameras,
-  and the local network prompt of macOS in the signed app, including for
-  the relays that exist today. *Partly settled:* one probe on the development
+  and the local network prompt of macOS for an engine run by a signed app,
+  including for the relays that exist today. *Partly settled:* one probe on the development
   network found no camera, as the cameras were on another network, and a
   Windows PC answered it (hence the filter above). The lookup against two
-  vendors and the prompt are still to run, with the development build of
-  VCam Studio: it is ad-hoc signed, so macOS may ask again after each
-  build. The engine was built against a fake device meanwhile.
+  vendors and the prompt are still to run; an ad-hoc signed build may be
+  asked again after each rebuild. The engine was built against a fake
+  device meanwhile.
 - **Step 5.** The five checks listed in the device cameras proposal.
 
 ## Alternatives considered
 
-- **One `/catalog` endpoint for every kind.** One call for the console, but
+- **One `/catalog` endpoint for every kind.** One call for a client, but
   the kinds differ in how they are found, what they cost and how they
   fail: a directory listing, a three-second network scan, a device that may
   raise an OS prompt. One capability per kind lets each ship and be hidden
   on its own. Rejected.
-- **Discovery in the console or the desktop shell.** A browser cannot send
-  multicast, and a console often runs on another network than the engine.
-  A camera found from the console's machine may be unreachable from the
-  engine that must relay it. Rejected.
+- **Discovery in the client.** A browser cannot send multicast, and a
+  client often runs on another network than the engine. A camera found
+  from the client's machine may be unreachable from the engine that must
+  relay it. Rejected.
 - **Copying a saved URL into the sensor**, as assets do. The API never
   returns a stored password, so the copy would lack it, and a password
   change would mean editing every camera. Rejected for saved inputs; kept
@@ -656,7 +641,7 @@ To settle before the step it blocks:
 
 - **Scoping the ingest.** Adding or removing `ingest` restarts the whole
   engine today (`reconcile.py`). Starting and stopping only the ingest
-  server would let the console turn it on without interrupting cameras.
+  server would let a client turn it on without interrupting cameras.
 - **Other ingest protocols.** The ingest accepts RTSP over TCP only.
   MediaMTX can also take SRT, RTMP and WebRTC; whether to offer them
   depends on what the simulator can publish.
@@ -669,5 +654,5 @@ To settle before the step it blocks:
   change, by `uuid`.
 - **Saving a typed URL as an input** from the camera editor, and moving a
   sensor's stored credentials to it.
-- **Searching assets** on the engine, for libraries larger than the
-  console's limits.
+- **Searching assets** on the engine, for libraries larger than a client
+  can walk folder by folder.

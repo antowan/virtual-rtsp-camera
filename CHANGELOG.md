@@ -53,7 +53,7 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **Media roots through the API (capability `asset-roots`).**
   `PUT /api/v2/assets/roots` with `{"roots": [...]}` replaces
-  `control.media_roots`, so a console can add or remove a media folder
+  `control.media_roots`, so a client can add or remove a media folder
   without a whole configuration document. It takes `If-Match` and `dry_run`
   like a camera write and restarts nothing; cameras that play files under a
   removed root keep playing. The Python client gains `put_asset_roots()` and
@@ -113,8 +113,8 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The engine starts its capture server and replays with the vcam it runs
   from, not the first `vcam` on `PATH`. With an older global vcam in
   `~/.local/bin`, an engine run from a venv or a worktree failed with
-  `No such command 'capture-server'` and served no exact stream. The frozen
-  engine bundled in VCam Studio now relaunches its own executable too.
+  `No such command 'capture-server'` and served no exact stream. A frozen
+  (PyInstaller) engine now relaunches its own executable too.
   `vcam service install` still prefers the `vcam` on `PATH`.
 
 ## [0.9.0] - 2026-12-08

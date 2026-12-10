@@ -7,13 +7,12 @@
 > and `device-cameras`, following its
 > [compatibility rules](camera-model.md#compatibility): a new `kind` value,
 > new optional fields, new endpoints, no change to existing behaviour.
-> Target: a release after 0.10.0. [Capture cameras](capture-cameras.md)
-> (0.9.0) rework the same source step in the console.
+> Target: a release after 0.10.0.
 
 ## Goal
 
 A camera can publish a camera attached to the engine's host: the built-in
-webcam of a Mac running VCam Studio, or a USB camera on a Linux workstation.
+webcam of a Mac running the engine, or a USB camera on a Linux workstation.
 It attaches like the other inputs:
 
 | Input | Sensor `source` | Sensor `kind` | What the camera plays |
@@ -42,11 +41,10 @@ Out of scope:
 
 ## How it works
 
-- **The device belongs to the engine's host**, not to the console. The
-  engine lists the devices it can open, and the console shows that list.
-  A web console connected to a headless engine shows that engine's devices,
-  or none. There is one console; it offers the source when the engine lists
-  `device-cameras`.
+- **The device belongs to the engine's host**, not to the client. The
+  engine lists the devices it can open, and a client shows that list. A
+  client connected to a headless engine shows that engine's devices, or
+  none. A client offers the source when the engine lists `device-cameras`.
 - **ffmpeg opens the device** with its platform input: `avfoundation` on
   macOS, `v4l2` on Linux. The engine adds no native code.
 - **One ffmpeg per device sensor** reads the device once, applies the
@@ -62,8 +60,7 @@ Out of scope:
 
 ### Feasibility
 
-Checked on a MacBook Pro with Homebrew ffmpeg 9.1, the ffmpeg VCam Studio
-uses today:
+Checked on a MacBook Pro with Homebrew ffmpeg 9.1:
 
 - `ffmpeg -f avfoundation -list_devices true -i ""` lists the cameras without
   opening them and without an OS prompt. It printed `MacBook Pro Camera` and
@@ -82,21 +79,22 @@ Not checked yet, and to settle with a spike before implementation:
    split it, and published a 1280x720 main with `h264_videotoolbox` and a
    640x360 sub with `libx264` through MediaMTX. Both were readable after
    5 s and 10 s, and 60 of 60 frames decoded on each.
-2. **Permission in VCam Studio.** That a signed, hardened app with the
-   camera usage string and entitlement gets the prompt under its own name
-   when Homebrew's ffmpeg, started by the engine, opens the camera.
+2. **Permission under a macOS app.** That a signed, hardened app that runs
+   the engine, with the camera usage string and entitlement, gets the
+   prompt under its own name when Homebrew's ffmpeg, started by the engine,
+   opens the camera.
    *Partly settled.* macOS asks the app responsible for the process, not
    ffmpeg: the same command run from Terminal raised a prompt for Terminal,
    and once allowed, ran. Run under an app that declares no camera usage,
    it raised no prompt at all: ffmpeg printed the device's formats and then
    waited for access forever, and ignored `SIGTERM` while waiting. So:
-   - VCam Studio must ask for access itself (the bridge's
-     `request-camera-access`) before it turns devices on, as
-     [Desktop app](#desktop-app) plans.
+   - The app that runs the engine must ask for access itself before it
+     turns devices on (see
+     [Apps that run the engine](#apps-that-run-the-engine)).
    - The engine must stop a device ffmpeg with `SIGKILL` after a deadline,
      in probe and at start, and report `device_unavailable`.
    - Still to check on a signed build (this Mac has no signing identity):
-     that the prompt names VCam Studio, and what an engine under `launchd`
+     that the prompt names the app, and what an engine under `launchd`
      gets.
 3. **Listing a device's formats on macOS.** ffmpeg prints them only when an
    open fails on an unsupported format. Whether that needs camera access
@@ -287,8 +285,8 @@ The camera's streams are served on `server.host` like every stream, which is
 - **Access refused.** When the OS refuses the device, ffmpeg cannot open it,
   and the engine treats it like a missing device: `waiting-for-source`, with
   the reason `device_unavailable` and ffmpeg's message in the stream's
-  state. The engine cannot read the OS permission itself; VCam Studio does
-  (see [Desktop app](#desktop-app)).
+  state. The engine cannot read the OS permission itself; the app that
+  runs it can (see [Apps that run the engine](#apps-that-run-the-engine)).
 - **Admission** refuses a `format` the device does not offer
   (`device_format_unsupported`) when the device's formats are known.
 - **Test backend.** With `VCAM_DEVICE_BACKEND=test` the engine lists one
@@ -337,49 +335,45 @@ source, as 0.8.0 does.
   to turn `devices.enabled` on when it is off. `vcam doctor` lists the
   encoders and which one `auto` picks.
 
-## Console (VCam Studio)
+## Clients
 
-- **Source step** (`StepSensors.vue`, `SensorCard.vue`, `cameraEditor.ts`):
-  one more choice, *Local device*, with a picker fed by `GET /devices`, and
-  the format under *Advanced*, fed by probe. When devices are off, the step
-  explains what turning them on does and offers the switch. The
-  [input catalog](input-catalog.md#console-vcam-studio) reworks the same
-  step as one choice per kind.
-- **Streams step**: device streams show *Encoded* with the resolved encoder,
-  and no copy mode.
-- **Encoder field** (`cameraForm.ts`): a list from `GET /encoders` in place
-  of free text: *Automatic*, each usable encoder, and *Other…* for a name.
-- **Model** (`types.ts`, `utils/model.ts`): `SensorKind` gains `device`. A
-  camera without a timeline is one whose sensors are `rtsp`, `udp` or
-  `device`.
-- **Lists** (`CameraCard.vue`, `StreamRow.vue`, and `SensorPanel.vue` on
-  the camera's page): a device icon, and *Not attached* for
-  `waiting-for-source`.
-- **Settings**: the *Local devices* switch, and the encoders in Diagnostics.
+What a client gets from the engine to offer device cameras. Each part
+applies only when the engine lists its capability.
 
-Each part is shown only when the engine lists its capability.
+- **Source.** With `device-cameras`, a client can offer a local device as a
+  source: `GET /devices` lists the devices with the `source` to put in a
+  sensor, and `POST /devices/probe` gives the formats a sensor's `format`
+  may name. While `enabled` is `false`, turning devices on is a
+  configuration change, so a client can show its plan before applying it.
+- **Streams.** Device streams are always encoded; a client does not offer
+  `mode: copy` for them. Stream state's `encoder` names the encoder in use.
+- **Encoders.** With `encoders`, `GET /encoders` gives the values a client
+  can offer for `video.encoder`: `auto`, each usable encoder, and any other
+  name typed by the user.
+- **Live cameras.** `kind: device` is live, like `rtsp` and `udp`: a camera
+  whose sensors are all of these kinds has no timeline.
+- **Missing or refused.** A device that is not attached, or that the OS
+  refuses, leaves its streams `waiting-for-source` with the reason
+  `device_unavailable`, and the sensor's `device.present` tells the two
+  apart.
 
-## Desktop app
+## Apps that run the engine
 
-These changes are in the console repository (`src-tauri/`, `desktop/`).
+An app that starts the engine on a Mac, such as a desktop app that bundles
+a frozen engine, owns the camera permission (check 2):
 
-- **Permission.** The app's `Info.plist` gains `NSCameraUsageDescription`,
-  and the app is signed with `com.apple.security.device.camera`. Today the
-  app has no entitlements of its own.
-- **Bridge** (`src-tauri/src/server.rs`, `src/desktop.ts`), three routes
-  under `/__vcam/desktop/`: `camera-access` returns `granted`, `denied` or
-  `undetermined`; `request-camera-access` raises the OS prompt from the
-  app itself, on the user's click; `open-camera-settings` opens System
-  Settings on the camera privacy pane.
-- **Flow.** Choosing *Local device* asks the bridge for access first, then
-  turns `devices.enabled` on. A device camera that is `waiting-for-source`
-  while access is `denied` shows *Allow camera access* instead of ffmpeg's
-  message.
-- **ffmpeg.** The app runs the ffmpeg it finds in Homebrew's and the
-  system's directories, and that ffmpeg now runs with the app's camera
-  access. The search stays limited to those directories.
-- **Tests.** CI runners have no camera. The packaged smoke test and the UI
-  tests use the engine's test backend.
+- **Permission.** macOS asks the app responsible for the engine's process,
+  not ffmpeg. The app declares `NSCameraUsageDescription` in its
+  `Info.plist` and is signed with `com.apple.security.device.camera`.
+- **Asking.** The app asks for camera access itself, on the user's click,
+  before it turns `devices.enabled` on, and can open System Settings on the
+  camera privacy pane when access is denied. Without that, ffmpeg waits for
+  access forever, and the engine reports `device_unavailable` after its
+  deadline.
+- **ffmpeg.** The ffmpeg the engine starts runs with the app's camera
+  access.
+- **Tests.** CI runners have no camera. An app's tests use the engine's
+  test backend (`VCAM_DEVICE_BACKEND=test`).
 
 ## Docker
 
@@ -390,8 +384,8 @@ docker run --device /dev/video0 --group-add video … vcam
 ```
 
 Docker Desktop on macOS and Windows cannot pass a camera into a container.
-On a Mac, device cameras need the engine running natively: VCam Studio, or
-`vcam run`.
+On a Mac, device cameras need the engine running natively: in an app that
+bundles it, or with `vcam run`.
 
 ## Compatibility
 
@@ -410,7 +404,7 @@ On a Mac, device cameras need the engine running natively: VCam Studio, or
 - **Hardware encoders** produce a different bitstream from `libx264` at the
   same settings, and less quality at low bitrates. Tests that compare
   encoded output should name their encoder.
-- **ffmpeg is the user's.** VCam Studio does not bundle it, so the device
+- **ffmpeg is the user's.** The engine does not bundle it, so the device
   input and the encoders depend on the installed build. Detection reports
   what that build can do.
 - **macOS services.** An engine started by `launchd`
@@ -431,28 +425,22 @@ On a Mac, device cameras need the engine running natively: VCam Studio, or
   `waiting-for-source` and comes back.
 - **Hardware, opt-in.** A real camera on macOS and on Linux, through the
   same checks.
-- **Console.** e2e against the demo engine: create a device camera, see its
-  encoder, turn devices on from the source step.
-- **Desktop.** The packaged app with the test backend: the builder creates a
-  device camera and its stream decodes.
 
 ## Alternatives considered
 
 - **Capturing in the browser** (`getUserMedia`, sent to MediaMTX over
   WebRTC). It captures the viewer's machine, not the engine's, stops when
-  the window closes while VCam Studio keeps streaming, and needs WebRTC
+  the window closes while the engine keeps streaming, and needs WebRTC
   ingest turned on. It may come back as a separate feature, "send this
   browser's camera to a remote engine".
-- **A native capture helper in the desktop shell.** It gives full control
-  of AVFoundation, but splits the feature between two repositories, leaves
-  headless and Linux engines without it, and adds a second media pipeline.
+- **A native capture helper in an app that runs the engine.** It gives
+  full control of AVFoundation, but splits the feature between the engine
+  and that app, leaves headless and Linux engines without it, and adds a
+  second media pipeline.
 - **Publishing through ingest by hand.** With `ingest: {}`, a user can run
   their own ffmpeg against the device and relay the result. That needs no
-  new code, and gives no listing, no supervision, no permission flow and no
-  place in the console.
-- **Separate web and desktop consoles.** The capability list already tells
-  one console what its engine can do, and the desktop bridge covers what
-  only the app can do.
+  new code, and gives no listing, no supervision, no permission flow and
+  nothing for a client to list.
 
 ## Open questions
 
@@ -461,7 +449,7 @@ On a Mac, device cameras need the engine running natively: VCam Studio, or
   demand; the first reader then waits for the device to start.
 - **Audio**, with a microphone as a second device and its own permission.
 - **Screens** as devices.
-- **Device events**, so the console learns of a plugged or unplugged camera
+- **Device events**, so a client learns of a plugged or unplugged camera
   without polling `GET /devices`.
 - **Copy from the device.** Some UVC cameras deliver MJPEG or H.264. Using
   it as input raises the frame rate at high resolutions on USB 2; passing
@@ -469,9 +457,9 @@ On a Mac, device cameras need the engine running natively: VCam Studio, or
 - **Hardware decoding** (`-hwaccel`) for transcoded files and relays.
 - **An engine-wide default** of `auto` for every transcoded stream, for
   users who prefer hardware everywhere.
-- **Bundling ffmpeg** in VCam Studio. A build with only the VideoToolbox
-  encoders may avoid the licence terms of `libx264`; that needs a licence
-  review.
+- **Bundling ffmpeg** with the engine or an app that runs it. A build
+  with only the VideoToolbox encoders may avoid the licence terms of
+  `libx264`; that needs a licence review.
 - **Image transforms** on a device feed, such as the AI effects of the
   earlier virtual webcam app. A native helper can capture, transform and
   publish into the engine's ingest today, and a relay camera serves it.
