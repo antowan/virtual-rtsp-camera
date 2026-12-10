@@ -913,7 +913,7 @@ sensor outside a clock restarts the sensor's other streams with it (capability
 `shared-pipeline`), which is not disruptive: they belong to the edited camera.
 So editing a camera
 with its own clock is not disruptive, while forming a scene, or changing one of
-its members, is: the other members restart with it.
+its members, is: the other members, its replays included, restart with it.
 
 Changing a camera's `auth` alone is an `update` that restarts nothing (see
 [Addressing](#addressing)); in v1-shaped plans the camera's streams are listed
@@ -935,7 +935,7 @@ from `GET /scenes/{id}` when asking for confirmation.
   ],
   "scenes": [{"id": "entrance", "effect": "reform"}],
   "servers": [{"port": 8554, "effect": "none"}, {"port": 8555, "effect": "none"}],
-  "replays": [],
+  "replays": [{"id": "porch", "effect": "restart", "reason": "scene entrance re-forms"}],
   "restart_required": [],
   "encoders": [{"camera": "lobby", "stream": "sub", "encoder": "h264_videotoolbox"}],
   "warnings": []
@@ -947,10 +947,13 @@ Scene effects: `form`, `reform`, `dissolve`, `none`. Server effects: `restart`,
 `none`. Replay effects: `add`, `remove`, `restart`, `none`. Cameras and
 replays are matched by ID: one that changes its port or path, or is enabled or
 disabled, restarts. Engines up to 0.10.0 report an added or removed replay as
-`none`. `reasons` lists why the plan is disruptive. A camera that
+`none`. `reasons` lists why the plan is disruptive. A camera or replay that
 restarts only because of something else carries a `reason`. For a scene, the
 reason follows the scene's effect: `scene entrance forms`, `scene entrance
-re-forms` or `scene entrance dissolves`.
+re-forms` or `scene entrance dissolves`. A replay that joins or leaves a
+running scene restarts alone and has no `reason`. Engines up to 0.10.0 give no
+replay a `reason`: one that restarts with its scene is `none` or `restart`, and
+does not make the plan disruptive.
 
 With capability `encoders`, `encoders` names what `encoder: auto` resolves
 to for each stream that sets it, and `warnings` lists

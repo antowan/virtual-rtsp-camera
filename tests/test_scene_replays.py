@@ -338,3 +338,58 @@ def test_api_puts_replays_in_scenes(tmp_path: Path, monkeypatch: pytest.MonkeyPa
                 "trim captures recorded together to the same time window",
             }
         ]
+
+
+def test_api_asks_before_a_camera_edit_restarts_a_scene_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+
+    from rich.console import Console
+
+    from test_control_v2_writes import _applied, _client, _owner
+    from vcam.control_cli import _print_plan_v2
+
+    for name in ("front.mp4", "front2.mp4"):
+        (tmp_path / name).touch()
+    monkeypatch.setattr("vcam.reconcile.probe", lambda p, **_: SimpleNamespace(codec="h264"))
+    monkeypatch.setattr("vcam.synchronized.admit_source", lambda path: _clip(path, 50))
+    _capture(tmp_path / "rear.pcap", 50)
+    owner = _owner(
+        tmp_path,
+        monkeypatch,
+        "version: 2\n"
+        "control: {enabled: true, port: 0}\n"
+        "cameras:\n"
+        "  - {id: front, sensors: [{id: main, source: front.mp4}],"
+        " streams: [{name: main, sensor: main}]}\n"
+        "replays: [{id: rear, source: rear.pcap, port: 8601}]\n"
+        "scenes: [{id: lane, cameras: [front], replays: [rear]}]\n",
+    )
+    body = {"sensors": [{"id": "main", "source": "front2.mp4"}]}
+    with _client(owner) as client:
+        # Editing the scene's camera re-forms the scene, which restarts its
+        # replay: the change does not edit the replay, so it needs confirming.
+        refused = client.patch("cameras/front", json=body)
+        assert refused.status_code == 409, refused.json()
+        error = refused.json()["error"]
+        assert error["code"] == "disruption_required"
+        plan = error["details"]["plan"]
+        assert plan["cameras"] == [{"id": "front", "effect": "restart"}]
+        assert plan["replays"] == [
+            {"id": "rear", "effect": "restart", "reason": "scene lane re-forms"}
+        ]
+        assert plan["disruptive"] and plan["reasons"] == ["scene lane re-forms"]
+
+        out = io.StringIO()
+        _print_plan_v2(plan, Console(file=out, width=80))
+        assert out.getvalue().splitlines() == [
+            "  restart  camera front",
+            "  reform   scene lane",
+            "  restart  replay rear (scene lane re-forms)",
+            "disruptive: scene lane re-forms",
+        ]
+
+        confirmed = client.patch("cameras/front", json=body, params={"allow_disruption": True})
+        _applied(owner, client, confirmed)
+        assert "front2.mp4" in owner.config_path.read_text()

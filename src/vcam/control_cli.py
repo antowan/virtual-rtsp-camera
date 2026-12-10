@@ -117,7 +117,7 @@ ChangeDisruptionOption = Annotated[
     typer.Option(
         "--allow-disruption",
         "--yes",
-        help="Acknowledge restarting other cameras, scenes or servers (v2 config).",
+        help="Acknowledge restarting other cameras, replays, scenes or servers (v2 config).",
     ),
 ]
 DryRunOption = Annotated[

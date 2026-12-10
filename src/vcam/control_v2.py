@@ -686,9 +686,13 @@ def impact(
         was_scene, now_scene = old_scenes.get(scene_id), new_scenes.get(scene_id)
         active_before = was_scene is not None and before.is_active(was_scene)
         active_after = now_scene is not None and after.is_active(now_scene)
-        members = set(was_scene.cameras if was_scene else ()) | set(
-            now_scene.cameras if now_scene else ()
-        )
+        # Camera and replay IDs share one namespace, so one map serves both.
+        members = {
+            member
+            for scene in (was_scene, now_scene)
+            if scene is not None
+            for member in (*scene.cameras, *scene.replays)
+        }
         if active_after and not active_before:
             effect = "form"
         elif active_before and not active_after:
@@ -742,32 +746,52 @@ def impact(
     # URL, which a new replay can take over from a removed one.
     old_replays = {replay.id: replay for replay in before.replays}
     new_replays = {replay.id: replay for replay in after.replays}
-    replays_changed = {*plan.replays_added, *plan.replays_removed, *plan.replays_updated}
-
-    def replay_effect(replay_id: str) -> str:
-        was, now = old_replays.get(replay_id), new_replays.get(replay_id)
-        if was is None:
-            return "add"
-        if now is None:
-            return "remove"
-        # Moving, enabling or disabling a replay adds or removes it at runtime.
-        runtime = {(was.port, was.effective_path), (now.port, now.effective_path)}
-        return "restart" if everything or runtime & replays_changed else "none"
+    # Moving, enabling or disabling a replay adds or removes it at runtime, and
+    # a scene that re-forms restarts its replays on the new epoch.
+    replays_restarting = {
+        *plan.replays_added,
+        *plan.replays_removed,
+        *plan.replays_updated,
+        *plan.replays_restarted,
+    }
+    replays: list[dict[str, Any]] = []
+    for replay_id in [*old_replays, *(i for i in new_replays if i not in old_replays)]:
+        was_replay, now_replay = old_replays.get(replay_id), new_replays.get(replay_id)
+        if was_replay is None or now_replay is None:
+            replays.append({"id": replay_id, "effect": "add" if was_replay is None else "remove"})
+            continue
+        runtime = {
+            (was_replay.port, was_replay.effective_path),
+            (now_replay.port, now_replay.effective_path),
+        }
+        if not (everything or runtime & replays_restarting):
+            replays.append({"id": replay_id, "effect": "none"})
+            continue
+        entry = {"id": replay_id, "effect": "restart"}
+        # Like a camera, a replay the change does not edit restarts because of
+        # something else: the engine, or its scene forming, re-forming or
+        # dissolving. One that joins or leaves a running scene restarts alone
+        # without re-forming it, so it has no reason.
+        if was_replay == now_replay:
+            if everything:
+                entry["reason"] = engine
+            elif replay_id in regrouped:
+                entry["reason"] = regrouped[replay_id]
+                if entry["reason"] not in reasons:
+                    reasons.append(entry["reason"])
+        replays.append(entry)
 
     return {
         "plan_id": plan_id,
         "base_revision": base_revision,
-        "disruptive": everything or any("reason" in camera for camera in cameras),
+        "disruptive": everything or any("reason" in item for item in [*cameras, *replays]),
         "reasons": reasons,
         "cameras": cameras,
         "scenes": scenes,
         "servers": [
             {"port": port, "effect": "restart" if everything else "none"} for port in server_ports
         ],
-        "replays": [
-            {"id": replay_id, "effect": replay_effect(replay_id)}
-            for replay_id in [*old_replays, *(i for i in new_replays if i not in old_replays)]
-        ],
+        "replays": replays,
         "restart_required": list(plan.restart_required),
         **encoder_notes(after),
     }
