@@ -1117,6 +1117,8 @@ def _input_camera(v2: ControlClientV2, camera_id: str, source: str) -> dict[str,
     with _handled():
         v2.require("network-inputs")
         saved = v2.input(input_id)
+    if saved.get("path"):
+        raise _fail(f"input {input_id} is a file; add it by its path: {saved['path']}", 2)
     streams: list[dict[str, Any]] = [{"name": "main", "sensor": "cam"}]
     for item in _rows(saved.get("renditions")):
         if item.get("name") == "main":
@@ -1764,14 +1766,15 @@ def ingest(
 
 
 # ---------------------------------------------------------------------------
-# vcam inputs: network cameras the engine knows by name
+# vcam inputs: network cameras, video files and captures the engine knows by name
 # ---------------------------------------------------------------------------
 
 inputs_app = typer.Typer(
     no_args_is_help=True,
     help=(
         "Manage saved inputs on a running instance with a version 2 config: network "
-        "cameras a sensor reads as input://ID."
+        "cameras a sensor reads as input://ID, and video files and captures a sensor "
+        "plays by their path."
     ),
 )
 INPUT_PASSWORD_ENV = "VCAM_INPUT_PASSWORD"
@@ -1779,17 +1782,25 @@ INPUT_PASSWORD_ENV = "VCAM_INPUT_PASSWORD"
 
 def print_inputs(inputs: list[dict[str, Any]]) -> None:
     if not inputs:
-        console.print("No input is saved. Save one with `vcam inputs add ID URL`.")
+        console.print(
+            "No input is saved. Save one with `vcam inputs add ID URL` or "
+            "`vcam inputs add ID --path FILE`."
+        )
         return
     table = Table(title="Saved inputs", title_justify="left")
-    for column in ("input", "name", "url", "user", "renditions", "used by"):
+    for column in ("input", "name", "kind", "url or path", "user", "renditions", "used by"):
         table.add_column(column, overflow="fold")
     for saved in inputs:
         users = [f"{u.get('camera')}/{u.get('sensor')}" for u in _rows(saved.get("in_use_by"))]
+        # An engine without `file-inputs` reports no kind: its inputs are network cameras.
+        kind = str(saved.get("kind") or "network")
+        if saved.get("available") is False:
+            kind += " (missing)"
         table.add_row(
             _cell(saved.get("id")),
             _cell(saved.get("name")),
-            _cell(saved.get("url")),
+            kind,
+            _cell(saved.get("path") or saved.get("url")),
             _cell(_mapping(saved.get("auth")).get("username")),
             _cell(", ".join(str(r.get("name")) for r in _rows(saved.get("renditions")))),
             _cell(", ".join(users)),
@@ -1817,8 +1828,18 @@ def inputs_list(
 def inputs_add(
     input_id: Annotated[str, typer.Argument(metavar="ID", help="ID of the input.")],
     url: Annotated[
-        str, typer.Argument(metavar="URL", help="rtsp:// or udp:// URL, without credentials.")
-    ],
+        str | None,
+        typer.Argument(metavar="[URL]", help="rtsp:// or udp:// URL, without credentials."),
+    ] = None,
+    path: Annotated[
+        str | None,
+        typer.Option(
+            "--path",
+            "-p",
+            help="A video file or a capture (.pcap, .pcapng) on the engine's host, "
+            "in place of the URL.",
+        ),
+    ] = None,
     name: Annotated[str | None, typer.Option("--name", "-n", help="Display name.")] = None,
     username: Annotated[
         str | None,
@@ -1847,13 +1868,22 @@ def inputs_add(
     wait: WaitOption = True,
     as_json: JsonOption = False,
 ) -> None:
-    """Save a network camera, so cameras can read it as input://ID.
+    """Save a network camera by its URL, or a video file or capture with --path.
 
-    The password is stored in the configuration and never shown again.
+    Cameras read a network camera as input://ID, and play a file by its path.
+    A password is stored in the configuration and never shown again.
     """
+    if (url is None) == (path is None):
+        raise _fail("give a URL, or a file with --path", 2)
+    if path is not None and (username or renditions):
+        raise _fail("--username and --rendition are for a network camera, not a file", 2)
     remote = connect(config, endpoint, token_file, ca_file)
     v2 = remote.require_v2("`vcam inputs`")
-    saved: dict[str, Any] = {"id": input_id, "url": url}
+    saved: dict[str, Any] = {"id": input_id}
+    if path is not None:
+        saved["path"] = engine_source(remote, path)
+    else:
+        saved["url"] = url
     if name:
         saved["name"] = name
     if username:
@@ -1867,7 +1897,7 @@ def inputs_add(
             raise _fail(f"write --rendition as NAME=URL, not {item!r}", 2)
         saved.setdefault("renditions", []).append({"name": rendition, "url": rendition_url})
     with _handled():
-        v2.require("network-inputs")
+        v2.require("file-inputs" if path is not None else "network-inputs")
         result = v2.create_input(saved, revision=v2.seen_revision, dry_run=dry_run, wait=wait)
     _report_change(remote, result, f"saved input {input_id}", dry_run=dry_run, as_json=as_json)
 

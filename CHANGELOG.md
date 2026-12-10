@@ -50,6 +50,51 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and warn with `encoder_unusable` when a named encoder failed its test
   (`warnings`); a stream's state names the encoder it runs (`encoder`).
 - `encoders()` in the Python client.
+- **Video files and captures as saved inputs (capability `file-inputs`).**
+  An entry of `inputs` names either a `url`, as before, or a `path`: a
+  video file or a capture, told by its extension. `GET /api/v2/inputs` gives
+  every input a `kind` (`network`, `file` or `capture`), and a file or a
+  capture also has `path`, `available`, `size` and `modified`; its
+  `in_use_by` lists the sensors that play that file. A sensor plays a file
+  input by its path, as before: `input://<id>` naming one is refused
+  (`input_is_file`). The same four writes save, change and remove it, and
+  none restarts anything. An input cannot change between `url` and `path`,
+  and one whose path a sensor plays cannot be removed (`409 input_in_use`).
+  `vcam inputs add ID --path FILE` saves one, and `vcam inputs list` shows
+  the kind. An entry that is a file has `"url": null`, so a client that
+  requires a string `url` skips it. See
+  [Saved inputs](docs/camera-model.md#saved-inputs).
+- **Thumbnails and previews (capability `input-previews`).**
+  `GET /api/v2/inputs/{id}/thumbnail` answers with one JPEG frame, at most
+  480 pixels wide, and `GET /api/v2/inputs/{id}/preview` with up to 6
+  seconds of H.264 in an MP4 file, at most 640 pixels wide and 15 frames a
+  second, without audio. `GET /api/v2/assets/thumbnail` and `/preview` do
+  the same for a file under a media root, and `GET /api/v2/ingest/thumbnail`
+  and `/preview` for an ingest feed. A network camera is read with its
+  stored credentials; a capture is decoded from its H.264 or H.265 RTP
+  packets. Results are kept in a small cache, with `ETag`, `Cache-Control:
+  private` and `304` on `If-None-Match`; `refresh=true` makes them again.
+  Requests share the probe workers and get `429 diagnostics_busy` with
+  `Retry-After` when none frees. New codes: `feed_not_found`,
+  `preview_unsupported` and `preview_failed`. The Python client gains
+  `input_thumbnail()`, `input_preview()`, `asset_thumbnail()`,
+  `asset_preview()`, `ingest_thumbnail()` and `ingest_preview()`. See
+  [Thumbnails and previews](docs/camera-model.md#thumbnails-and-previews).
+- **Thumbnails and previews of what a camera publishes (capability
+  `camera-previews`).** `GET /api/v2/cameras/{id}/streams/{stream}/thumbnail`
+  and `/preview` answer with a JPEG frame and a short MP4 clip, within the
+  same limits, of the stream as its clients receive it: the engine reads its
+  own published stream over loopback, on the camera port or, for an exact
+  stream, the capture port, with the credentials the stream's readers need.
+  Effects and the stream's own resolution show. The engine is one more
+  reader of the stream while it reads. Results are kept for 30 seconds, as
+  a live source's are, with the same `ETag`, `304` and `refresh=true`, and
+  share the probe workers (`429 diagnostics_busy`). A stream that is not
+  publishing now is `409 stream_not_publishing`, with `camera_status` and
+  `stream_status` in `details`; a stream the camera does not have is
+  `404 stream_not_found`. A video the engine's FFmpeg cannot decode is
+  `422 preview_unsupported`, for every thumbnail and preview. The Python
+  client gains `camera_thumbnail()` and `camera_preview()`.
 
 ### Changed
 
@@ -68,6 +113,9 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   leaves a running scene, still does not make the plan disruptive. When the
   whole engine restarts, a replay the change does not edit carries the
   engine's reason, as a camera does.
+- Responses of the control API keep `Cache-Control: no-store`, except
+  thumbnails and previews, which set their own. Clients on an allowed
+  origin may send `If-None-Match` and read `Retry-After`.
 - A stream that names a VideoToolbox encoder encodes with `-realtime 1 -bf 0`,
   and its `-maxrate` and `-bufsize` are 1.5x its bitrate: capped at the
   bitrate, VideoToolbox delivered about 70 % of it.

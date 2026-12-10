@@ -1,4 +1,8 @@
-"""Saved inputs (capability ``network-inputs``): the ``inputs`` section and ``input://``."""
+"""Saved inputs: the ``inputs`` section, ``input://`` and file inputs.
+
+Network cameras come with capability ``network-inputs``, video files and
+captures with ``file-inputs``.
+"""
 
 from pathlib import Path
 from typing import Any
@@ -205,6 +209,87 @@ def test_changed_inputs_are_told_apart() -> None:
     assert changed_inputs(before, before) == {}
 
 
+FILE_INPUT: dict[str, Any] = {"id": "gate-clip", "name": "Gate", "path": "media/gate.mp4"}
+CAPTURE_INPUT: dict[str, Any] = {"id": "lane", "path": "captures/lane.pcapng"}
+
+
+def test_a_file_input_names_a_path_and_takes_its_kind_from_the_extension() -> None:
+    clip = InputSpec.model_validate(FILE_INPUT)
+    assert (clip.kind, clip.path, clip.url) == ("file", Path("media/gate.mp4"), None)
+    assert InputSpec.model_validate(CAPTURE_INPUT).kind == "capture"
+    assert InputSpec.model_validate({"id": "raw", "path": "/srv/clips/A.H264"}).kind == "file"
+    assert InputSpec.model_validate(INPUT).kind == "network"
+    # A path is written as a sensor source is: `~` is the home directory.
+    assert InputSpec.model_validate({"id": "home", "path": "~/a.mkv"}).path == Path.home() / "a.mkv"
+    # A file has no address to resolve and no credentials to add.
+    assert clip.url_of(None) is None and clip.play_url(None) is None
+
+
+@pytest.mark.parametrize(
+    ("values", "message"),
+    [
+        ({"id": "a"}, "give either url"),
+        ({"id": "a", "url": "rtsp://h/s", "path": "a.mp4"}, "give either url"),
+        ({"id": "a", "path": "notes.txt"}, "video file or a capture"),
+        ({"id": "a", "path": "media"}, "video file or a capture"),
+        ({"id": "a", "path": ""}, "video file or a capture"),
+        ({"id": "a", "path": "rtsp://h/s.mp4"}, "names a file"),
+        ({"id": "a", "path": "http://h/s.mp4"}, "names a file"),
+        ({"id": "a", "path": 7}, "names a file"),
+        ({**FILE_INPUT, "auth": INPUT["auth"]}, "a file input cannot set auth"),
+        ({**FILE_INPUT, "renditions": INPUT["renditions"]}, "cannot set renditions"),
+        ({**FILE_INPUT, "onvif": INPUT["onvif"]}, "cannot set onvif"),
+    ],
+)
+def test_an_invalid_file_input_is_refused(values: dict[str, Any], message: str) -> None:
+    with pytest.raises(ValidationError, match=message):
+        InputSpec.model_validate(values)
+
+
+def test_a_file_input_is_played_by_its_path_not_by_reference() -> None:
+    by_path = _camera("media/gate.mp4")
+    stack = StackV2.model_validate(_document(inputs=[INPUT, FILE_INPUT], cameras=[by_path]))
+    # Nothing changes in how the sensor is read or served.
+    assert stack.cameras[0].kind == "file"
+    assert [camera.source for camera in to_v1(stack).cameras] == [Path("media/gate.mp4")]
+    assert stack.input_users("gate-clip") == []
+    assert _errors(_document(inputs=[FILE_INPUT], cameras=[_camera("input://gate-clip")])) == [
+        (
+            "input_is_file",
+            "camera 'gate': sensor 'cam' names input 'gate-clip', which is a file; "
+            "a file input is played by its path, as source: media/gate.mp4",
+        )
+    ]
+    again = {"id": "other", "path": "./media/gate.mp4"}
+    assert _errors(_document(inputs=[FILE_INPUT, again], cameras=[])) == [
+        ("value_error", "Value error, input paths must be unique: ['media/gate.mp4']")
+    ]
+    written = dump_v2(stack)
+    assert "path: media/gate.mp4" in written
+    assert StackV2.model_validate(yaml.safe_load(written)) == stack
+
+
+def test_the_sensors_that_play_a_file_are_found_whatever_the_spelling(tmp_path: Path) -> None:
+    rendition = {"name": "sub", "sensor": "cam", "source": "media/gate-640.mp4"}
+    cameras = [
+        _camera("media/gate.mp4", rendition, camera_id="relative"),
+        _camera(str(tmp_path / "media" / ".." / "media" / "gate.mp4"), camera_id="absolute"),
+        _camera("media/door.mp4", camera_id="door"),
+        _camera("input://north-gate", camera_id="live"),
+    ]
+    users = StackV2.model_validate(_document(cameras=cameras)).file_users(tmp_path)
+    base = tmp_path.resolve()
+    assert users == {
+        base / "media" / "gate.mp4": [
+            {"camera": "relative", "sensor": "cam"},
+            {"camera": "absolute", "sensor": "cam"},
+        ],
+        # A pre-encoded rendition plays its file too.
+        base / "media" / "gate-640.mp4": [{"camera": "relative", "sensor": "cam"}],
+        base / "media" / "door.mp4": [{"camera": "door", "sensor": "cam"}],
+    }
+
+
 pytest.importorskip("fastapi")
 
 FILE = """\
@@ -259,7 +344,9 @@ def test_api_saves_an_input_and_never_returns_its_password(
         expected = {
             "id": "north-gate",
             "name": "North gate",
+            "kind": "network",
             "url": "rtsp://192.0.2.10/stream1",
+            "path": None,
             "auth": {"username": "operator"},
             "renditions": [{"name": "sub", "url": "rtsp://192.0.2.10/stream2"}],
             "onvif": INPUT["onvif"],
@@ -275,7 +362,9 @@ def test_api_saves_an_input_and_never_returns_its_password(
         assert client.get("inputs/open").json()["input"] == {
             "id": "open",
             "name": "open",
+            "kind": "network",
             "url": "rtsp://h/s",
+            "path": None,
             "auth": None,
             "renditions": [],
             "onvif": None,
@@ -513,3 +602,174 @@ def test_api_saves_inputs_only_in_a_version_2_file(
     with _client(owner) as client:
         assert client.get("inputs").json()["inputs"] == []
         assert _fail(client.post("inputs", json=INPUT)) == (409, "config_version_mismatch")
+
+
+def _plays(camera_id: str, source: str) -> dict[str, Any]:
+    # Disabled, so that no media admission reads the file.
+    return {**_camera(source, camera_id=camera_id), "enabled": False}
+
+
+def test_api_saves_file_and_capture_inputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from test_control_v2_writes import _applied, _client
+
+    owner = _saved(tmp_path, monkeypatch)
+    config = owner.config_path
+    assert config is not None
+    (tmp_path / "media").mkdir()
+    (tmp_path / "media" / "gate.mp4").write_bytes(b"x" * 5)
+    with _client(owner) as client:
+        assert "file-inputs" in client.get("status").json()["capabilities"]
+        preview = client.post("inputs", params={"dry_run": True}, json=FILE_INPUT)
+        assert preview.status_code == 200, preview.json()
+        assert not preview.json()["disruptive"] and config.read_text() == FILE
+
+        _applied(owner, client, client.post("inputs", json=FILE_INPUT))
+        _applied(owner, client, client.post("inputs", json=CAPTURE_INPUT))
+        _applied(owner, client, client.post("inputs", json={"id": "open", "url": "rtsp://h/s"}))
+        assert yaml.safe_load(config.read_text())["inputs"] == [
+            FILE_INPUT,
+            CAPTURE_INPUT,
+            {"id": "open", "url": "rtsp://h/s"},
+        ]
+
+        clip, lane, network = client.get("inputs").json()["inputs"]
+        modified = clip.pop("modified")
+        assert modified.endswith("Z") and len(modified) == len("2026-01-01T00:00:00Z")
+        assert clip == {
+            "id": "gate-clip",
+            "name": "Gate",
+            "kind": "file",
+            "url": None,
+            "path": "media/gate.mp4",
+            "auth": None,
+            "renditions": [],
+            "onvif": None,
+            "in_use_by": [],
+            "available": True,
+            "size": 5,
+        }
+        # A file that is not there yet is saved, and says so.
+        assert lane == {
+            "id": "lane",
+            "name": "lane",
+            "kind": "capture",
+            "url": None,
+            "path": "captures/lane.pcapng",
+            "auth": None,
+            "renditions": [],
+            "onvif": None,
+            "in_use_by": [],
+            "available": False,
+            "size": None,
+            "modified": None,
+        }
+        assert (network["kind"], network["path"]) == ("network", None)
+        assert "available" not in network
+        one = client.get("inputs/gate-clip").json()
+        assert one == {"revision": owner.expected_revision, "input": {**clip, "modified": modified}}
+
+        # Cameras play the file by its path, however they spell it.
+        _applied(owner, client, client.post("cameras", json=_plays("relative", "media/gate.mp4")))
+        spelled = str(tmp_path / "media" / "gate.mp4")
+        _applied(owner, client, client.post("cameras", json=_plays("absolute", spelled)))
+        _applied(owner, client, client.post("cameras", json=_plays("other", "media/door.mp4")))
+        assert client.get("inputs/gate-clip").json()["input"]["in_use_by"] == [
+            {"camera": "relative", "sensor": "cam"},
+            {"camera": "absolute", "sensor": "cam"},
+        ]
+        assert client.get("inputs/lane").json()["input"]["in_use_by"] == []
+        sensor = client.get("cameras/relative").json()["camera"]["sensors"][0]
+        assert (sensor["kind"], sensor["source"]) == ("file", "media/gate.mp4")
+        assert "input" not in sensor
+
+        # A camera names the file, never the input.
+        by_reference = _plays("by-reference", "input://gate-clip")
+        assert _issues(client.post("cameras", json=by_reference)) == [("", "input_is_file")]
+        probed = client.post("diagnostics/probe", json={"source": "input://gate-clip"})
+        assert _fail(probed) == (422, "input_is_file")
+
+
+def test_api_changing_a_file_input_restarts_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from test_control_v2_writes import _applied, _client
+
+    owner = _saved(tmp_path, monkeypatch)
+    config = owner.config_path
+    assert config is not None
+
+    def told() -> list[dict[str, Any]]:
+        return [e["data"] for e in owner.events_v2.since(0) if e["event"] == "input"]
+
+    with _client(owner) as client:
+        _applied(owner, client, client.post("inputs", json=FILE_INPUT))
+        _applied(owner, client, client.post("cameras", json=_plays("gate", "media/gate.mp4")))
+
+        # A new name or a new path restarts nothing: the camera names the path.
+        for change in ({"name": "North gate"}, {"path": "media/gate-v2.mp4"}):
+            plan = client.patch("inputs/gate-clip", params={"dry_run": True}, json=change)
+            assert plan.status_code == 200, plan.json()
+            assert not plan.json()["disruptive"]
+            assert plan.json()["cameras"] == [{"id": "gate", "effect": "none"}]
+            _applied(owner, client, client.patch("inputs/gate-clip", json=change))
+        moved = client.get("inputs/gate-clip").json()["input"]
+        assert (moved["name"], moved["path"], moved["in_use_by"]) == (
+            "North gate",
+            "media/gate-v2.mp4",
+            [],
+        )
+        assert client.get("cameras/gate").json()["camera"]["sensors"][0]["source"] == (
+            "media/gate.mp4"
+        )
+
+        # What was read can be sent back: the read-only fields are dropped.
+        stored = yaml.safe_load(config.read_text())["inputs"]
+        assert stored == [{"id": "gate-clip", "name": "North gate", "path": "media/gate-v2.mp4"}]
+        _applied(owner, client, client.put("inputs/gate-clip", json=moved))
+        assert yaml.safe_load(config.read_text())["inputs"] == stored
+
+        # An input keeps its kind.
+        for change in ({"url": "rtsp://h/s"}, {"url": "rtsp://h/s", "path": None}):
+            assert _issues(client.patch("inputs/gate-clip", json=change)) == [("url", "immutable")]
+        as_camera = {"id": "gate-clip", "url": "rtsp://h/s"}
+        assert _issues(client.put("inputs/gate-clip", json=as_camera)) == [("url", "immutable")]
+        _applied(owner, client, client.post("inputs", json={"id": "open", "url": "rtsp://h/s"}))
+        as_file = client.patch("inputs/open", json={"path": "media/a.mp4", "url": None})
+        assert _issues(as_file) == [("path", "immutable")]
+        assert _issues(client.patch("inputs/gate-clip", json={"path": None})) == [
+            ("url", "missing")
+        ]
+        with_auth = client.patch("inputs/gate-clip", json={"auth": INPUT["auth"]})
+        assert _issues(with_auth) == [("", "value_error")]
+        assert _issues(client.patch("inputs/gate-clip", json={"path": "notes.txt"})) == [
+            ("path", "value_error")
+        ]
+
+        # One file is saved once, whatever its spelling.
+        spelled = str(tmp_path / "media" / "gate-v2.mp4")
+        assert _issues(client.post("inputs", json={"id": "twin", "path": spelled})) == [
+            ("path", "duplicate_path")
+        ]
+        _applied(owner, client, client.post("inputs", json={"id": "twin", "path": "media/b.mp4"}))
+        assert _issues(client.patch("inputs/twin", json={"path": spelled})) == [
+            ("path", "duplicate_path")
+        ]
+
+        # Removed only when no sensor plays its path.
+        _applied(owner, client, client.patch("inputs/gate-clip", json={"path": "media/gate.mp4"}))
+        refused = client.delete("inputs/gate-clip")
+        assert _fail(refused) == (409, "input_in_use")
+        assert refused.json()["error"]["details"] == {
+            "cameras": ["gate"],
+            "in_use_by": [{"camera": "gate", "sensor": "cam"}],
+        }
+        _applied(owner, client, client.delete("cameras/gate"))
+        _applied(owner, client, client.delete("inputs/gate-clip"))
+        assert [item["id"] for item in client.get("inputs").json()["inputs"]] == ["open", "twin"]
+        assert [e for e in told() if e["id"] == "gate-clip"] == [
+            {"id": "gate-clip", "change": "added"},
+            {"id": "gate-clip", "change": "changed"},
+            {"id": "gate-clip", "change": "changed"},
+            {"id": "gate-clip", "change": "changed"},
+            {"id": "gate-clip", "change": "removed"},
+        ]

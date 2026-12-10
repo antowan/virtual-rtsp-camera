@@ -162,6 +162,20 @@ off, and an `ingest` event says when a feed starts or stops. See
 password, and a sensor reads one with `source: input://<id>`; an `input`
 event follows each change. See
 [Saved inputs](camera-model.md#saved-inputs). With capability
+`file-inputs`, `/inputs` also saves video files and captures, with a `path`
+in place of a `url`; a sensor plays one by its path, and each input has a
+`kind`. With capability `input-previews`, `GET /inputs/{id}/thumbnail` and
+`/preview`, `GET /assets/thumbnail` and `/preview`, and
+`GET /ingest/thumbnail` and `/preview` answer with a JPEG frame and a short
+MP4 clip of an input, a media file or an ingest feed; see
+[Thumbnails and previews](camera-model.md#thumbnails-and-previews). With
+capability `camera-previews`, `GET /cameras/{id}/streams/{stream}/thumbnail`
+and `/preview` do the same for what a camera's stream publishes: the engine
+reads its own stream over loopback, with the credentials its readers need,
+so effects and the stream's resolution show, and it counts as one more
+reader for those few seconds. A stream that is not publishing is
+`409 stream_not_publishing`, with the camera's and the stream's status in
+`details`. With capability
 `onvif-discovery`, `POST /inputs/scan` finds ONVIF cameras and
 `POST /inputs/describe` reads one's stream URLs; see
 [ONVIF discovery](camera-model.md#onvif-discovery). With capability
@@ -252,6 +266,9 @@ client.scene_action("entrance", "restart")
 client.put_asset_roots(["media", "/srv/vcam/clips"])
 for entry in client.assets("media")["entries"]:
     print(entry["kind"], entry.get("source", entry["path"]))
+client.create_input({"id": "door-clip", "path": "door.mp4"})  # a file, saved by name
+Path("door.jpg").write_bytes(client.input_thumbnail("door-clip"))  # one JPEG frame
+Path("gate.mp4").write_bytes(client.camera_preview("gate", "main"))  # what it publishes
 ```
 
 ### The CLI on a v2 config

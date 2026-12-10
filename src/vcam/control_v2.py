@@ -12,15 +12,17 @@ the nodes it keeps) and report their footprint with :func:`impact`.
 from __future__ import annotations
 
 import copy
+import stat
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import yaml
 from pydantic import BaseModel, ValidationError
 from ruamel.yaml.comments import CommentedMap, CommentedSeq
 
 from . import encoders
+from .assets import modified_time
 from .config import text_version
 from .model_v2 import (
     CameraV2,
@@ -34,7 +36,13 @@ from .model_v2 import (
 )
 from .models import CameraSpec, CameraStack, SimulationSpec, VideoSettings
 from .reconcile import CameraKey, ChangePlan, Rejection
-from .sources import display_source, is_capture_source, is_live_source, redact_text
+from .sources import (
+    display_source,
+    is_capture_source,
+    is_live_source,
+    redact_text,
+    resolved_path,
+)
 
 API_VERSIONS = [1, 2]
 CAPABILITIES = [
@@ -43,11 +51,14 @@ CAPABILITIES = [
     "camera-credentials",
     "camera-rejoin",
     "cameras",
+    "camera-previews",
     "capture-cameras",
     "config-plan",
     "diagnostics",
     "encoders",
+    "file-inputs",
     "ingest-feeds",
+    "input-previews",
     "network-inputs",
     "onvif-discovery",
     "replay-scenes",
@@ -113,10 +124,18 @@ class V2Views:
     """Builds v2 resources from one declared document and one runtime snapshot."""
 
     def __init__(
-        self, stack: StackV2, target: CameraStack, snapshot: dict[str, Any], host: str | None = None
+        self,
+        stack: StackV2,
+        target: CameraStack,
+        snapshot: dict[str, Any],
+        host: str | None = None,
+        base_dir: Path | None = None,
     ) -> None:
         self.stack, self.target, self.snapshot = stack, target, snapshot
         self.host = host or target.display_host()
+        #: Where relative file paths are read: beside the configuration.
+        self.base_dir = base_dir or Path.cwd()
+        self._file_users: dict[Path, list[dict[str, str]]] | None = None
         self.engine_running = snapshot.get("engine") == "running"
         self.live = {(c["port"], c["name"]): c for c in snapshot.get("cameras", [])}
         self.live_replays = {(r["port"], r["name"]): r for r in snapshot.get("replays", [])}
@@ -132,6 +151,24 @@ class V2Views:
 
     def v1_camera(self, camera: CameraV2, stream: StreamSpec) -> CameraSpec | None:
         return self.v1_cameras.get((self.port(camera), camera.stream_path(stream)))
+
+    def local_url(self, camera: CameraV2, stream: StreamSpec) -> str:
+        """Where the engine itself reads ``stream`` as a client would, with its credentials.
+
+        The address the stream's server listens on (loopback when it listens on
+        every interface, never the caller's host), on the camera port or, for an
+        exact stream, the capture port. The credentials are those the server
+        asks this stream's readers for: the camera's own, else the server's.
+        """
+        port, path = self.stack.stream_port(camera, stream), camera.stream_path(stream)
+        host = self.target.display_host()
+        if ":" in host:
+            host = f"[{host}]"
+        auth = camera.auth or self.target.server.auth
+        credentials = ""
+        if auth is not None:
+            credentials = f"{quote(auth.username, safe='')}:{quote(auth.password, safe='')}@"
+        return f"rtsp://{credentials}{host}:{port}/{path}"
 
     def capture_key(self, camera: CameraV2, sensor: str) -> CameraKey:
         """The capture-server program that plays ``camera``'s capture ``sensor``."""
@@ -210,16 +247,27 @@ class V2Views:
         return [self.camera(camera) for camera in self.stack.cameras]
 
     def input(self, spec: InputSpec) -> dict[str, Any]:
-        """A saved input, without its password, and the sensors that read it."""
-        return {
+        """A saved input, without its password, and the sensors that read it.
+
+        A file or a capture is read by its path, so its users are the sensors
+        that play that file; it also says whether the file is there now.
+        """
+        view = {
             "id": spec.id,
             "name": spec.display_name,
+            "kind": spec.kind,
             "url": spec.url,
+            "path": str(spec.path) if spec.path is not None else None,
             "auth": {"username": spec.auth.username} if spec.auth else None,
             "renditions": [{"name": item.name, "url": item.url} for item in spec.renditions],
             "onvif": spec.onvif.model_dump(mode="json") if spec.onvif else None,
-            "in_use_by": self.stack.input_users(spec.id),
         }
+        if spec.path is None:
+            return {**view, "in_use_by": self.stack.input_users(spec.id)}
+        if self._file_users is None:
+            self._file_users = self.stack.file_users(self.base_dir)
+        file = resolved_path(spec.path, self.base_dir)
+        return {**view, "in_use_by": self._file_users.get(file, []), **file_state(file)}
 
     def inputs(self) -> list[dict[str, Any]]:
         return [self.input(spec) for spec in self.stack.inputs]
@@ -346,6 +394,17 @@ class V2Views:
         return links
 
 
+def file_state(file: Path) -> dict[str, Any]:
+    """Whether a saved file is there now, with its size and modification time."""
+    try:
+        info = file.stat()
+    except OSError:
+        info = None
+    if info is None or not stat.S_ISREG(info.st_mode):
+        return {"available": False, "size": None, "modified": None}
+    return {"available": True, "size": info.st_size, "modified": modified_time(info.st_mtime)}
+
+
 def _kind(source: Path | str) -> str:
     if is_capture_source(source):
         return "capture"
@@ -363,7 +422,7 @@ def _sensor(stack: StackV2, sensor: SensorSpec) -> dict[str, Any]:
     return {
         "id": sensor.id,
         # A saved input is the kind of its URL; the source stays the reference.
-        "kind": _kind(saved.url if saved is not None else sensor.source),
+        "kind": _kind((saved.url if saved is not None else None) or sensor.source),
         "source": display_source(sensor.source),
         "credentials": saved.auth is not None if saved else _credentials(sensor.source),
         # Sensors that read a saved input only, so other sensors read exactly as before.
@@ -405,7 +464,7 @@ def _stream(stack: StackV2, camera: CameraV2, stream: StreamSpec) -> dict[str, A
 READ_ONLY = {
     "camera": {"scene", "clock", "state"},
     "sensor": {"kind", "credentials", "input"},
-    "input": {"in_use_by"},
+    "input": {"in_use_by", "kind", "available", "size", "modified"},
     "stream": {"port", "exact"},
 }
 

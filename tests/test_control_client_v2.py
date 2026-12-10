@@ -424,6 +424,55 @@ def test_client_and_cli_save_an_input_and_make_a_camera_of_it(
     assert created["status"] == "succeeded" and client.inputs()[0]["id"] == "open"
 
 
+def test_client_and_cli_save_file_inputs(engine: Engine, tmp_path: Path) -> None:
+    client = engine.client()
+    client.require("file-inputs")
+    assert client.create_input({"id": "gate-clip", "path": "gate.mp4"})["status"] == "succeeded"
+    saved = client.input("gate-clip")
+    assert (saved["kind"], saved["path"], saved["url"]) == ("file", "gate.mp4", None)
+    assert saved["available"] and saved["size"] == 0
+    # The camera that plays gate.mp4 names the file, and the input finds it.
+    assert saved["in_use_by"] == [{"camera": "gate", "sensor": "cam"}]
+
+    capture = str(tmp_path / "lane.pcapng")
+    added = engine.cli("inputs", "add", "lane", "--path", capture, "--name", "Lane 1")
+    assert added.exit_code == 0, added.output
+    assert _document(engine)["inputs"][1] == {"id": "lane", "name": "Lane 1", "path": capture}
+    lane = client.input("lane")
+    assert (lane["kind"], lane["available"], lane["in_use_by"]) == ("capture", False, [])
+    for bad in (
+        ("inputs", "add", "x"),
+        ("inputs", "add", "x", "rtsp://h/s", "--path", "a.mp4"),
+        ("inputs", "add", "x", "--path", "a.mp4", "--username", "operator"),
+        ("inputs", "add", "x", "--path", "a.mp4", "--rendition", "sub=rtsp://h/s"),
+    ):
+        assert engine.cli(*bad).exit_code == 2, bad
+    refused = engine.cli("inputs", "add", "notes", "--path", "notes.txt")
+    assert refused.exit_code != 0 and "validation_failed" in refused.output
+
+    listed = engine.cli("inputs", "list")
+    assert listed.exit_code == 0, listed.output
+    assert "gate.mp4" in listed.output and "gate/cam" in listed.output
+    assert "capture (missing)" in listed.output and "Lane 1" in listed.output
+    as_json = engine.cli("inputs", "list", "--json")
+    assert json.loads(as_json.output)["inputs"] == client.inputs()
+
+    # A file is played by its path: a camera cannot name the input.
+    by_reference = engine.cli("camera", "add", "input://gate-clip", "--name", "x")
+    assert by_reference.exit_code == 2 and "is a file" in by_reference.output
+
+    assert client.patch_input("gate-clip", {"name": "Gate"})["status"] == "succeeded"
+    read = client.input("gate-clip")
+    assert client.replace_input("gate-clip", {**read, "path": "door.mp4"})["status"] == "succeeded"
+    assert client.input("gate-clip")["in_use_by"] == [{"camera": "door", "sensor": "cam"}]
+    with pytest.raises(ControlClientError) as failure:
+        client.delete_input("gate-clip")
+    assert (failure.value.status, failure.value.code) == (409, "input_in_use")
+    removed = engine.cli("inputs", "remove", "lane")
+    assert removed.exit_code == 0, removed.output
+    assert [item["id"] for item in client.inputs()] == ["gate-clip"]
+
+
 def test_client_change_against_a_stale_revision_is_refused(engine: Engine) -> None:
     client = engine.client()
     stale = client.revision()

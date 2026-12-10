@@ -516,7 +516,11 @@ class ControlClientV2:
     # -- engine and whole-config changes --------------------------------------------
 
     def inputs(self) -> list[dict[str, Any]]:
-        """The saved inputs (capability ``network-inputs``), each with ``in_use_by``."""
+        """The saved inputs, each with its ``kind`` and ``in_use_by``.
+
+        Network cameras (capability ``network-inputs``) have a ``url``; video
+        files and captures (capability ``file-inputs``) have a ``path``.
+        """
         return _list(self._seen(self.http.request("GET", "inputs")), "inputs")
 
     def input(self, input_id: str) -> dict[str, Any]:
@@ -534,7 +538,11 @@ class ControlClientV2:
         timeout: float = 120,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        """Save a network camera; a sensor then reads it as ``input://<id>``."""
+        """Save an input: ``{"id", "url"}`` for a network camera, ``{"id", "path"}`` for a file.
+
+        A sensor reads a network camera as ``input://<id>``, and plays a video
+        file or a capture by its path (capability ``file-inputs``).
+        """
         return self._change(
             "POST",
             "inputs",
@@ -559,7 +567,10 @@ class ControlClientV2:
         timeout: float = 120,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        """Replace an input. An ``auth`` without ``password`` keeps the stored one."""
+        """Replace an input. An ``auth`` without ``password`` keeps the stored one.
+
+        An input keeps its kind: it cannot change between ``url`` and ``path``.
+        """
         return self._change(
             "PUT",
             f"inputs/{_id(input_id)}",
@@ -584,7 +595,10 @@ class ControlClientV2:
         timeout: float = 120,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        """RFC 7396 merge patch. A new URL or new credentials restart the cameras that read it."""
+        """RFC 7396 merge patch. A new URL or new credentials restart the cameras that read it.
+
+        A new ``name`` or, for a file input, a new ``path`` restarts nothing.
+        """
         return self._change(
             "PATCH",
             f"inputs/{_id(input_id)}",
@@ -649,7 +663,7 @@ class ControlClientV2:
         timeout: float = 120,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        """Remove an input no camera reads (``409 input_in_use`` otherwise)."""
+        """Remove an input no camera reads or plays (``409 input_in_use`` otherwise)."""
         return self._change(
             "DELETE",
             f"inputs/{_id(input_id)}",
@@ -660,6 +674,67 @@ class ControlClientV2:
             wait,
             timeout,
             idempotency_key,
+        )
+
+    # -- thumbnails and clips -------------------------------------------------------
+
+    def _media(self, resource: str, refresh: bool, timeout: float, **query: str) -> bytes:
+        if refresh:
+            query["refresh"] = "true"
+        named = f"{resource}?{urlencode(query)}" if query else resource
+        return self.http.read_bytes(named, timeout=timeout)
+
+    def input_thumbnail(
+        self, input_id: str, *, refresh: bool = False, timeout: float = 30
+    ) -> bytes:
+        """One JPEG frame of a saved input, at most 480 pixels wide (``input-previews``).
+
+        The engine keeps it for a while; ``refresh=True`` takes it again.
+        """
+        return self._media(f"inputs/{_id(input_id)}/thumbnail", refresh, timeout)
+
+    def input_preview(self, input_id: str, *, refresh: bool = False, timeout: float = 45) -> bytes:
+        """A few seconds of a saved input as an MP4 file: H.264, no audio."""
+        return self._media(f"inputs/{_id(input_id)}/preview", refresh, timeout)
+
+    def asset_thumbnail(
+        self, root: str, path: str, *, refresh: bool = False, timeout: float = 30
+    ) -> bytes:
+        """One JPEG frame of a media file, named by its root and its path, as in :meth:`assets`."""
+        return self._media("assets/thumbnail", refresh, timeout, root=root, path=path)
+
+    def asset_preview(
+        self, root: str, path: str, *, refresh: bool = False, timeout: float = 45
+    ) -> bytes:
+        """A few seconds of a media file as an MP4 file: H.264, no audio."""
+        return self._media("assets/preview", refresh, timeout, root=root, path=path)
+
+    def ingest_thumbnail(self, feed: str, *, refresh: bool = False, timeout: float = 30) -> bytes:
+        """One JPEG frame of an ingest feed, named by its ``id`` in :meth:`ingest`."""
+        return self._media("ingest/thumbnail", refresh, timeout, feed=feed)
+
+    def ingest_preview(self, feed: str, *, refresh: bool = False, timeout: float = 45) -> bytes:
+        """A few seconds of an ingest feed as an MP4 file: H.264, no audio."""
+        return self._media("ingest/preview", refresh, timeout, feed=feed)
+
+    def camera_thumbnail(
+        self, camera_id: str, stream: str, *, refresh: bool = False, timeout: float = 30
+    ) -> bytes:
+        """One JPEG frame of what a camera's stream publishes now (``camera-previews``).
+
+        The engine reads the stream as a client receives it, effects included;
+        ``409 stream_not_publishing`` when it does not publish now.
+        """
+        return self._media(
+            f"cameras/{_id(camera_id)}/streams/{_id(stream)}/thumbnail", refresh, timeout
+        )
+
+    def camera_preview(
+        self, camera_id: str, stream: str, *, refresh: bool = False, timeout: float = 45
+    ) -> bytes:
+        """A few seconds of what a camera's stream publishes, as an MP4 file: H.264, no audio."""
+        return self._media(
+            f"cameras/{_id(camera_id)}/streams/{_id(stream)}/preview", refresh, timeout
         )
 
     def engine_action(

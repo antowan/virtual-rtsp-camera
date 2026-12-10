@@ -51,6 +51,7 @@ own their listener so no component can re-packetise the captured RTP.
 | `vcam config migrate --replays-to-cameras [--dry-run\|--yes]` | Rewrite `replays:` as [capture cameras](docs/capture-cameras.md#converting-replays); lists reader changes first, keeps a `.replays.bak` |
 | `vcam events` / `vcam logs` | Follow the change feed / recent engine log records |
 | `vcam inputs list\|add\|remove\|scan\|describe` | Save network or ONVIF cameras by name, read as `input://ID` (`version: 2`) |
+| `vcam inputs add ID --path FILE` | Save a video file or a capture by name; cameras play it by its path |
 | `vcam ingest` | List the simulator feeds publishing to a running engine's ingest |
 | `vcam import-sim MANIFEST [-o file]` | Convert a simulator `sim-streams.json` into `cameras.yaml` |
 
@@ -250,6 +251,13 @@ Read a stream back:
 ffprobe -rtsp_transport tcp rtsp://127.0.0.1:8554/cam1
 ffplay  -rtsp_transport tcp rtsp://127.0.0.1:8554/cam1
 ```
+
+Or ask a running engine (`--control`) for a picture or a short clip of what a
+stream publishes, effects included (capability `camera-previews`):
+`GET /api/v2/cameras/ID/streams/STREAM/thumbnail` (JPEG) and `/preview` (about
+6 s of H.264 in MP4), or `camera_thumbnail()` and `camera_preview()` in the
+Python client. The engine reads the stream itself over loopback, as one more
+reader; a stream that is not publishing is `409 stream_not_publishing`.
 
 ## Use case 11 — change cameras without restarting
 

@@ -34,16 +34,20 @@ from .models import (
     render_problems,
 )
 from .sources import (
+    CAPTURE_SUFFIXES,
     LIVE_READ_TIMEOUT,
+    VIDEO_SUFFIXES,
     is_capture_source,
     is_input_ref,
     is_live_source,
     parse_input_ref,
     parse_source,
+    resolved_path,
     with_credentials,
 )
 
 SensorKind = Literal["file", "live", "capture"]
+InputKind = Literal["network", "file", "capture"]
 
 #: Default port of the capture server, which serves the exact stream of every
 #: capture camera (see docs/capture-cameras.md).
@@ -388,6 +392,19 @@ def _input_url(value: str) -> str:
     return value
 
 
+def _input_path(value: object) -> Path:
+    """The file of a saved input: any path a sensor source accepts, told by its extension."""
+    if not isinstance(value, (Path, str)) or "://" in str(value):
+        raise ValueError("an input path names a file; write a network camera as url")
+    path = parse_source(value)
+    if not isinstance(path, Path) or path.suffix.lower() not in VIDEO_SUFFIXES | CAPTURE_SUFFIXES:
+        raise ValueError(
+            "an input path must name a video file or a capture, by its extension "
+            f"({', '.join(sorted(VIDEO_SUFFIXES | CAPTURE_SUFFIXES))})"
+        )
+    return path
+
+
 _NO_CONTROL = r"^[^\x00-\x1f\x7f]+$"
 
 
@@ -429,17 +446,20 @@ class OnvifRef(BaseModel):
 
 
 class InputSpec(BaseModel):
-    """A network camera the engine knows by name (docs/input-catalog.md).
+    """An input the engine knows by name (docs/input-catalog.md).
 
-    A sensor reads it as ``input://<id>``, a stream reads one of its
-    renditions as ``input://<id>/<name>``.
+    A network camera has a ``url``: a sensor reads it as ``input://<id>``, and
+    a stream reads one of its renditions as ``input://<id>/<name>``. A video
+    file or a capture has a ``path`` instead, and a sensor plays it by that
+    path, as it plays any file.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     id: str
     name: str | None = Field(default=None, min_length=1, max_length=128)
-    url: str
+    url: str | None = None
+    path: Path | None = None
     auth: InputAuth | None = None
     renditions: list[RenditionSpec] = Field(default_factory=list, max_length=16)
     onvif: OnvifRef | None = None
@@ -451,11 +471,33 @@ class InputSpec(BaseModel):
 
     @field_validator("url")
     @classmethod
-    def _check_url(cls, value: str) -> str:
-        return _input_url(value)
+    def _check_url(cls, value: str | None) -> str | None:
+        return None if value is None else _input_url(value)
+
+    @field_validator("path", mode="before")
+    @classmethod
+    def _check_path(cls, value: object) -> Path | None:
+        return None if value is None else _input_path(value)
 
     @model_validator(mode="after")
     def _check_parts(self) -> InputSpec:
+        if (self.url is None) == (self.path is None):
+            raise ValueError(
+                f"input {self.id!r}: give either url, for a network camera, or path, for a file"
+            )
+        if self.url is None:
+            refused = [
+                name
+                for name, value in (
+                    ("auth", self.auth),
+                    ("renditions", self.renditions),
+                    ("onvif", self.onvif),
+                )
+                if value
+            ]
+            if refused:
+                raise ValueError(f"input {self.id!r}: a file input cannot set {', '.join(refused)}")
+            return self
         names = [rendition.name for rendition in self.renditions]
         if len(set(names)) != len(names):
             raise ValueError(f"input {self.id!r}: rendition names must be unique")
@@ -466,6 +508,13 @@ class InputSpec(BaseModel):
     @property
     def display_name(self) -> str:
         return self.name or self.id
+
+    @property
+    def kind(self) -> InputKind:
+        """``network`` for a URL; for a path, ``capture`` or ``file`` by its extension."""
+        if self.path is None:
+            return "network"
+        return "capture" if is_capture_source(self.path) else "file"
 
     def url_of(self, rendition: str | None) -> str | None:
         """The URL of the input, or of one of its renditions; ``None`` when unknown."""
@@ -599,6 +648,10 @@ class StackV2(BaseModel):
         duplicates = sorted({value for value in ids if ids.count(value) > 1})
         if duplicates:
             raise ValueError(f"input ids must be unique: {duplicates}")
+        paths = [item.path for item in self.inputs if item.path is not None]
+        repeated = sorted({str(path) for path in paths if paths.count(path) > 1})
+        if repeated:
+            raise ValueError(f"input paths must be unique: {repeated}")
         for camera in self.cameras:
             sources: list[tuple[str, Path | str | None]] = [
                 (f"sensor {s.id!r}", s.source) for s in camera.sensors
@@ -614,6 +667,18 @@ class StackV2(BaseModel):
                         "input_not_found",
                         "camera {camera}: {where} names unknown input {input}",
                         {"camera": repr(camera.id), "where": where, "input": repr(input_id)},
+                    )
+                if found.path is not None:
+                    raise PydanticCustomError(
+                        "input_is_file",
+                        "camera {camera}: {where} names input {input}, which is a file; "
+                        "a file input is played by its path, as source: {path}",
+                        {
+                            "camera": repr(camera.id),
+                            "where": where,
+                            "input": repr(input_id),
+                            "path": str(found.path),
+                        },
                     )
                 if found.url_of(rendition) is None:
                     raise PydanticCustomError(
@@ -657,6 +722,27 @@ class StackV2(BaseModel):
                 user = {"camera": camera.id, "sensor": sensor_id}
                 if found is not None and found.id == input_id and user not in users:
                     users.append(user)
+        return users
+
+    def file_users(self, base_dir: Path) -> dict[Path, list[dict[str, str]]]:
+        """The sensors that play each file, as their source or as a stream's rendition.
+
+        Keyed by the file as :func:`~vcam.sources.resolved_path` names it,
+        which is how a file input is matched to the cameras that play it.
+        """
+        users: dict[Path, list[dict[str, str]]] = {}
+        for camera in self.cameras:
+            sources: list[tuple[str, Path | str | None]] = [
+                (s.id, s.source) for s in camera.sensors
+            ]
+            sources += [(s.sensor, s.source) for s in camera.streams]
+            for sensor_id, source in sources:
+                if not isinstance(source, Path):
+                    continue
+                found = users.setdefault(resolved_path(source, base_dir), [])
+                user = {"camera": camera.id, "sensor": sensor_id}
+                if user not in found:
+                    found.append(user)
         return users
 
     def effective_port(self, camera: CameraV2) -> int:
