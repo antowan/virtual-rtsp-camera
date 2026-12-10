@@ -272,7 +272,8 @@ its `api` line. On a v1 config they use v1, as before.
   (`main`). `--set` keys are camera fields, and `vcam camera edit --set` is a
   merge patch: `sensors` and `streams` are lists and are replaced whole.
 - `add`, `edit`, `remove`, `enable` and `disable` accept `--dry-run` to print the
-  plan, and `--allow-disruption` to accept restarting other cameras or scenes.
+  plan, and `--allow-disruption` to accept restarting other cameras, replays
+  or scenes.
   A refused change prints the plan and exits with status 2.
 - `vcam scene list|get`, `vcam scene set ID --camera A --camera B [--replay R]`,
   `vcam scene remove ID` and `vcam scene start|stop|restart ID`.

@@ -53,6 +53,21 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Behaviour change: a `/api/v2` change that restarts a scene's replay is
+  disruptive.** A replay restarts with its scene when the scene forms,
+  re-forms or dissolves. The plan now lists it as `restart` with the scene's
+  `reason`, such as `scene lane re-forms`, adds that reason to `reasons` and
+  is disruptive, as it already was for the scene's cameras. So a change to
+  the only running camera of a scene with replays (editing its source,
+  enabling, disabling or removing it) now needs `allow_disruption=true`:
+  without it a write returns `409 disruption_required`, and
+  `POST /config/apply` returns `409 disruption_not_acknowledged`. The
+  CLI's `vcam camera` and `vcam config apply` commands ask for
+  `--allow-disruption`. Before, the plan reported the replay as `none`, or
+  `restart` without a reason, and the change applied without asking. A replay the change adds, edits or removes, or one that joins or
+  leaves a running scene, still does not make the plan disruptive. When the
+  whole engine restarts, a replay the change does not edit carries the
+  engine's reason, as a camera does.
 - A stream that names a VideoToolbox encoder encodes with `-realtime 1 -bf 0`,
   and its `-maxrate` and `-bufsize` are 1.5x its bitrate: capped at the
   bitrate, VideoToolbox delivered about 70 % of it.

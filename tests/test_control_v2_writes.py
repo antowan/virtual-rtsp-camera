@@ -519,7 +519,9 @@ def test_impact_is_scoped_unless_the_engine_restarts(tmp_path: Path) -> None:
         {"port": 8554, "effect": "restart"},
         {"port": 8600, "effect": "restart"},
     ]
-    assert result["replays"] == [{"id": "r", "effect": "restart"}]
+    assert result["replays"] == [
+        {"id": "r", "effect": "restart", "reason": "the engine restarts: server settings changed"}
+    ]
 
     # Without an engine change only what changed restarts: a camera's own
     # clock re-forming restarts that camera alone, which is not disruptive.
@@ -585,6 +587,65 @@ def test_impact_names_the_replays_a_change_adds_and_removes() -> None:
         "woken": "restart",
         "fresh": "add",
     }
+
+
+def test_impact_names_the_replays_a_scene_restarts() -> None:
+    import yaml
+
+    def stack(a: str, replay: str = "r.pcap", scene: str = "cameras: [a], replays: [r]") -> StackV2:
+        return StackV2.model_validate(
+            yaml.safe_load(
+                "version: 2\ncameras:\n"
+                f"  - {{id: a, {a}, streams: [{{name: m, sensor: c}}]}}\n"
+                "  - {id: b, sensors: [{id: c, source: b.mp4}], streams: [{name: m, sensor: c}]}\n"
+                f"replays: [{{id: r, source: {replay}, port: 8700}}]\n"
+                f"scenes: [{{id: lane, {scene}}}]\n"
+            )
+        )
+
+    def plan(before: StackV2, after: StackV2) -> dict:
+        return impact(before, after, plan_changes(to_v1(before), to_v1(after)), ports=(8554, 8554))
+
+    source = "sensors: [{id: c, source: a.mp4}]"
+    edited = "sensors: [{id: c, source: a2.mp4}]"
+    disabled = "enabled: false, " + source
+
+    # Editing camera a re-forms the scene: the runtime restarts replay r on the
+    # new epoch, which the change does not edit, so the plan is disruptive.
+    before, after = stack(source), stack(edited)
+    assert plan_changes(to_v1(before), to_v1(after)).replays_restarted == ((8700, "r"),)
+    result = plan(before, after)
+    assert result["scenes"] == [{"id": "lane", "effect": "reform"}]
+    assert result["cameras"] == [{"id": "a", "effect": "restart"}, {"id": "b", "effect": "none"}]
+    assert result["replays"] == [{"id": "r", "effect": "restart", "reason": "scene lane re-forms"}]
+    assert result["disruptive"] and result["reasons"] == ["scene lane re-forms"]
+
+    # Forming or dissolving the scene restarts r too, with the scene's reason.
+    for was, now, verb in ((disabled, source, "forms"), (source, disabled, "dissolves")):
+        result = plan(stack(was), stack(now))
+        assert result["replays"] == [
+            {"id": "r", "effect": "restart", "reason": f"scene lane {verb}"}
+        ]
+        assert result["disruptive"] and result["reasons"] == [f"scene lane {verb}"]
+
+    # A replay the change edits restarts on the re-formed scene without a reason.
+    result = plan(stack(source), stack(edited, replay="r2.pcap"))
+    assert result["replays"] == [{"id": "r", "effect": "restart"}]
+    assert not result["disruptive"] and result["reasons"] == []
+
+    # A camera joining re-forms the scene: its replay restarts with it.
+    pair = "cameras: [a, b], replays: [r]"
+    result = plan(stack(source), stack(source, scene=pair))
+    assert result["replays"] == [{"id": "r", "effect": "restart", "reason": "scene lane re-forms"}]
+    assert result["disruptive"]
+
+    # A replay joining or leaving a running scene restarts alone: no re-form.
+    alone, joined = stack(source, scene="cameras: [a, b]"), stack(source, scene=pair)
+    for was, now in ((alone, joined), (joined, alone)):
+        result = plan(was, now)
+        assert result["scenes"] == [{"id": "lane", "effect": "none"}]
+        assert result["replays"] == [{"id": "r", "effect": "restart"}]
+        assert not result["disruptive"] and result["reasons"] == []
 
 
 def test_a_plan_that_swaps_replays_lists_both(tmp_path, monkeypatch, media) -> None:
