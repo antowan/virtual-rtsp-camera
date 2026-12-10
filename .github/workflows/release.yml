@@ -15,9 +15,14 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: true
+      # Oldest and newest supported Python, plus 3.12 on macOS: the Python
+      # VCam Studio freezes its engine with.
       matrix:
         os: [ubuntu-latest, macos-latest]
-        python-version: ["3.11", "3.15"]   # oldest and newest supported, on release
+        python-version: ["3.11", "3.15"]
+        include:
+          - os: macos-latest
+            python-version: "3.12"
 
     steps:
       - uses: actions/checkout@v7
@@ -113,6 +118,46 @@ jobs:
       - name: Pin today's apt snapshot
         id: apt
         run: echo "date=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+
+      # The image pushed for a release is smoke-tested and scanned first, like
+      # ci.yml's docker-build, not taken on trust from the last main build.
+      - name: Build the amd64 image for the smoke tests
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: false
+          load: true
+          tags: vcam:release
+          build-args: |
+            APT_SNAPSHOT=${{ steps.apt.outputs.date }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke-test the image
+        run: docker run --rm vcam:release --version
+
+      - name: Exercise authenticated orchestration in the packaged image
+        timeout-minutes: 3
+        run: docker run --rm --network none -i --entrypoint bash vcam:release -s < scripts/smoke-control-container.sh
+
+      - name: Render a clock stream with the packaged ffmpeg
+        timeout-minutes: 3
+        run: docker run --rm --network none -i --entrypoint bash vcam:release -s < scripts/smoke-render-container.sh
+
+      - name: Verify packaged synchronization backend
+        run: >-
+          docker run --rm --entrypoint python vcam:release -c
+          "from vcam.synchronized import media_backend; print(media_backend().__version__)"
+
+      - name: Scan image for fixable CRITICAL/HIGH vulnerabilities
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: vcam:release
+          format: table
+          scanners: vuln
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
 
       - name: Build and push multi-arch image
         uses: docker/build-push-action@v7

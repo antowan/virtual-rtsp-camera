@@ -33,9 +33,38 @@ uv run pytest
 
 If your change affects behavior, update docs and tests in the same pull request.
 
+### Check locally before you push
+
+Run the checks CI runs, on your machine, before you push or open a pull
+request:
+
+```bash
+scripts/preflight.sh            # ruff, mypy and the test suite
+scripts/preflight.sh --live     # ... plus the live RTSP checks (needs ffmpeg)
+scripts/preflight.sh --docker   # ... plus the Docker image and its smoke tests
+```
+
+It stops early if another engine holds port 8554 or 9997, which would make
+the engine tests fail for reasons unrelated to your change; stop that engine,
+or add `--in-docker` to run the test suite in the image's `test` stage, on
+Linux with its own ports. It ends with a Markdown summary: paste it into the
+pull request.
+
+### What CI runs, and when
+
+| When | What runs |
+|---|---|
+| Pull request, ready for review (not a draft, not only docs) | lint, mypy, tests on Ubuntu (Python 3.11–3.15) and macOS (3.11, 3.12, 3.15), live RTSP checks, Docker build, smoke tests and vulnerability scan |
+| Merge to `main` | the same, then the multi-arch `konekuto/vcam:main` image push |
+| Tag `vX.Y.Z` (`release.yml`) | tests on Ubuntu and macOS, wheel, Docker smoke tests and scan, multi-arch image push, GitHub Release |
+
+CI can also be started by hand (Actions ▸ CI ▸ Run workflow). Mark a pull
+request as a draft while it is not ready: drafts run no CI.
+
 ## Pull request checklist
 
 - Link to the issue (or explain why none is needed).
+- Paste the `scripts/preflight.sh` summary.
 - Include tests for behavior changes.
 - Update documentation when user-facing behavior changes.
 - Keep the PR narrowly scoped.

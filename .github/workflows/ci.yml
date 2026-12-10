@@ -1,9 +1,18 @@
 name: CI
 
+# Check locally before pushing: scripts/preflight.sh (CONTRIBUTING.md) runs
+# these checks on your machine, and with --docker the image's smoke tests.
+# Draft pull requests and documentation-only changes run nothing here.
 on:
   push:
     branches: ["main"]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "LICENSE"
+  workflow_dispatch:
 
 # Nothing here writes to the repository: the jobs check out, test, build and
 # push to Docker Hub with its own credentials. Least privilege by default, in
@@ -20,6 +29,7 @@ concurrency:
 jobs:
   lint:
     name: lint
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -45,6 +55,7 @@ jobs:
 
   test:
     name: test (${{ matrix.os }} / py${{ matrix.python-version }})
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -93,8 +104,7 @@ jobs:
             sudo apt-get update -qq
             sudo apt-get install -qq -y ffmpeg
           fi
-          .venv/bin/vcam install-server
-          .venv/bin/pytest tests/test_live_integration.py tests/test_control_contract.py -k 'control_cli_adds_camera or control_requires_confirmation or inline_control_process or api_v2_writes or shared_sensor or in_one_engine or assets_probe or shared_timeline or scene_replay or sync_transcode or encoder_auto'
+          bash scripts/preflight.sh --only live --python ${{ matrix.python-version }}
 
   # Push konekuto/vcam:main to Docker Hub on every merge to main.
   # Requires DOCKERHUB_USERNAME and DOCKERHUB_TOKEN secrets.
@@ -165,6 +175,7 @@ jobs:
 
   docker-build:
     name: Docker build (amd64 smoke-test)
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
 
     steps:
