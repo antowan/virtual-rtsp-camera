@@ -24,8 +24,9 @@ from .errors import NTPError
 #: Seconds between the NTP epoch (1 Jan 1900) and the Unix epoch (1 Jan 1970).
 _NTP_DELTA = 2_208_988_800
 
-#: Above this absolute offset, use a clock_settime *step* instead of adjtimex
-#: *slew*.  128 ms matches the default ntpd step threshold.
+#: Above this absolute offset, step with clock_settime; at or below it, apply the
+#: offset with adjtimex(ADJ_SETOFFSET).  128 ms matches the default ntpd step
+#: threshold.
 _STEP_THRESHOLD = 0.128
 
 
@@ -124,18 +125,18 @@ def measure_offset(
 def apply_offset(offset_seconds: float) -> None:
     """Adjust the visible system clock by *offset_seconds*. Requires ``CAP_SYS_TIME``.
 
-    Uses ``clock_settime(2)`` (instant step) for ``|offset| > 128 ms``, and
-    ``adjtimex(2)`` (gradual slew) for smaller corrections.  The slew avoids
-    a discontinuity in the NTP timestamps embedded in RTCP Sender Reports
-    while the stream is live. On native Linux, this can change the host clock;
-    use only in an isolated VM or when that effect is intended.
+    Uses ``clock_settime(2)`` for ``|offset| > 128 ms``, and
+    ``adjtimex(2)`` with ``ADJ_SETOFFSET`` for smaller corrections.  Both
+    apply the offset at once; neither slews the clock. On native Linux, this
+    can change the host clock; use only in an isolated VM or when that effect
+    is intended.
 
     Raises :class:`OSError` if the syscall fails (e.g. missing capability).
     """
     if abs(offset_seconds) > _STEP_THRESHOLD:
         _clock_settime_step(offset_seconds)
     else:
-        _adjtimex_slew(offset_seconds)
+        _adjtimex_setoffset(offset_seconds)
 
 
 def _clock_settime_step(offset_seconds: float) -> None:
@@ -154,8 +155,18 @@ def _clock_settime_step(offset_seconds: float) -> None:
         raise OSError(errno, f"clock_settime failed (errno {errno})")
 
 
-def _adjtimex_slew(offset_seconds: float) -> None:
-    """Slew ``CLOCK_REALTIME`` by *offset_seconds* via ``adjtimex(ADJ_SETOFFSET)``."""
+def _split_offset_ns(offset_ns: int) -> tuple[int, int]:
+    """Split *offset_ns* into the ``(time_sec, time_usec)`` pair ``ADJ_SETOFFSET`` expects.
+
+    With ``ADJ_NANO`` the kernel reads the offset as ``time_sec + time_usec / 1e9``,
+    with ``time_sec`` floored and ``time_usec`` (nanoseconds) in ``[0, 1e9)``.
+    So -0.1 s is ``(-1, 900_000_000)``, not ``(-1, 100_000_000)``.
+    """
+    return offset_ns // 1_000_000_000, offset_ns % 1_000_000_000
+
+
+def _adjtimex_setoffset(offset_seconds: float) -> None:
+    """Step ``CLOCK_REALTIME`` by *offset_seconds* at once via ``adjtimex(ADJ_SETOFFSET)``."""
     _ADJ_SETOFFSET = 0x0100  # apply a one-time offset
     _ADJ_NANO = 0x2000  # offset field is in nanoseconds
 
@@ -190,8 +201,7 @@ def _adjtimex_slew(offset_seconds: float) -> None:
     tx = _Timex()
     tx.modes = _ADJ_SETOFFSET | _ADJ_NANO
     # ADJ_SETOFFSET uses time_sec / time_usec (despite the name, nanoseconds when ADJ_NANO is set)
-    tx.time_sec = offset_ns // 1_000_000_000
-    tx.time_usec = abs(offset_ns) % 1_000_000_000
+    tx.time_sec, tx.time_usec = _split_offset_ns(offset_ns)
 
     libc = _libc()
     ret = libc.adjtimex(ctypes.byref(tx))
