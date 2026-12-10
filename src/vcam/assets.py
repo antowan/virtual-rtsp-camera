@@ -15,16 +15,13 @@ from typing import Any
 
 from .errors import ProbeError, VcamError
 from .probe import probe
+from .sources import CAPTURE_SUFFIXES, VIDEO_SUFFIXES
 
 MAX_ENTRIES = 1000
 MAX_PATH = 1024
 KINDS = {
-    **dict.fromkeys(
-        (".mp4", ".m4v", ".mov", ".mkv", ".ts", ".mts", ".avi", ".webm", ".h264", ".264"),
-        "video",
-    ),
-    ".pcap": "capture",
-    ".pcapng": "capture",
+    **dict.fromkeys(VIDEO_SUFFIXES, "video"),
+    **dict.fromkeys(CAPTURE_SUFFIXES, "capture"),
 }
 
 
@@ -116,6 +113,11 @@ def list_roots(roots: list[MediaRoot]) -> dict[str, Any]:
     return {"roots": [{"root": r.name, "available": r.available} for r in roots]}
 
 
+def modified_time(mtime: float) -> str:
+    """A file's modification time as the API writes it: RFC 3339, UTC, to the second."""
+    return datetime.fromtimestamp(mtime, UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
 def _is_text(name: str) -> bool:
     """False for a file name that is not valid UTF-8 (decoded with surrogate escapes)."""
     try:
@@ -138,9 +140,7 @@ def _entry(root: MediaRoot, child: PurePosixPath, real: Path) -> dict[str, Any] 
         "kind": kind,
         "path": str(child),
         "size": info.st_size,
-        "modified": datetime.fromtimestamp(info.st_mtime, UTC)
-        .isoformat(timespec="seconds")
-        .replace("+00:00", "Z"),
+        "modified": modified_time(info.st_mtime),
         "source": _source(root, child),
     }
 
@@ -180,13 +180,25 @@ def list_directory(roots: list[MediaRoot], root_name: str, path: str = "") -> di
     }
 
 
-def probe_asset(roots: list[MediaRoot], root_name: str, path: str, ffprobe: str) -> dict[str, Any]:
-    """Describe one media file and whether it can play in a scene."""
+def _media_file(roots: list[MediaRoot], root_name: str, path: str) -> tuple[_Found, str]:
     resolved = _resolve(roots, root_name, path)
-    root, relative, found = resolved.root, resolved.relative, resolved.path
+    relative, found = resolved.relative, resolved.path
     kind = KINDS.get(relative.suffix.lower()) if found.is_file() else None
     if not relative.parts or kind is None:
         raise AssetError(422, "unsupported_asset", "only media files can be probed")
+    return resolved, kind
+
+
+def media_file(roots: list[MediaRoot], root_name: str, path: str) -> tuple[Path, str]:
+    """The file a root and a path name, and its kind, under the rules of a probe."""
+    resolved, kind = _media_file(roots, root_name, path)
+    return resolved.path, kind
+
+
+def probe_asset(roots: list[MediaRoot], root_name: str, path: str, ffprobe: str) -> dict[str, Any]:
+    """Describe one media file and whether it can play in a scene."""
+    resolved, kind = _media_file(roots, root_name, path)
+    root, relative, found = resolved.root, resolved.relative, resolved.path
     head = {"root": root.name, "path": str(relative), "source": _source(root, relative)}
     if kind == "capture":
         return {**head, "kind": kind, **probe_capture(found)}

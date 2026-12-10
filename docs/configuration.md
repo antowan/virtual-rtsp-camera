@@ -379,6 +379,32 @@ uv run vcam inputs remove yard-cam                    # refused while a camera r
 `VCAM_INPUT_PASSWORD`. See [Saved inputs](camera-model.md#saved-inputs) for
 the API.
 
+A video file or a capture can be saved by name too (capability
+`file-inputs`), with a `path` in place of the `url`:
+
+```yaml
+version: 2
+inputs:
+  - {id: gate-clip, name: "Gate, morning", path: media/gate.mp4}
+  - {id: lane-1, path: /srv/vcam/captures/lane-1.pcapng}
+cameras:
+  - id: gate
+    sensors: [{id: cam, source: media/gate.mp4}]   # the path, not input://gate-clip
+    streams: [{name: main, sensor: cam}]
+```
+
+- `path` is any path a sensor `source` accepts, with a video or capture
+  extension. A relative path resolves next to this file. An input with a
+  `path` takes no `auth`, `renditions` or `onvif`.
+- A camera plays the file by its path, as before; `input://` is for
+  network cameras. Saving, renaming or removing a file input restarts
+  nothing, and it cannot be removed while a sensor plays its path.
+
+```bash
+uv run vcam inputs add gate-clip --path media/gate.mp4 --name "Gate, morning"
+uv run vcam inputs list                               # kind, path, and the cameras that play it
+```
+
 An ONVIF camera can be found and saved without typing its stream URLs
 (capability `onvif-discovery`):
 

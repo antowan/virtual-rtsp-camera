@@ -2012,10 +2012,37 @@ def test_saved_input_is_read_with_its_credentials(tmp_path: Path) -> None:
             created = client.create_input(saved, timeout=60)
             assert created["status"] == "succeeded", created
             assert client.inputs() == [
-                {**saved, "auth": {"username": "op"}, "onvif": None, "in_use_by": []}
+                {
+                    **saved,
+                    "kind": "network",
+                    "path": None,
+                    "auth": {"username": "op"},
+                    "onvif": None,
+                    "in_use_by": [],
+                }
             ]
             assert client.probe("input://front-door")["width"] == 320
             assert client.probe("input://front-door/sub")["width"] == 160
+            # A picture and a clip of it, read with the stored password too.
+            client.require("input-previews")
+            assert client.input_thumbnail("front-door")[:3] == b"\xff\xd8\xff"
+            assert client.input_preview("front-door")[4:8] == b"ftyp"
+            # What a camera publishes, read by the engine as one of its clients would,
+            # with the camera's own password, at the stream's own resolution.
+            client.require("camera-previews")
+            picture = tmp_path / "door.jpg"
+            picture.write_bytes(client.camera_thumbnail("door", "main"))
+            shown = subprocess.run(
+                ["ffprobe", "-v", "error", "-show_entries", "stream=codec_name,width,height",
+                 "-of", "json", str(picture)],
+                capture_output=True, text=True, timeout=12, check=True,
+            )  # fmt: skip
+            assert json.loads(shown.stdout)["streams"][0] == {
+                "codec_name": "mjpeg",
+                "width": 320,
+                "height": 240,
+            }
+            assert client.camera_preview("door-low", "main")[4:8] == b"ftyp"
 
             relay = {
                 "id": "relay",
@@ -2052,6 +2079,10 @@ def test_saved_input_is_read_with_its_credentials(tmp_path: Path) -> None:
             assert changed["status"] == "succeeded", changed
             wait_until(lambda: status("main") == "waiting-for-source", timeout=60)
             assert client.camera("door")["state"]["status"] == "running"
+            # A stream that is not publishing has nothing to show.
+            with pytest.raises(ControlClientError) as idle:
+                client.camera_thumbnail("relay", "main")
+            assert (idle.value.status, idle.value.code) == (409, "stream_not_publishing")
 
             # A new name is not a new address: nothing restarts, the stored password stays.
             assert client.patch_input("front-door", {"name": "Door"}, timeout=60)["status"] == (

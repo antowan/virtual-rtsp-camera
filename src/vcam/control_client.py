@@ -243,6 +243,18 @@ class ControlClient:
                 raise _no_answer(method, timeout, exc) from exc
             raise ControlClientError("interrupted control response", code="unavailable") from exc
 
+    def read_bytes(self, path: str, *, timeout: float | None = None) -> bytes:
+        """``GET`` a response that is not JSON, such as a picture, as its bytes."""
+        request = Request(self._url(path), None, {"Accept": "*/*"}, method="GET")
+        try:
+            with self._open(request, self.timeout if timeout is None else timeout) as response:
+                body = response.read(MAX_RESPONSE + 1)
+        except (HTTPException, OSError) as exc:
+            raise ControlClientError("interrupted control response", code="unavailable") from exc
+        if len(body) > MAX_RESPONSE:
+            raise ControlClientError("oversized control response", code="invalid_response")
+        return bytes(body)
+
     def wait(self, operation_id: str, *, timeout: float = 60) -> dict[str, Any]:
         """Wait for a definitive result; expiry does not cancel the operation."""
         deadline = time.monotonic() + timeout

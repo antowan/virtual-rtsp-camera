@@ -27,13 +27,13 @@ from fastapi import APIRouter, Body, FastAPI, Header, Path, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.cors import CORSMiddleware
 from starlette.types import Message, Receive, Scope, Send
 
-from . import __version__, assets, diagnostics, discovery, encoders, onvif_client
+from . import __version__, assets, diagnostics, discovery, encoders, onvif_client, previews
 from .control import ControlError, Controller, EventLog
 from .control_models import (
     Action,
@@ -80,7 +80,12 @@ OPTIONAL_BODY = Body(default=None)
 
 
 def _envelope(
-    status: int, code: str, message: str, request_id: str, details: Any = None
+    status: int,
+    code: str,
+    message: str,
+    request_id: str,
+    details: Any = None,
+    headers: dict[str, str] | None = None,
 ) -> JSONResponse:
     return JSONResponse(
         {
@@ -92,7 +97,7 @@ def _envelope(
             }
         },
         status_code=status,
-        headers={"X-Request-ID": request_id},
+        headers={**(headers or {}), "X-Request-ID": request_id},
     )
 
 
@@ -167,10 +172,10 @@ class _Guard:
         async def tagged(message: Message) -> None:
             if message["type"] == "http.response.start":
                 message.setdefault("headers", [])
-                message["headers"] = [
-                    *message["headers"],
-                    (b"cache-control", b"no-store"),
-                ]
+                message["headers"] = list(message["headers"])
+                # Nothing is kept by a client, but what a route says it may keep.
+                if not any(k == b"cache-control" for k, _ in message["headers"]):
+                    message["headers"].append((b"cache-control", b"no-store"))
                 if not any(k == b"x-request-id" for k, _ in message["headers"]):
                     message["headers"].append((b"x-request-id", request_id.encode()))
             await send(message)
@@ -222,10 +227,11 @@ def create_app(controller: Controller, *, check_host: bool = True) -> _Guard:
                 "Authorization",
                 "Content-Type",
                 "If-Match",
+                "If-None-Match",
                 "Idempotency-Key",
                 "Last-Event-ID",
             ],
-            expose_headers=["ETag", "Location", "X-Request-ID"],
+            expose_headers=["ETag", "Location", "Retry-After", "X-Request-ID"],
         )
 
     def request_id(request: Request) -> str:
@@ -238,7 +244,9 @@ def create_app(controller: Controller, *, check_host: bool = True) -> _Guard:
             "invalid_config": "invalid configuration",
             "invalid_camera": "invalid camera definition",
         }.get(exc.code, exc.message)
-        return _envelope(exc.status, exc.code, message, request_id(request), exc.details)
+        return _envelope(
+            exc.status, exc.code, message, request_id(request), exc.details, exc.headers
+        )
 
     @app.exception_handler(RequestValidationError)
     async def _validation(request: Request, exc: RequestValidationError) -> JSONResponse:
@@ -1212,6 +1220,96 @@ def _v2_router(controller: Controller) -> APIRouter:
             idempotency_key=idempotency_key,
         )
 
+    def media(
+        variant: previews.Variant,
+        subject: Callable[[], previews.Subject],
+        refresh: bool,
+        if_none_match: str | None,
+    ) -> Response:
+        """A thumbnail or a clip, or ``304`` when the caller's copy is current."""
+        runtime = controller.supervisor
+        try:
+            found = controller.previews.fetch(
+                variant,
+                subject(),
+                ffmpeg=runtime.ffmpeg,
+                ffprobe=runtime.ffprobe,
+                refresh=refresh,
+                known=if_none_match,
+            )
+        except assets.AssetError as exc:
+            raise ControlError(exc.status, exc.code, exc.message) from None
+        except previews.PreviewError as exc:
+            headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else None
+            raise ControlError(exc.status, exc.code, exc.message, headers=headers) from None
+        headers = {"ETag": found.etag, "Cache-Control": f"private, max-age={found.max_age}"}
+        if found.body is None:
+            return Response(status_code=304, headers=headers)
+        return Response(found.body, media_type=found.media_type, headers=headers)
+
+    def asset_subject(root: str, path: str) -> previews.Subject:
+        found, kind = assets.media_file(media_roots(), root, path)
+        return previews.Subject("capture" if kind == "capture" else "file", found)
+
+    def media_routes(variant: previews.Variant) -> None:
+        """The thumbnail or the clip of an input, a media file, an ingest feed and a stream."""
+        binary = {"type": "string", "format": "binary"}
+        described: dict[str, Any] = {
+            "response_class": Response,
+            "responses": {
+                200: {"content": {previews.MEDIA_TYPES[variant]: {"schema": binary}}},
+                304: {"description": "The copy named by If-None-Match is current."},
+            },
+        }
+
+        @v2.get(f"/inputs/{{input_id}}/{variant}", name=f"input_{variant}", **described)
+        def of_input(
+            input_id: str = Path(pattern=ID_PATTERN),
+            refresh: bool = False,
+            if_none_match: str | None = Header(default=None),
+        ) -> Response:
+            return media(
+                variant, lambda: controller.input_subject_v2(input_id), refresh, if_none_match
+            )
+
+        @v2.get(f"/assets/{variant}", name=f"asset_{variant}", **described)
+        def of_asset(
+            root: str = Query(min_length=1, max_length=1024),
+            path: str = Query(min_length=1, max_length=1024),
+            refresh: bool = False,
+            if_none_match: str | None = Header(default=None),
+        ) -> Response:
+            return media(variant, lambda: asset_subject(root, path), refresh, if_none_match)
+
+        @v2.get(f"/ingest/{variant}", name=f"ingest_{variant}", **described)
+        def of_feed(
+            feed: str = Query(min_length=1, max_length=256),
+            refresh: bool = False,
+            if_none_match: str | None = Header(default=None),
+        ) -> Response:
+            return media(variant, lambda: controller.feed_subject_v2(feed), refresh, if_none_match)
+
+        @v2.get(
+            f"/cameras/{{camera_id}}/streams/{{stream}}/{variant}",
+            name=f"stream_{variant}",
+            **described,
+        )
+        def of_stream(
+            camera_id: str = Path(pattern=ID_PATTERN),
+            stream: str = Path(pattern=ID_PATTERN),
+            refresh: bool = False,
+            if_none_match: str | None = Header(default=None),
+        ) -> Response:
+            # What a client of the stream receives, read by the engine over loopback.
+            return media(
+                variant,
+                lambda: controller.stream_subject_v2(camera_id, stream),
+                refresh,
+                if_none_match,
+            )
+
+    media_routes("thumbnail")
+    media_routes("preview")
     return v2
 
 

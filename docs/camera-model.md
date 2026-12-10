@@ -435,20 +435,25 @@ listener and has no sensors, streams or effects. A replay in a scene must keep
 
 ### Input
 
-A network camera saved by name (capability `network-inputs`). Sensors and
-streams read it through an `input://` source; see
-[Saved inputs](#saved-inputs).
+Something a camera can play, saved by name: a network camera (capability
+`network-inputs`), or a video file or a capture (capability `file-inputs`).
+An input names either a `url` or a `path`, never both. Sensors and streams
+read a network camera through an `input://` source, and play a file or a
+capture by its path; see [Saved inputs](#saved-inputs).
 
 | Field | Default | Notes |
 | --- | --- | --- |
 | `id` | required | Unique among inputs, `[A-Za-z0-9][A-Za-z0-9_.-]*` |
 | `name` | `id` | Display name |
-| `url` | required | `rtsp://` or `udp://`, without user info |
+| `url` | none | A network camera: `rtsp://` or `udp://`, without user info |
+| `path` | none | A video file or a capture: any path a sensor `source` accepts, with a video or capture extension ([Assets](#assets) lists them). Unique among inputs. A relative path resolves next to the config file |
 | `auth` | none | `{username, password}` for `url` and for every `rtsp://` rendition; needs an `rtsp://` `url` |
 | `renditions` | none | `[{name, url}]`, at most 16: the device's other renditions, such as its sub stream |
 | `onvif` | none | `{service, uuid}`: the device service the camera was found at. Kept for display |
 
-A version 1 file has no inputs and refuses `input://` sources.
+`auth`, `renditions` and `onvif` belong to a network camera: an input with a
+`path` refuses them. A version 1 file has no inputs and refuses `input://`
+sources.
 
 ## Addressing
 
@@ -490,6 +495,7 @@ engine without the field serves v1 only.
 | `GET /cameras`, `GET /cameras/{id}` | Definitions with observed state |
 | `POST /cameras`, `PUT /cameras/{id}`, `PATCH /cameras/{id}`, `DELETE /cameras/{id}` | Create, replace, merge-patch (RFC 7396; arrays replace whole, except [stored sources](#relay)) or remove a camera. Removing a camera also removes it from its scene |
 | `POST /cameras/{id}/actions` | `{"action":"start"\|"stop"\|"restart"}`, transient |
+| `GET /cameras/{id}/streams/{stream}/thumbnail`, `GET /cameras/{id}/streams/{stream}/preview` | A picture and a short clip of what a stream publishes now (capability `camera-previews`; see [Thumbnails and previews](#thumbnails-and-previews)) |
 | `GET /scenes`, `GET /scenes/{id}` | Membership and clock state |
 | `PUT /scenes/{id}`, `DELETE /scenes/{id}` | Create or replace membership; dissolve a scene |
 | `POST /scenes/{id}/actions` | Start, stop or restart every member together (capability `scene-actions`) |
@@ -499,11 +505,14 @@ engine without the field serves v1 only.
 | `GET /operations/{id}`, `/logs`, `/events` | As v1 |
 | `POST /diagnostics/doctor`, `/diagnostics/probe` | Probe accepts `{"source":…}` or `{"camera":id,"sensor":id}`; the doctor tests the encoders again (capability `encoders`) |
 | `GET /assets`, `POST /assets/probe` | Files under configured media roots (capability `assets`; see [Assets](#assets)) |
+| `GET /assets/thumbnail`, `GET /assets/preview` | A picture and a short clip of one media file (capability `input-previews`; see [Thumbnails and previews](#thumbnails-and-previews)) |
 | `PUT /assets/roots` | Replace the media roots (capability `asset-roots`; see [Assets](#assets)) |
 | `GET /ingest`, `POST /ingest/manifest` | The simulator ingest, the feeds publishing to it, and the cameras a simulator manifest describes (capability `ingest-feeds`; see [Simulator ingest](#simulator-ingest)) |
 | `PUT /ingest`, `DELETE /ingest` | Turn the ingest on, change it, or turn it off (capability `ingest-feeds`) |
-| `GET /inputs`, `GET /inputs/{id}` | Saved inputs, each with `in_use_by` (capability `network-inputs`; see [Saved inputs](#saved-inputs)) |
-| `POST /inputs`, `PUT /inputs/{id}`, `PATCH /inputs/{id}`, `DELETE /inputs/{id}` | Save, replace, change or remove an input (capability `network-inputs`) |
+| `GET /ingest/thumbnail`, `GET /ingest/preview` | A picture and a short clip of one feed (capability `input-previews`) |
+| `GET /inputs`, `GET /inputs/{id}` | Saved inputs, each with its `kind` and `in_use_by` (capabilities `network-inputs` and `file-inputs`; see [Saved inputs](#saved-inputs)) |
+| `POST /inputs`, `PUT /inputs/{id}`, `PATCH /inputs/{id}`, `DELETE /inputs/{id}` | Save, replace, change or remove an input (capabilities `network-inputs` and `file-inputs`) |
+| `GET /inputs/{id}/thumbnail`, `GET /inputs/{id}/preview` | A picture and a short clip of one input (capability `input-previews`) |
 | `POST /inputs/scan` | ONVIF devices on the network or at an address (capability `onvif-discovery`; see [ONVIF discovery](#onvif-discovery)) |
 | `POST /inputs/describe` | A device's identity, stream URLs and a draft input (capability `onvif-discovery`) |
 | `GET /encoders` | The encoders the engine's ffmpeg can use, and what `encoder: auto` picks (capability `encoders`; see [Encoders](#encoders)) |
@@ -537,6 +546,11 @@ Clients stay compatible by following four rules:
 4. **Send back what you read** as described in
    [Writing back what you read](#impact-and-confirmation): read-only fields are
    ignored, so a round trip never fails because of them.
+
+One addition changes a field that older clients may rely on. With `file-inputs`,
+an entry of `GET /inputs` that is a file or a capture has `"url": null`. A
+client written before `file-inputs` that requires a string `url` skips these
+entries: it shows the network cameras it knows, and nothing breaks.
 
 ### Changes from v1
 
@@ -616,6 +630,11 @@ roots, `GET /assets` returns an empty list.
     none, they join at the next loop), or `{"eligible": false, "code":
     "loop_too_short", "reason"}` for a capture with fewer than two packets.
     Scene members must also agree with each other on the loop length.
+- `GET /assets/thumbnail?root=media&path=day1/gate.mp4` and
+  `GET /assets/preview?root=…&path=…` answer with a picture and a short clip
+  of one video file or capture (capability `input-previews`). `root` and
+  `path` follow the rules of the probe and fail with the same errors;
+  [Thumbnails and previews](#thumbnails-and-previews) describes the answer.
 
 `path` is relative to the root, uses `/` and must not contain `..`, empty or
 hidden segments. A path that resolves outside its root, including through a
@@ -691,21 +710,33 @@ by naming it as a sensor `source`, like any live URL.
 - A feed that does not publish can be used: the stream is
   `waiting-for-source` (its camera shows `starting`) and connects when the
   simulator starts.
+- `GET /ingest/thumbnail?feed=<id>` and `GET /ingest/preview?feed=<id>`
+  answer with a picture and a short clip of one feed of the list
+  (capability `input-previews`; see
+  [Thumbnails and previews](#thumbnails-and-previews)). A feed that is not
+  in the list is `404 feed_not_found`; one that does not publish is
+  `502 preview_failed`.
 
 ### Saved inputs
 
-Capability `network-inputs`. A saved [input](#input) is a network camera
-the engine knows by name. A camera relays it by naming it, so its address
-and password are written once and changed in one place.
+Capabilities `network-inputs` and `file-inputs`. A saved [input](#input) is
+something a camera can play that the engine knows by name: a network
+camera, a video file or a capture. A camera relays a network camera by
+naming the input, so its address and password are written once and changed
+in one place. A camera plays a file or a capture by its path, as it always
+did; saving the file as an input gives it a name, in the same list.
 
 - `GET /inputs` answers `{"inputs": [...], "revision"}`, and
-  `GET /inputs/{id}` answers `{"input": {...}, "revision"}`:
+  `GET /inputs/{id}` answers `{"input": {...}, "revision"}`. A network
+  camera, then a video file:
 
   ```json
   {
     "id": "yard-cam",
     "name": "Yard",
+    "kind": "network",
     "url": "rtsp://192.0.2.20/stream1",
+    "path": null,
     "auth": {"username": "operator"},
     "renditions": [{"name": "sub", "url": "rtsp://192.0.2.20/stream2"}],
     "onvif": null,
@@ -713,8 +744,38 @@ and password are written once and changed in one place.
   }
   ```
 
-  - `auth` gives the username and never the password. `in_use_by` lists the
-    sensors that read the input or one of its renditions; it is read-only.
+  ```json
+  {
+    "id": "gate-clip",
+    "name": "Gate, morning",
+    "kind": "file",
+    "url": null,
+    "path": "media/gate.mp4",
+    "auth": null,
+    "renditions": [],
+    "onvif": null,
+    "in_use_by": [{"camera": "gate", "sensor": "cam"}],
+    "available": true,
+    "size": 48211457,
+    "modified": "2026-11-30T08:15:02Z"
+  }
+  ```
+
+  - `kind` is `network` for an input with a `url`. For an input with a
+    `path` it is `capture` (`.pcap`, `.pcapng`) or `file` (a video file),
+    from the extension, as for a sensor. It is read-only. An engine without
+    `file-inputs` has no `kind` and no `path`: its inputs are network
+    cameras.
+  - `auth` gives the username and never the password.
+  - `in_use_by` is read-only. For a network camera it lists the sensors
+    that read the input or one of its renditions. For a file or a capture
+    it lists the sensors that play that file: a sensor, or a stream with a
+    pre-encoded rendition, whose `source` is the file the input's `path`
+    names, whether each is written as a relative or an absolute path.
+  - A file or a capture also has `available` (the file is there now),
+    `size` in bytes and `modified` (RFC 3339 UTC). They are read-only, and
+    `size` and `modified` are `null` while the file is missing. A network
+    camera has none of the three.
 - **Reference.** A sensor reads an input with `source: input://<id>`, and a
   stream reads one of its renditions with `source: input://<id>/<name>`,
   the [upstream rendition](#relay) of the model. A sensor names the input
@@ -725,6 +786,12 @@ and password are written once and changed in one place.
   `kind` is `rtsp` or `udp`, from the input's URL, its `credentials` tells
   whether the input has `auth`, and the read-only field `input` gives the
   input's ID. Sensors that read no input have no `input` field.
+- **Files and captures** (capability `file-inputs`). A sensor plays a file
+  input by its path, `source: media/gate.mp4`: nothing changes in how a
+  sensor is written, read or played, and a camera needs no input to play a
+  file. An `input://` reference that names a file input is refused with
+  `422 validation_failed` and the code `input_is_file`; the message gives
+  the path to write instead.
 - **What the engine reads** is the input's URL with its username and
   password, percent-encoded, so a password may hold any printable
   character. Logs and states show the URL without them.
@@ -733,6 +800,18 @@ and password are written once and changed in one place.
   with the fields to change, and `DELETE /inputs/{id}`. They take
   `If-Match`, `dry_run`, `allow_disruption` and `Idempotency-Key` like
   camera writes, and need a `version: 2` file.
+  - `POST /inputs` with `{"id", "path"}`, and `name` if any, saves a video
+    file or a capture. The file need not be there yet: the input is saved
+    and listed with `available: false`. The path must have a video or
+    capture extension, and no other input may name the same file
+    (`422 validation_failed`, with the code `duplicate_path` when the two
+    paths are written differently).
+  - Saving, renaming, moving (a new `path`) or removing a file input
+    restarts nothing: cameras name the path, not the input. A camera that
+    plays the old path keeps playing it.
+  - An input keeps its kind. A write that gives a `url` to a file input,
+    or a `path` to a network camera, is refused with
+    `422 validation_failed` (code `immutable`); save another input.
   - An `auth` without `password` keeps the stored one, as for
     [camera credentials](#addressing). `"auth": null` removes it.
   - A change of `url`, `auth` or a rendition restarts the cameras that read
@@ -741,17 +820,106 @@ and password are written once and changed in one place.
     write needs `allow_disruption=true`
     ([Impact and confirmation](#impact-and-confirmation)). A change of
     `name` or `onvif` restarts nothing, and neither does saving an input.
-  - Removing an input that a camera reads is refused with
-    `409 input_in_use`; `details` holds `cameras` and `in_use_by`.
+  - Removing an input that a camera reads, or a file input whose path a
+    sensor plays, is refused with `409 input_in_use`; `details` holds
+    `cameras` and `in_use_by`.
     Removing a rendition that a stream reads leaves that stream with an
     unknown reference, so it is refused with `422 validation_failed`
     (`input_not_found`).
 - `POST /diagnostics/probe` accepts an `input://` source and probes it with
-  the stored password; an unknown one is `404 input_not_found`.
+  the stored password; an unknown one is `404 input_not_found`, and one
+  that names a file input is `422 input_is_file` (probe the path).
 - An `input` event, `{id, change}` with `added`, `changed` or `removed`,
   follows each change to a saved input.
 - A typed `rtsp://` or `udp://` source keeps working as before. Saving an
   input is optional, and nothing converts a typed URL into one.
+
+### Thumbnails and previews
+
+Capabilities `input-previews` and `camera-previews`. The engine makes one
+picture and one short clip of anything it can read, for a client that cannot
+play RTSP or decode the file itself. Eight `GET` endpoints, in four pairs:
+
+| Endpoint | What it shows |
+| --- | --- |
+| `GET /inputs/{id}/thumbnail`, `GET /inputs/{id}/preview` | A [saved input](#saved-inputs) of any kind. A network camera is read with its stored credentials |
+| `GET /assets/thumbnail?root=&path=`, `GET /assets/preview?root=&path=` | A video file or a capture under a media root, named as for `POST /assets/probe` ([Assets](#assets)) |
+| `GET /ingest/thumbnail?feed=`, `GET /ingest/preview?feed=` | A feed of `GET /ingest`, by its `id` ([Simulator ingest](#simulator-ingest)) |
+| `GET /cameras/{id}/streams/{stream}/thumbnail`, `GET /cameras/{id}/streams/{stream}/preview` | What a camera's stream publishes now, as its readers receive it (capability `camera-previews`; see below) |
+
+They need the bearer token, like every endpoint.
+
+- **Thumbnail.** `200` with `Content-Type: image/jpeg`: one frame, at most
+  480 pixels wide. The aspect ratio is kept, both sides are even, and a
+  smaller picture is not enlarged.
+- **Preview.** `200` with `Content-Type: video/mp4`: H.264 `yuv420p`,
+  without audio, at most 640 pixels wide, 15 frames a second and 6 seconds.
+  The index is at the start of the file (`+faststart`), so it plays while it
+  downloads. The engine encodes it in software, or with a working hardware
+  encoder when its FFmpeg has no software H.264 encoder
+  ([Encoders](#encoders)). With neither, a preview is
+  `422 preview_unsupported`; thumbnails still work.
+- **A video file** is shown one tenth into its duration, and at most 5
+  seconds in: the thumbnail is the frame there and the clip starts there.
+  When nothing decodes that far in, the thumbnail is the first frame.
+- **A live source**, a network camera or a feed, is read over TCP when it
+  is RTSP. The thumbnail is the first frame that decodes, within about 10
+  seconds. The clip is the next seconds of the stream, within about 20
+  seconds in all.
+- **A capture** is shown from its first H.264 or H.265 video track. The
+  engine rebuilds the video from the RTP packets, from the last keyframe at
+  or before one tenth of the capture (at most 5 seconds in), or from the
+  first keyframe. A capture without such a track, or without a keyframe,
+  is `422 preview_unsupported`.
+- **A camera's stream** (capability `camera-previews`) is what a client of
+  that stream receives: the engine reads its own published stream, over
+  RTSP and TCP, on the stream's `port` (the camera's port, or the capture
+  port for an exact stream) and at its path. It connects over loopback when
+  the RTSP server listens on every interface, else at the server's address,
+  and gives the credentials the stream's readers need (the camera's `auth`,
+  else `server.auth`). The picture therefore shows the stream's own
+  resolution and its effects, such as a fault, noise or a drop-out, and an
+  exact stream shows the capture as it is replayed. It is read as a live
+  source: the first frame that decodes, and the next seconds for the clip.
+  While it reads, the engine is one more reader of the stream for those few
+  seconds, and may show as one in the stream's state (`readers` of an exact
+  stream). Like any reader of an exact stream, it joins the shared timeline
+  at its next keyframe and is paced on its own, so the timeline and the
+  stream's other readers are unchanged; packets it gets late count in the
+  stream's `late_packets`, as any reader's do. Only a stream whose
+  `state.status` is `running` can be read; otherwise the answer is
+  `409 stream_not_publishing`, with the camera's and the stream's status in
+  `details` (a stopped or disabled camera, a stream that is starting,
+  restarting, waiting for its source, suspended by an effect or failed).
+  This is checked on every request, so a kept picture is not served once
+  the stream stops.
+- **`refresh=true`** makes the picture or the clip again instead of
+  serving a kept one.
+- **Caching.** The engine keeps the recent results in memory, in a small
+  bounded cache. A file's result is kept until the file's size or
+  modification time changes; a live source's, and a camera stream's, for
+  30 seconds. Each answer
+  has an `ETag` and `Cache-Control: private, max-age=<seconds>`: 60 for a
+  file, and what is left of the 30 seconds for a live source. A request
+  whose `If-None-Match` names the current `ETag` gets `304` without a
+  body. Other answers of the API keep `Cache-Control: no-store`.
+- **Limits.** Thumbnails and clips share the probe workers. A request
+  waits up to 5 seconds for a free worker, then fails with
+  `429 diagnostics_busy` and a `Retry-After` header, in seconds.
+- **Errors** use the usual envelope:
+  - `404 input_not_found`, `404 feed_not_found`, and for a media file the
+    errors of the probe (`404 asset_root_not_found`, `404 asset_not_found`,
+    `422 invalid_asset_path`, `422 unsupported_asset`).
+  - `404 camera_not_found`, `404 stream_not_found`, and
+    `409 stream_not_publishing` with `details: {camera, stream,
+    camera_status, stream_status}`, for a camera's stream.
+  - `422 preview_unsupported`: this engine or this source cannot give
+    one, such as a video this engine's FFmpeg cannot decode. The message
+    says why.
+  - `502 preview_failed`: the source could not be read, or did not answer
+    in time. The message is a short reason, such as
+    `the source refused the credentials` or `the file is not there`. It
+    never holds an address, a path or what FFmpeg printed.
 
 ### ONVIF discovery
 
@@ -970,7 +1138,7 @@ through `POST /config/plan`.
 **Writing back what you read.** A request body may include the read-only
 fields of a response (`scene`, `clock`, `state`, sensor `kind`,
 `credentials` and `input`, stream `port` and `exact`, and an input's
-`in_use_by`); they are ignored. Responses show `auth` without its
+`kind`, `in_use_by`, `available`, `size` and `modified`); they are ignored. Responses show `auth` without its
 password; an `auth` without `password` keeps the stored password, so a
 round-tripped `GET` keeps the camera's credentials. Send `"auth": null` (or a
 `PUT` without `auth`) to remove them. A reported `port` equal to the server default
@@ -1021,7 +1189,9 @@ publisher uses, with `auto` resolved, and `null` when it copies its source
 (capability `encoders`).
 
 Stream `status` is `starting`, `running`, `restarting`, `stopped`, `suspended`,
-`waiting-for-source`, `failed` or `unknown`. The engine normalizes runtime
+`waiting-for-source`, `failed` or `unknown`. Only a `running` stream can be
+shown as a [thumbnail or a preview](#thumbnails-and-previews); while the
+engine reads one, it counts among the stream's readers. The engine normalizes runtime
 states: a synchronized publisher that is `waiting` is `starting`, `publishing`
 is `running`, and `recovering` is `restarting`. `unknown` is not evidence of a
 decoded frame.
@@ -1095,7 +1265,12 @@ status (see [Compatibility](#compatibility)).
 | 404 | `operation_not_found`, `plan_not_found` | Unknown or expired operation or plan |
 | 404 | `asset_root_not_found`, `asset_not_found` | Unknown media root; missing asset, or one outside its root |
 | 404 | `input_not_found` | Unknown saved input, or a probe of an unknown input or rendition |
-| 409 | `input_in_use` | Removing a saved input that a camera reads (`details.cameras`, `details.in_use_by`) |
+| 404 | `feed_not_found` | A thumbnail or a preview of a feed that `GET /ingest` does not list |
+| 404 | `stream_not_found` | A thumbnail or a preview of a stream the camera does not have |
+| 409 | `stream_not_publishing` | A thumbnail or a preview of a stream that is not publishing now (`details.camera_status`, `details.stream_status`) |
+| 409 | `input_in_use` | Removing a saved input that a camera reads, or a file input whose path a sensor plays (`details.cameras`, `details.in_use_by`) |
+| 422 | `input_is_file` | A probe of an `input://` source that names a file input; as a `validation_failed` code, a sensor or stream that does |
+| 422 / 502 | `preview_unsupported` / `preview_failed` | A thumbnail or a preview this engine or this source cannot give; the source could not be read or did not answer in time ([Thumbnails and previews](#thumbnails-and-previews)) |
 | 422 / 502 | `onvif_unauthorized`, `onvif_unsupported` / `onvif_unreachable` | An ONVIF lookup failed ([ONVIF discovery](#onvif-discovery)) |
 | 409 | `disruption_required` | Disruptive configuration change without `allow_disruption=true` |
 | 409 | `disruption_not_acknowledged` | Disruptive `/config/apply` or engine action without `allow_disruption: true` in the body |
@@ -1116,7 +1291,7 @@ status (see [Compatibility](#compatibility)).
 | 422 | `redacted_input` | A submitted value contains `[REDACTED]` |
 | 422 | `admission_failed` | `details.reasons: [{camera, sensor, stream, code, message}]`, or `{replay, code, message}` for a replay |
 | 422 | `invalid_asset_path`, `unsupported_asset`, `probe_failed` | Malformed asset path; probing anything but a video file or capture; the file cannot be probed |
-| 429 | `admission_busy`, `diagnostics_busy`, `busy`, `too_many_subscribers` | All admission or probe workers, the command queue, or event subscriptions are busy; retry later |
+| 429 | `admission_busy`, `diagnostics_busy`, `busy`, `too_many_subscribers` | All admission or probe workers, the command queue, or event subscriptions are busy; retry later. A thumbnail or a preview adds a `Retry-After` header |
 | 429 | `scan_busy` | An ONVIF scan is already running |
 | 500 | `config_unreadable` | The configuration file cannot be read |
 | 501 | `capability_unavailable` | Feature not offered by this engine |
@@ -1141,7 +1316,7 @@ Messages never contain credentials.
 | `stream` | `{camera, stream, status}` |
 | `scene` | `{id, status, epoch_ns}` |
 | `ingest` | `{id, ready}`: a simulator feed started or stopped publishing (capability `ingest-feeds`) |
-| `input` | `{id, change}`: a saved input was `added`, `changed` or `removed` (capability `network-inputs`) |
+| `input` | `{id, change}`: a saved input was `added`, `changed` or `removed` (capabilities `network-inputs` and `file-inputs`) |
 | `resync` | Refetch snapshots, then resubscribe |
 
 ### Capabilities
@@ -1163,6 +1338,9 @@ feature whose capability is missing; they do not probe for `404`.
 | `asset-roots` | Media roots set through the API (`PUT /assets/roots`) |
 | `ingest-feeds` | The simulator ingest and its feeds (`/ingest`), and the `ingest` event ([Simulator ingest](#simulator-ingest)) |
 | `network-inputs` | Saved inputs (`/inputs`), `input://` sources and the `input` event ([Saved inputs](#saved-inputs)) |
+| `file-inputs` | Video files and captures as saved inputs: `path` in place of `url`, and the fields `kind`, `available`, `size` and `modified` ([Saved inputs](#saved-inputs)) |
+| `input-previews` | A thumbnail and a short clip of an input, a media file or an ingest feed ([Thumbnails and previews](#thumbnails-and-previews)) |
+| `camera-previews` | A thumbnail and a short clip of what a camera's stream publishes, read as its clients receive it ([Thumbnails and previews](#thumbnails-and-previews)) |
 | `onvif-discovery` | Finding ONVIF cameras and reading their stream URLs (`/inputs/scan`, `/inputs/describe`) ([ONVIF discovery](#onvif-discovery)) |
 | `encoders` | Encoder detection (`GET /encoders`), `encoder: auto`, and the encoders in the doctor, plans and stream state ([Encoders](#encoders)) |
 | `config-plan`, `diagnostics`, `sse` | As v1 |
@@ -1174,7 +1352,8 @@ feature whose capability is missing; they do not probe for `404`.
 Capabilities are offered from 0.8.0, the first release with `/api/v2`, except
 the reserved ones and these: `camera-credentials` and `capture-cameras` come
 in 0.9.0, `asset-roots`, `ingest-feeds`, `network-inputs` and
-`onvif-discovery` in 0.10.0, and `encoders` in the release after it. A feature
+`onvif-discovery` in 0.10.0, and `encoders`, `file-inputs`,
+`input-previews` and `camera-previews` in the release after it. A feature
 added later comes with a new capability; a client hides it on engines that do
 not list it.
 
@@ -1252,13 +1431,16 @@ feature is in parentheses.
   outside it, such as a YouTube live stream or an RTMP server, started and
   stopped by an action.
 - **Input catalog** (`asset-roots`, `ingest-feeds`, `network-inputs`,
-  `onvif-discovery`),
+  `onvif-discovery`, `file-inputs`, `input-previews`),
   described in [Input catalog](input-catalog.md): the engine lists the inputs
   a camera can use, so a client picks a source instead of typing it. Media
   roots are set through the API (`asset-roots`), simulator feeds are
   listed from the ingest (`ingest-feeds`), and network cameras are saved by
-  name (`network-inputs`) and found with ONVIF (`onvif-discovery`); all
-  four are implemented.
+  name (`network-inputs`) and found with ONVIF (`onvif-discovery`). Video
+  files and captures are saved by name too (`file-inputs`), and the engine
+  gives a thumbnail and a short clip of each input (`input-previews`). All
+  six are implemented. The engine also shows what each camera stream
+  publishes the same way (`camera-previews`).
 - Planned next: network faults and ONVIF identity.
 
 ## Open questions

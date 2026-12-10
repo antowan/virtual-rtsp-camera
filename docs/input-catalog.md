@@ -2,12 +2,13 @@
 
 > **Status: partly implemented.** Setting the media roots through the API
 > (`asset-roots`), simulator feeds (`ingest-feeds`), saved inputs
-> (`network-inputs`) and ONVIF discovery (`onvif-discovery`) are
-> implemented in the engine; the rest is proposed (see
-> [Implementation status](#implementation-status)). It adds to the
-> [camera model v2](camera-model.md) under four new capabilities,
-> `asset-roots`, `ingest-feeds`, `network-inputs` and `onvif-discovery`,
-> following its
+> (`network-inputs`), ONVIF discovery (`onvif-discovery`), files and
+> captures as saved inputs (`file-inputs`) and thumbnails and previews
+> (`input-previews`) are implemented in the engine; the rest is proposed
+> (see [Implementation status](#implementation-status)). It adds to the
+> [camera model v2](camera-model.md) under six new capabilities,
+> `asset-roots`, `ingest-feeds`, `network-inputs`, `onvif-discovery`,
+> `file-inputs` and `input-previews`, following its
 > [compatibility rules](camera-model.md#compatibility): new optional fields,
 > new endpoints, a new source scheme, no change to existing behaviour. It also
 > places two designs that each cover one input,
@@ -45,6 +46,17 @@ Implemented:
   `describe`. It is tested against a fake device on loopback; the spike
   against real cameras is not finished (see [Order of work](#order-of-work)).
   The points that differ from the first proposal are marked below.
+- **`file-inputs`.** An entry of the `inputs` section with a `path` in
+  place of a `url`, for a video file or a capture, and the read-only
+  fields `kind`, `available`, `size` and `modified`, described in
+  [Saved inputs](camera-model.md#saved-inputs); the same Python client
+  methods; and `vcam inputs add ID --path FILE`. It was not in the first
+  proposal (see [Saved files and captures](#saved-files-and-captures)).
+- **`input-previews`.** A thumbnail and a short clip of an input, a media
+  file and an ingest feed, six `GET` endpoints described in
+  [Thumbnails and previews](camera-model.md#thumbnails-and-previews), and
+  six methods of the Python client that return bytes. It was not in the
+  first proposal either (see [Thumbnails and previews](#thumbnails-and-previews)).
 
 Not implemented yet:
 
@@ -102,6 +114,9 @@ Out of scope:
   and stream model does not change. Only saved network cameras are
   referenced by ID, because they hold credentials
   (see [Network cameras](#network-cameras)).
+  - *As implemented:* a video file or a capture can be saved by name too
+    (`file-inputs`), so one list holds every registered input. A camera
+    still plays it by its path.
 
 ## What existed before this proposal (0.8.0)
 
@@ -417,6 +432,70 @@ way from a typed URL.
     shows the reference; logs, states and the health file show the URL
     without its user info, as for a typed URL.
 
+## Saved files and captures
+
+Capability `file-inputs`. Not in the first proposal, where only network
+cameras were saved. A media root is a folder the engine lists; it says
+nothing about which of its files someone means to use. A saved input does,
+so the `inputs` section now takes video files and captures as well:
+
+```yaml
+version: 2
+inputs:
+  - {id: gate-clip, name: "Gate, morning", path: media/gate.mp4}
+  - {id: lane-1, path: /srv/vcam/captures/lane-1.pcapng}
+cameras:
+  - id: gate
+    sensors: [{id: cam, source: media/gate.mp4}]
+    streams: [{name: main, sensor: cam}]
+```
+
+- **One of `url` or `path`.** An input with a `path` is a video file or a
+  capture, told by its extension as a sensor source is. It takes `id` and
+  `name` only: `auth`, `renditions` and `onvif` belong to a network camera.
+- **The path** is any path a sensor `source` accepts, in a media root or
+  not. A relative path resolves next to the config file. Two inputs cannot
+  name the same file.
+- **Played by path.** A sensor that plays the file names the path, as
+  before. `input://<id>` is for network cameras: one that names a file
+  input is refused with the code `input_is_file`. A file holds no secret,
+  so nothing is gained by a reference, and every existing camera stays
+  valid.
+- **`kind`** is `network`, `file` or `capture`, on every input.
+- **`in_use_by`** of a file input lists the sensors whose source is that
+  file, however the two paths are written.
+- **`available`, `size`, `modified`** say whether the file is there now. A
+  path whose file is missing can be saved, and is listed as unavailable.
+- **Writes** go through the same four endpoints and the same plans. None
+  restarts anything for a file input. An input cannot change between `url`
+  and `path`, and a file input whose path a sensor plays cannot be removed
+  (`409 input_in_use`).
+
+## Thumbnails and previews
+
+Capability `input-previews`. Not in the first proposal. A client often
+cannot show an input itself: a browser plays no RTSP and reads no capture,
+and it sends its token in a header, which a media element cannot do. So the
+engine gives two small things for each input, a JPEG frame and a few
+seconds of H.264 in an MP4 file, as ordinary `GET` answers.
+
+- **Three pairs of endpoints**, one implementation: a saved input of any
+  kind (`/inputs/{id}/thumbnail` and `/preview`), a file under a media root
+  that is not saved (`/assets/thumbnail` and `/preview`), and an ingest
+  feed (`/ingest/thumbnail` and `/preview`).
+- **A network camera** is read with its stored credentials, which never
+  leave the engine.
+- **A capture** has no container a decoder reads. The engine rebuilds its
+  H.264 or H.265 video track from the RTP packets, from a keyframe on, and
+  decodes that.
+- **Cost.** Results are kept in a small cache in memory, a file's until
+  the file changes and a live source's for 30 seconds. Requests share the
+  probe workers and wait a few seconds for one before `429
+  diagnostics_busy`.
+
+[Thumbnails and previews](camera-model.md#thumbnails-and-previews) in the
+camera model has the sizes, the headers and the errors.
+
 ## Local devices
 
 Nothing to add. [Device cameras](device-cameras.md) proposes `GET /devices`,
@@ -438,6 +517,10 @@ Paths are relative to `/api/v2`. Writes take `If-Match`, `dry_run` and
 | `ingest-feeds` | `PUT /ingest`, `DELETE /ingest` | Turn the ingest on, change it, or turn it off |
 | `network-inputs` | `GET /inputs`, `GET /inputs/{id}` | Saved inputs, each with `in_use_by` |
 | `network-inputs` | `POST /inputs`, `PUT /inputs/{id}`, `PATCH /inputs/{id}`, `DELETE /inputs/{id}` | Save, replace, change or remove an input |
+| `file-inputs` | The six `/inputs` endpoints above | The same, for a video file or a capture: `path` in place of `url` |
+| `input-previews` | `GET /inputs/{id}/thumbnail`, `GET /inputs/{id}/preview` | A picture and a short clip of a saved input |
+| `input-previews` | `GET /assets/thumbnail`, `GET /assets/preview` | The same, of a file under a media root |
+| `input-previews` | `GET /ingest/thumbnail`, `GET /ingest/preview` | The same, of an ingest feed |
 | `onvif-discovery` | `POST /inputs/scan` | Find ONVIF devices on the network or at an address |
 | `onvif-discovery` | `POST /inputs/describe` | A device's identity and stream URLs |
 
@@ -448,6 +531,9 @@ Additions to existing resources:
 - **Codes:** `input_not_found` for a reference to an unknown input or
   rendition, `input_in_use`, `scan_busy`, `scan_blocked`, and the three
   `onvif_` errors of the lookup.
+  - *As implemented:* `file-inputs` adds `input_is_file`, and
+    `input-previews` adds `feed_not_found`, `preview_unsupported` and
+    `preview_failed`.
 - **Plans** list the cameras restarted by a change to an input.
 - **Events:** `ingest`, and `input` when a saved input is added, changed or
   removed.
@@ -469,6 +555,10 @@ is refused as an invalid source, and the endpoints answer `404`.
     `create_input()`, `replace_input()`, `patch_input()` and
     `delete_input()`, with `input()` for one input. There is no
     `put_input()`.
+  - *As implemented:* the same methods save a file or a capture, from
+    `{"id", "path"}`. `input_thumbnail()`, `input_preview()`,
+    `asset_thumbnail()`, `asset_preview()`, `ingest_thumbnail()` and
+    `ingest_preview()` return the bytes of a picture or a clip.
 - **CLI.** `vcam inputs scan`, `vcam inputs describe SERVICE --username …`
   (the password is read from a prompt or an environment variable),
   `vcam inputs add` and `vcam inputs list`. `vcam ingest` lists the feeds.
@@ -481,6 +571,9 @@ is refused as an invalid source, and the endpoints answer `404`.
     `vcam inputs add ID URL --username … --rendition NAME=URL` reads the
     password from a prompt or from `VCAM_INPUT_PASSWORD`. `scan` and
     `describe` come with `onvif-discovery`.
+  - *As implemented:* `vcam inputs add ID --path FILE` saves a video file
+    or a capture, and `vcam inputs list` shows each input's kind, and
+    whether a file is missing. Thumbnails and previews have no command.
 
 ## Clients
 
@@ -500,6 +593,15 @@ missing.
   saves. A camera that does not speak ONVIF is saved from a typed URL. A
   saved input is renamed or given new credentials with `PATCH`, and removed
   when its `in_use_by` is empty.
+- **One list.** `GET /inputs` holds every saved input, with its `kind`:
+  network cameras, video files and captures. A file found under a media
+  root is saved with `POST /inputs` and its `source` as `path`. A camera
+  that plays a file input names the path; `in_use_by` tells which cameras
+  do.
+- **Pictures.** The thumbnail and preview endpoints answer with a JPEG and
+  an MP4 file. A client fetches them with its token, as any other answer,
+  keeps them as long as `Cache-Control` allows, and asks again with
+  `If-None-Match`.
 - **Simulator.** `GET /ingest` lists the feeds and the `publish_url` the
   simulator must publish to. `POST /ingest/manifest` turns a
   `sim-streams.json` into cameras, which the client sends to
@@ -553,6 +655,10 @@ do itself.
   `PATCH` and leaves the source alone.
 - **Typed URLs** with user info stay valid in sensors. Nothing converts
   them to saved inputs.
+- **File inputs.** An entry of `GET /inputs` that is a file or a capture
+  has `"url": null`. A client written for `network-inputs` alone, which
+  requires a string `url`, skips these entries and keeps working. Paths
+  typed in sensors stay valid, and nothing converts them to saved inputs.
 
 ## Limits
 
@@ -564,6 +670,11 @@ do itself.
 - **Simulator feeds are listed while they publish**, or while a camera
   reads them. A feed that never published is known only through the
   manifest.
+- **Previews show video only**, without audio, and a capture only when
+  its video track is H.264 or H.265 and holds a keyframe. A live clip
+  takes as long as it lasts, a few seconds, plus the time the source needs
+  to answer. Results are kept in memory and are made again after a
+  restart.
 - **Asset listings stay per directory**, at most 1000 entries each. A
   client that shows a whole library walks the folders itself and sets its
   own bounds; beyond them a path is typed.
@@ -575,7 +686,10 @@ do itself.
   planned for a changed input, passwords absent from responses, logs and
   states. Probe answers parsed, with malformed and oversized XML. SOAP
   calls against recorded answers of two vendors. Manifest conversion to
-  version 2 cameras. Feeds listed from a path list.
+  version 2 cameras. Feeds listed from a path list. File inputs: one of
+  `url` and `path`, `in_use_by` by path, no restart on a change. Thumbnails
+  and clips of a file and of a capture made with FFmpeg in the test, the
+  cache, `304`, `429` and the errors.
 - **Live.** A fake ONVIF device (a WS-Discovery responder and a device
   service with two profiles, each served by a test RTSP source) is found by
   a scan, described, saved, and played as a camera with `main` and `sub`.
@@ -600,6 +714,8 @@ is out.
 5. **Local devices.** The device cameras proposal: encoder detection, then
    devices. *Encoder detection is merged for the release after 0.10.0;
    devices are proposed.*
+6. **One list, with pictures.** `file-inputs`, then `input-previews`.
+   *Done for the release after 0.10.0.*
 
 To settle before the step it blocks:
 

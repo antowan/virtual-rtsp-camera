@@ -9,6 +9,10 @@ LIVE_READ_TIMEOUT = 5.0
 
 #: File suffixes of network captures, which play as capture cameras.
 CAPTURE_SUFFIXES = frozenset({".pcap", ".pcapng"})
+#: File suffixes of the video files the engine lists and saves as inputs.
+VIDEO_SUFFIXES = frozenset(
+    {".mp4", ".m4v", ".mov", ".mkv", ".ts", ".mts", ".avi", ".webm", ".h264", ".264"}
+)
 
 
 def is_live_source(source: Path | str) -> bool:
@@ -45,6 +49,11 @@ def with_credentials(url: str, username: str, password: str) -> str:
 def is_capture_source(source: Path | str) -> bool:
     """A network capture (.pcap, .pcapng), replayed packet for packet."""
     return isinstance(source, Path) and source.suffix.lower() in CAPTURE_SUFFIXES
+
+
+def resolved_path(path: Path, base_dir: Path) -> Path:
+    """The file a path names: a relative one is read beside the configuration."""
+    return (path if path.is_absolute() else base_dir / path).resolve()
 
 
 def parse_source(value: Path | str) -> Path | str:

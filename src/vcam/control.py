@@ -67,7 +67,7 @@ from .control_v2 import (
     validation_errors,
 )
 from .errors import ConfigError, SupervisorError, VcamError
-from .ingest import ManifestError, ingest_view, manifest_cameras, published_feeds
+from .ingest import ManifestError, feed_source, ingest_view, manifest_cameras, published_feeds
 from .mediamtx import MediaMTXAPIError, MediaMTXClient
 from .model_v2 import (
     CameraV2,
@@ -79,6 +79,7 @@ from .model_v2 import (
     to_v1,
 )
 from .models import CameraSpec, CameraStack, ControlSpec, IngestSpec
+from .previews import Previews, Subject
 from .reconcile import (
     AdmissionFailed,
     CameraKey,
@@ -90,7 +91,7 @@ from .reconcile import (
     plan_changes,
     preflight,
 )
-from .sources import display_source, is_input_ref, redact_text
+from .sources import display_source, is_input_ref, redact_text, resolved_path
 from .supervisor import (
     ApplyCommand,
     ApplyError,
@@ -289,13 +290,19 @@ class ControlError(Exception):
     """An API-level failure, rendered as the JSON error envelope."""
 
     def __init__(
-        self, status: int, code: str, message: str, details: dict[str, Any] | None = None
+        self,
+        status: int,
+        code: str,
+        message: str,
+        details: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
     ) -> None:
         super().__init__(message)
         self.status = status
         self.code = code
         self.message = message
         self.details = details or {}
+        self.headers = headers or {}
 
 
 def _not_found(port: int, name: str) -> ControlError:
@@ -654,7 +661,8 @@ class Controller:
         camera action never waits for another request's ffprobe or render.
         """
         self.media_slots = threading.BoundedSemaphore(2)
-        """Workers for asset and diagnostic probes."""
+        """Workers for asset and diagnostic probes, thumbnails and clips."""
+        self.previews = Previews(self.media_slots)
         self.admission_slots = threading.BoundedSemaphore(2)
         """Workers for configuration admission, apart from probes."""
         self._operations: collections.OrderedDict[str, Operation] = collections.OrderedDict()
@@ -1142,10 +1150,15 @@ class Controller:
         self._v2_declared = (key, declared)
         return declared
 
+    @property
+    def base_dir(self) -> Path:
+        """Where relative file paths are read: beside the configuration file."""
+        return self.config_path.parent if self.config_path else Path.cwd()
+
     def v2_views(self, host: str | None = None) -> tuple[V2Views, str | None]:
         """The camera model v2 view of the desired configuration and its state."""
         return (
-            V2Views(self._declared_v2(), self.target_stack, self.snapshot(), host),
+            V2Views(self._declared_v2(), self.target_stack, self.snapshot(), host, self.base_dir),
             self._desired_revision(),
         )
 
@@ -2180,6 +2193,14 @@ class Controller:
             feeds = self._feeds
         return ingest_view(self.target_stack.ingest, feeds, self._declared_v2(), host)
 
+    def feed_subject_v2(self, feed_id: str) -> Subject:
+        """What a thumbnail or a clip of an ingest feed is read from."""
+        ingest = self.target_stack.ingest
+        known = {feed["id"] for feed in self.ingest_v2()["feeds"]}
+        if ingest is None or feed_id not in known:
+            raise ControlError(404, "feed_not_found", f"no feed {feed_id!r}")
+        return Subject("live", feed_source(ingest, feed_id))
+
     def ingest_manifest_v2(self, body: Any) -> dict[str, Any]:
         """The cameras a simulator manifest describes; creates nothing."""
         try:
@@ -2238,7 +2259,11 @@ class Controller:
         return self._edit_v2("v2.ingest.delete", {}, edit, **options)
 
     def inputs_v2(self) -> tuple[list[dict[str, Any]], str | None]:
-        """The saved inputs (capability ``network-inputs``) and the revision they are read at."""
+        """The saved inputs and the revision they are read at.
+
+        Network cameras (capability ``network-inputs``), and video files and
+        captures (capability ``file-inputs``).
+        """
         views, revision = self.v2_views()
         return views.inputs(), revision
 
@@ -2249,15 +2274,88 @@ class Controller:
             raise ControlError(404, "input_not_found", f"no input {input_id!r}")
         return views.input(spec), revision
 
-    @staticmethod
-    def _check_input(values: dict[str, Any]) -> None:
+    def input_subject_v2(self, input_id: str) -> Subject:
+        """What a thumbnail or a clip of a saved input is read from.
+
+        A network camera is read at its URL, with its stored credentials.
+        """
+        spec = self._declared_v2().input(input_id)
+        if spec is None:
+            raise ControlError(404, "input_not_found", f"no input {input_id!r}")
+        if spec.path is not None:
+            file = resolved_path(spec.path, self.base_dir)
+            return Subject("capture" if spec.kind == "capture" else "file", file)
+        return Subject("live", spec.play_url(None) or "")
+
+    def stream_subject_v2(self, camera_id: str, stream_name: str) -> Subject:
+        """What a thumbnail or a clip of a camera's stream is read from (``camera-previews``).
+
+        The stream as a client receives it: the engine reads its own published
+        stream over loopback, with the credentials its readers need, so effects
+        and the stream's own resolution show. Only a stream that publishes now
+        can be read; the error says what the camera and the stream are doing.
+        """
+        views, _ = self.v2_views()
+        camera = next((c for c in views.stack.cameras if c.id == camera_id), None)
+        if camera is None:
+            raise ControlError(404, "camera_not_found", f"no camera {camera_id!r}")
+        stream = next((s for s in camera.streams if s.name == stream_name), None)
+        if stream is None:
+            raise ControlError(
+                404, "stream_not_found", f"camera {camera_id!r} has no stream {stream_name!r}"
+            )
+        state = views.camera(camera)["state"]
+        status = next(s["status"] for s in state["streams"] if s["name"] == stream_name)
+        if status != "running":
+            raise ControlError(
+                409,
+                "stream_not_publishing",
+                f"stream {stream_name!r} of camera {camera_id!r} is not publishing ({status})",
+                {
+                    "camera": camera_id,
+                    "stream": stream_name,
+                    "camera_status": state["status"],
+                    "stream_status": status,
+                },
+            )
+        return Subject("live", views.local_url(camera, stream))
+
+    def _check_input(self, values: dict[str, Any], current: StackV2 | None = None) -> None:
+        """Validate an input; with ``current``, refuse a file another input already names."""
+        if values.get("url") is None and values.get("path") is None:
+            raise _invalid(
+                [{"path": "url", "code": "missing", "message": "an input needs a url or a path"}]
+            )
         try:
-            InputSpec.model_validate(values)
+            spec = InputSpec.model_validate(values)
         except ValidationError as exc:
             raise _invalid(validation_errors(exc)) from exc
+        if spec.path is None or current is None:
+            return
+        # Two spellings of one file, such as a relative and an absolute path.
+        file = resolved_path(spec.path, self.base_dir)
+        for other in current.inputs:
+            if (
+                other.id != spec.id
+                and other.path is not None
+                and resolved_path(other.path, self.base_dir) == file
+            ):
+                raise _invalid(
+                    [
+                        {
+                            "path": "path",
+                            "code": "duplicate_path",
+                            "message": f"input {other.id!r} already names this file",
+                        }
+                    ]
+                )
 
     def create_input_v2(self, body: dict[str, Any], **options: Any) -> dict[str, Any]:
-        """Save a network camera, so sensors can read it as ``input://<id>``."""
+        """Save an input: a network camera by its URL, or a file or capture by its path.
+
+        A sensor reads a network camera as ``input://<id>`` and plays a file
+        by its path, so saving either restarts nothing.
+        """
         input_id = body.get("id")
         if not isinstance(input_id, str):
             raise _invalid([{"path": "id", "code": "missing", "message": "an input needs an id"}])
@@ -2267,6 +2365,7 @@ class Controller:
         def edit(data: CommentedMap, current: StackV2) -> None:
             if current.input(input_id) is not None:
                 raise ControlError(409, "id_in_use", f"input {input_id!r} already exists")
+            self._check_input(values, current)
             if data.get("inputs") is None and "cameras" in data:
                 # Inputs are read by cameras: they come before them, as in a written file.
                 data.insert(list(data).index("cameras"), "inputs", CommentedSeq())
@@ -2287,11 +2386,27 @@ class Controller:
                 [{"path": "id", "code": "immutable", "message": "save an input to change its id"}]
             )
 
-        def edit(data: CommentedMap, _current: StackV2) -> None:
+        def edit(data: CommentedMap, current: StackV2) -> None:
             nodes = _section(data, "inputs")
             node = nodes[_index(nodes, input_id, "input")]
-            values = build(plain(node))
-            self._check_input(values)
+            stored = plain(node)
+            values = build(stored)
+            # A network camera is read by reference and a file by its path:
+            # turning one into the other would strand the cameras that use it.
+            is_file = stored.get("path") is not None
+            given = "url" if is_file else "path"
+            if values.get(given) is not None:
+                raise _invalid(
+                    [
+                        {
+                            "path": given,
+                            "code": "immutable",
+                            "message": "an input cannot change between url and path; "
+                            "save another input",
+                        }
+                    ]
+                )
+            self._check_input(values, current)
             replace_node(node, values)
 
         return self._edit_v2(kind, {"id": input_id, "body": body}, edit, **options)
@@ -2299,7 +2414,10 @@ class Controller:
     def replace_input_v2(
         self, input_id: str, body: dict[str, Any], **options: Any
     ) -> dict[str, Any]:
-        """Replace an input. The cameras that read it restart when what they read changes."""
+        """Replace an input. The cameras that read it restart when what they read changes.
+
+        Nothing restarts for a file input: cameras name its path, not the input.
+        """
         return self._edit_input(
             "v2.input.replace",
             input_id,
@@ -2323,12 +2441,16 @@ class Controller:
         )
 
     def delete_input_v2(self, input_id: str, **options: Any) -> dict[str, Any]:
-        """Remove an input no camera reads."""
+        """Remove an input no camera reads, or a file input no camera plays."""
 
         def edit(data: CommentedMap, current: StackV2) -> None:
             nodes = _section(data, "inputs")
             index = _index(nodes, input_id, "input")
             users = current.input_users(input_id)
+            spec = current.input(input_id)
+            if spec is not None and spec.path is not None:
+                file = resolved_path(spec.path, self.base_dir)
+                users = current.file_users(self.base_dir).get(file, [])
             if users:
                 cameras = sorted({user["camera"] for user in users})
                 raise ControlError(
@@ -2347,11 +2469,16 @@ class Controller:
         """What the engine reads for a sensor source: a saved input becomes its URL."""
         if not is_input_ref(source):
             return source
+        stack = self._declared_v2()
         try:
-            resolved = self._declared_v2().resolve(source)
+            found, resolved = stack.input_of(source), stack.resolve(source)
         except ValueError:
             # Not a reference at all: no input can answer to it.
-            resolved = source
+            found, resolved = None, source
+        if found is not None and found.path is not None:
+            raise ControlError(
+                422, "input_is_file", f"input {found.id!r} is a file; name it by its path"
+            )
         if is_input_ref(resolved):
             raise ControlError(404, "input_not_found", "no saved input or rendition by that name")
         return resolved
