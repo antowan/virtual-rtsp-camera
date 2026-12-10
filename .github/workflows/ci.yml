@@ -1,25 +1,38 @@
 name: CI
 
+# Run the same checks locally first: scripts/preflight.sh (CONTRIBUTING.md).
+# Pull requests that are ready for review run lint and the Ubuntu tests; draft
+# pull requests and documentation-only changes run nothing. macOS tests run
+# when a release is tagged (release.yml) and on demand: Actions > CI > Run
+# workflow > "Also test on macOS". The Docker image is built in docker.yml.
 on:
-  push:
-    branches: ["main"]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "LICENSE"
+  workflow_dispatch:
+    inputs:
+      macos:
+        description: Also test on macOS
+        type: boolean
+        default: false
 
-# Nothing here writes to the repository: the jobs check out, test, build and
-# push to Docker Hub with its own credentials. Least privilege by default, in
-# line with release.yml and stale.yml.
+# Nothing here writes to the repository. Least privilege by default, in line
+# with release.yml and stale.yml.
 permissions:
   contents: read
 
-# A new push to a pull request cancels its older run, so a superseded run does
-# not hold macOS runners. Runs on main finish: they push the Docker image.
+# A new push to a pull request cancels its older run.
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
 jobs:
   lint:
     name: lint
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -45,23 +58,18 @@ jobs:
 
   test:
     name: test (${{ matrix.os }} / py${{ matrix.python-version }})
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
-      # Ubuntu runs every supported Python. macOS arm64 runners are scarce
-      # (an account runs few macOS jobs at once, and queued jobs are dropped
-      # with "not acquired by Runner"), so macOS runs three: the oldest, the
+      # Ubuntu runs every supported Python. macOS runs only on demand (and in
+      # release.yml): its arm64 runners are scarce, and queued jobs are dropped
+      # with "not acquired by Runner". On demand it runs the oldest Python, the
       # one VCam Studio freezes its engine with, and the newest.
       matrix:
         os: [ubuntu-latest]
         python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
-        include:
-          - os: macos-latest
-            python-version: "3.11"
-          - os: macos-latest
-            python-version: "3.12"
-          - os: macos-latest
-            python-version: "3.15"
+        include: ${{ fromJSON(inputs.macos && '[{"os":"macos-latest","python-version":"3.11"},{"os":"macos-latest","python-version":"3.12"},{"os":"macos-latest","python-version":"3.15"}]' || '[]') }}
 
     steps:
       - uses: actions/checkout@v7
@@ -93,127 +101,4 @@ jobs:
             sudo apt-get update -qq
             sudo apt-get install -qq -y ffmpeg
           fi
-          .venv/bin/vcam install-server
-          .venv/bin/pytest tests/test_live_integration.py tests/test_control_contract.py -k 'control_cli_adds_camera or control_requires_confirmation or inline_control_process or api_v2_writes or shared_sensor or in_one_engine or assets_probe or shared_timeline or scene_replay or sync_transcode or encoder_auto'
-
-  # Push konekuto/vcam:main to Docker Hub on every merge to main.
-  # Requires DOCKERHUB_USERNAME and DOCKERHUB_TOKEN secrets.
-  docker-push-main:
-    name: Docker push (main)
-    runs-on: ubuntu-latest
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [test, docker-build]
-    environment: dockerhub
-
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Set up QEMU (for arm64 cross-build)
-        uses: docker/setup-qemu-action@v4
-        with:
-          platforms: arm64
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-
-      - name: Log in to Docker Hub
-        uses: docker/login-action@v4
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      # Keeps the Docker Hub repo page (short description + overview) in sync
-      # with the source, so the image is actually findable via Docker Hub /
-      # web search instead of showing a blank overview page. Uses a dedicated
-      # docker/DOCKERHUB.md rather than the full README so the two surfaces
-      # don't duplicate/diverge: GitHub stays the canonical documentation,
-      # Docker Hub gets a short "what/why/30-second run command" overview.
-      - name: Sync Docker Hub description
-        uses: peter-evans/dockerhub-description@v5
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-          repository: konekuto/vcam
-          # Docker Hub caps short descriptions at 100 bytes; keep this in sync
-          # with that limit or it gets silently truncated mid-word.
-          short-description: >-
-            Virtual RTSP camera simulator: loop video files into RTSP streams for
-            testing analytics pipelines
-          readme-filepath: ./docker/DOCKERHUB.md
-
-      - name: Pin today's apt snapshot
-        id: apt
-        run: echo "date=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
-
-      - name: Build and push konekuto/vcam:main
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          pull: true
-          tags: konekuto/vcam:main
-          build-args: |
-            APT_SNAPSHOT=${{ steps.apt.outputs.date }}
-          labels: |
-            org.opencontainers.image.title=vcam
-            org.opencontainers.image.description=Virtual RTSP camera CLI — serve looping video files as multiplexed RTSP feeds
-            org.opencontainers.image.vendor=Konekuto
-            org.opencontainers.image.revision=${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-  docker-build:
-    name: Docker build (amd64 smoke-test)
-    runs-on: ubuntu-latest
-
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-
-      - name: Pin today's apt snapshot
-        id: apt
-        run: echo "date=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
-
-      - name: Build image (cache-only, no push)
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          push: false
-          pull: true
-          load: true
-          tags: vcam:ci
-          build-args: |
-            APT_SNAPSHOT=${{ steps.apt.outputs.date }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-      - name: Smoke-test the image
-        run: docker run --rm vcam:ci --version
-
-      - name: Exercise authenticated orchestration in the packaged image
-        timeout-minutes: 3
-        run: docker run --rm --network none -i --entrypoint bash vcam:ci -s < scripts/smoke-control-container.sh
-
-      - name: Render a clock stream with the packaged ffmpeg
-        timeout-minutes: 3
-        run: docker run --rm --network none -i --entrypoint bash vcam:ci -s < scripts/smoke-render-container.sh
-
-      - name: Verify packaged synchronization backend
-        run: >-
-          docker run --rm --entrypoint python vcam:ci -c
-          "from vcam.synchronized import media_backend; print(media_backend().__version__)"
-
-      # Fails only on vulnerabilities that have a fixed package available, so
-      # unfixable base-image CVEs don't permanently block the pipeline.
-      - name: Scan image for fixable CRITICAL/HIGH vulnerabilities
-        uses: aquasecurity/trivy-action@v0.36.0
-        with:
-          image-ref: vcam:ci
-          format: table
-          scanners: vuln
-          severity: CRITICAL,HIGH
-          ignore-unfixed: true
-          exit-code: "1"
+          bash scripts/preflight.sh --only live --python ${{ matrix.python-version }}

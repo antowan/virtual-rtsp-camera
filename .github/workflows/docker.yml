@@ -1,0 +1,155 @@
+name: Docker
+
+# The image is built and pushed with each release (release.yml), which runs
+# these smoke tests before pushing. Here it is built only when a pull request
+# changes what goes into it, and on demand (Actions > Docker > Run workflow),
+# which can also push konekuto/vcam:main. Locally: scripts/preflight.sh --docker.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - docker/**
+      - scripts/entrypoint.sh
+      - scripts/make-sample-videos.sh
+      - scripts/smoke-control-container.sh
+      - scripts/smoke-render-container.sh
+      - .github/workflows/docker.yml
+  workflow_dispatch:
+    inputs:
+      push_main:
+        description: Push konekuto/vcam:main to Docker Hub after the smoke tests
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  docker-build:
+    name: Docker build (amd64 smoke-test)
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Pin today's apt snapshot
+        id: apt
+        run: echo "date=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+
+      - name: Build image (cache-only, no push)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: false
+          pull: true
+          load: true
+          tags: vcam:ci
+          build-args: |
+            APT_SNAPSHOT=${{ steps.apt.outputs.date }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke-test the image
+        run: docker run --rm vcam:ci --version
+
+      - name: Exercise authenticated orchestration in the packaged image
+        timeout-minutes: 3
+        run: docker run --rm --network none -i --entrypoint bash vcam:ci -s < scripts/smoke-control-container.sh
+
+      - name: Render a clock stream with the packaged ffmpeg
+        timeout-minutes: 3
+        run: docker run --rm --network none -i --entrypoint bash vcam:ci -s < scripts/smoke-render-container.sh
+
+      - name: Verify packaged synchronization backend
+        run: >-
+          docker run --rm --entrypoint python vcam:ci -c
+          "from vcam.synchronized import media_backend; print(media_backend().__version__)"
+
+      # Fails only on vulnerabilities that have a fixed package available, so
+      # unfixable base-image CVEs don't permanently block the pipeline.
+      - name: Scan image for fixable CRITICAL/HIGH vulnerabilities
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: vcam:ci
+          format: table
+          scanners: vuln
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+
+  # Push konekuto/vcam:main to Docker Hub, on demand only.
+  # Requires DOCKERHUB_USERNAME and DOCKERHUB_TOKEN secrets.
+  docker-push-main:
+    name: Docker push (main)
+    runs-on: ubuntu-latest
+    if: inputs.push_main && github.ref == 'refs/heads/main'
+    needs: docker-build
+    environment: dockerhub
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up QEMU (for arm64 cross-build)
+        uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # Keeps the Docker Hub repo page (short description + overview) in sync
+      # with the source, so the image is actually findable via Docker Hub /
+      # web search instead of showing a blank overview page. Uses a dedicated
+      # docker/DOCKERHUB.md rather than the full README so the two surfaces
+      # don't duplicate/diverge: GitHub stays the canonical documentation,
+      # Docker Hub gets a short "what/why/30-second run command" overview.
+      - name: Sync Docker Hub description
+        uses: peter-evans/dockerhub-description@v5
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          repository: konekuto/vcam
+          # Docker Hub caps short descriptions at 100 bytes; keep this in sync
+          # with that limit or it gets silently truncated mid-word.
+          short-description: >-
+            Virtual RTSP camera simulator: loop video files into RTSP streams for
+            testing analytics pipelines
+          readme-filepath: ./docker/DOCKERHUB.md
+
+      - name: Pin today's apt snapshot
+        id: apt
+        run: echo "date=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push konekuto/vcam:main
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          pull: true
+          tags: konekuto/vcam:main
+          build-args: |
+            APT_SNAPSHOT=${{ steps.apt.outputs.date }}
+          labels: |
+            org.opencontainers.image.title=vcam
+            org.opencontainers.image.description=Virtual RTSP camera CLI — serve looping video files as multiplexed RTSP feeds
+            org.opencontainers.image.vendor=Konekuto
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
