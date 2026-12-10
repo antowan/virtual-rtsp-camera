@@ -10,10 +10,9 @@
 #   scripts/preflight.sh --only live     one step: lint | types | tests | tests-docker | live | docker
 #   scripts/preflight.sh --python 3.11   test with another Python (default: the project's)
 #
-# Pull requests run lint and the Ubuntu tests in CI. macOS tests and the Docker
-# image are built only when a release is tagged (and on demand), so run them
-# here when a change touches macOS behaviour or the image. The summary at the
-# end is Markdown: paste it into the pull request.
+# CI runs these checks too (ci.yml, on Ubuntu and macOS); running them here
+# first finds a failure before a push does. The summary at the end is
+# Markdown: paste it into the pull request.
 set -uo pipefail
 
 cd "$(dirname "$0")/.." || exit 2
@@ -55,7 +54,7 @@ ports_free() {
     return "$busy"
 }
 
-LIVE_TESTS='control_cli_adds_camera or control_requires_confirmation or inline_control_process or api_v2_writes or shared_sensor or in_one_engine or assets_probe or shared_timeline or scene_replay or sync_transcode'
+LIVE_TESTS='control_cli_adds_camera or control_requires_confirmation or inline_control_process or api_v2_writes or shared_sensor or in_one_engine or assets_probe or shared_timeline or scene_replay or sync_transcode or encoder_auto'
 
 step() {
     case "$1" in

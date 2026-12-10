@@ -52,19 +52,14 @@ pull request.
 
 ### What CI runs, and when
 
-CI runs where a local check cannot stand in, and the expensive jobs run when
-a release needs them:
-
 | When | What runs |
 |---|---|
-| Pull request, ready for review (not a draft, not only docs) | lint, mypy, tests on Ubuntu (Python 3.11–3.15), live RTSP checks |
-| Pull request that changes the image (`Dockerfile`, `docker/`, its scripts) | Docker build, smoke tests and vulnerability scan (`docker.yml`) |
-| Tag `vX.Y.Z` (`release.yml`) | tests on Ubuntu and macOS, wheel, Docker smoke tests, multi-arch image push, GitHub Release |
-| On demand (Actions ▸ Run workflow) | CI with "Also test on macOS"; Docker, optionally pushing `konekuto/vcam:main` |
+| Pull request, ready for review (not a draft, not only docs) | lint, mypy, tests on Ubuntu (Python 3.11–3.15) and macOS (3.11, 3.12, 3.15), live RTSP checks, Docker build, smoke tests and vulnerability scan |
+| Merge to `main` | the same, then the multi-arch `konekuto/vcam:main` image push |
+| Tag `vX.Y.Z` (`release.yml`) | tests on Ubuntu and macOS, wheel, Docker smoke tests and scan, multi-arch image push, GitHub Release |
 
-A merge to `main` runs no CI: the pull request was checked, and the release
-checks again. Run `scripts/preflight.sh --docker` or start a workflow by hand
-when a change touches macOS behaviour or the image.
+CI can also be started by hand (Actions ▸ CI ▸ Run workflow). Mark a pull
+request as a draft while it is not ready: drafts run no CI.
 
 ## Pull request checklist
 

@@ -16,8 +16,7 @@ jobs:
     strategy:
       fail-fast: true
       # Oldest and newest supported Python, plus 3.12 on macOS: the Python
-      # VCam Studio freezes its engine with. This is the only automatic macOS
-      # run (ci.yml runs macOS on demand).
+      # VCam Studio freezes its engine with.
       matrix:
         os: [ubuntu-latest, macos-latest]
         python-version: ["3.11", "3.15"]
@@ -120,8 +119,8 @@ jobs:
         id: apt
         run: echo "date=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
 
-      # Pull requests build the image only when they change it (docker.yml),
-      # so the release smoke-tests it before anything is pushed.
+      # The image pushed for a release is smoke-tested and scanned first, like
+      # ci.yml's docker-build, not taken on trust from the last main build.
       - name: Build the amd64 image for the smoke tests
         uses: docker/build-push-action@v7
         with:
