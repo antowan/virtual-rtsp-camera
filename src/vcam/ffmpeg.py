@@ -38,6 +38,8 @@ def resolve_mode(camera: CameraSpec, info: MediaInfo | None) -> StreamMode:
     """
     if camera.mode is not StreamMode.AUTO:
         return camera.mode
+    if camera.is_device:
+        return StreamMode.TRANSCODE  # a device delivers raw frames
     if camera.is_live:
         return StreamMode.COPY
     if info is None or info.codec is None:
@@ -124,12 +126,17 @@ def build_publish_command(
     info: MediaInfo | None = None,
     ffmpeg: str = "ffmpeg",
     log_level: str = "warning",
+    input_args: Sequence[str] | None = None,
 ) -> list[str]:
-    """Return the full ffmpeg argv publishing *camera* to *target_url*."""
+    """Return the full ffmpeg argv publishing *camera* to *target_url*.
+
+    ``input_args`` replace the options that open the source; a device source
+    needs them, as only its backend knows how to open it.
+    """
     mode = effective_mode(camera, info)
 
     cmd: list[str] = [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", log_level]
-    cmd += _input_options(camera)
+    cmd += _input_options(camera, input_args)
     cmd += _seek_options(camera)
 
     # --- video ----------------------------------------------------------------
@@ -152,6 +159,7 @@ def build_sensor_command(
     info: MediaInfo | None = None,
     ffmpeg: str = "ffmpeg",
     log_level: str = "warning",
+    input_args: Sequence[str] | None = None,
 ) -> list[str]:
     """Return one ffmpeg argv publishing every stream of a sensor.
 
@@ -164,10 +172,12 @@ def build_sensor_command(
     """
     if len(outputs) == 1:
         camera, url = outputs[0]
-        return build_publish_command(camera, url, info=info, ffmpeg=ffmpeg, log_level=log_level)
+        return build_publish_command(
+            camera, url, info=info, ffmpeg=ffmpeg, log_level=log_level, input_args=input_args
+        )
     sensor = outputs[0][0]
     cmd: list[str] = [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", log_level]
-    cmd += _input_options(sensor)
+    cmd += _input_options(sensor, input_args)
 
     encoded = [
         index
@@ -204,8 +214,12 @@ def build_sensor_command(
     return cmd
 
 
-def _input_options(camera: CameraSpec) -> list[str]:
+def _input_options(camera: CameraSpec, input_args: Sequence[str] | None = None) -> list[str]:
     """Options that open the source; they must precede ``-i``."""
+    if input_args is not None:
+        return list(input_args)
+    if camera.is_device:
+        raise ValueError("a device source is opened with the input options of its backend")
     cmd: list[str] = []
     if camera.is_live:
         cmd += live_input_options(camera.source, camera.source_timeout)

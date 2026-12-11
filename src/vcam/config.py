@@ -302,6 +302,12 @@ def _reject_sensors(stack: CameraStack, path: Path | None) -> None:
             f"{path}: auth is not a version 1 camera setting: {protected}; "
             "use a version 2 file for per-camera credentials, or server.auth for all cameras"
         )
+    devices = [camera.name for camera in stack.cameras if camera.is_device]
+    if devices:
+        raise ConfigError(
+            f"{path}: device:// is not a version 1 source: {devices}; "
+            "use a version 2 file to publish a camera of the engine's host"
+        )
 
 
 def load_stack(path: Path, *, allow_empty: bool = False) -> CameraStack:

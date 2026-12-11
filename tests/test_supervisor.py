@@ -11,7 +11,8 @@ from pathlib import Path
 import pytest
 
 from vcam.models import AuthSpec, CameraSpec, CameraStack, StreamMode
-from vcam.supervisor import BACKOFF_MAX, ManagedProcess, Supervisor, SupervisorError
+from vcam.processes import BACKOFF_MAX
+from vcam.supervisor import ManagedProcess, Supervisor, SupervisorError
 
 
 @pytest.fixture
