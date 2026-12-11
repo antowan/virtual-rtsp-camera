@@ -716,10 +716,12 @@ Downloads or an external volume (#114).
   be asked again after each rebuild. The engine was built against a fake
   device.
 - **ONVIF against a real camera** (macOS 26.6, one camera so far). A TP-Link
-  Tapo C320WS on the same network was found by `vcam inputs scan` with the
-  default 3 s probe as well as 8 s: name and hardware `C320WS`, its address,
-  and the device service on port 2020
-  (`http://<address>:2020/onvif/device_service`), not 80. `vcam inputs
+  Tapo C320WS on the same Wi-Fi network was found by `vcam inputs scan` in
+  10 of 12 scans (6 of 7 with the default 3 s, 4 of 5 with 8 s): name and
+  hardware `C320WS`, its address, and the device service on port 2020
+  (`http://<address>:2020/onvif/device_service`), not 80. The misses look
+  like a lost UDP datagram: the scan sends one probe, where SOAP over UDP
+  repeats multicast messages (#135). `vcam inputs
   describe` on that service without credentials answered
   `onvif_unauthorized`, as the camera asks for a login for every call; Tapo
   cameras take the "Camera Account" set in the Tapo app, not the TP-Link
