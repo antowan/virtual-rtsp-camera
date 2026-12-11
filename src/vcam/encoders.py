@@ -298,6 +298,18 @@ def resolve(video: VideoSettings, *, on_clock: bool = False) -> str:
     return current().detection().auto(video.codec)
 
 
+def resolve_known(video: VideoSettings, *, on_clock: bool = False) -> str | None:
+    """As :func:`resolve`, from the kept detection only: never runs or waits for one.
+
+    For readers on the monitor thread, which a doctor's detection must not stall.
+    None when ``auto`` cannot be resolved because nothing was detected yet.
+    """
+    if video.encoder != AUTO or on_clock:
+        return resolve(video, on_clock=on_clock)
+    known = current().known()
+    return known.auto(video.codec) if known is not None else None
+
+
 def unusable(video: VideoSettings) -> bool:
     """Whether a named encoder failed its test; False when detection has not tested it."""
     if video.encoder is None or video.encoder == AUTO:

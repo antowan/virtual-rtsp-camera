@@ -799,6 +799,7 @@ class Controller:
                         ready.get(port, {}).get((runtime.generation, runtime.process.pid)),
                     ),
                     "mode": runtime.mode.value,
+                    "encoder": runtime.encoder,
                     "running": runtime.process.running,
                     "generation": runtime.generation,
                     "pid": runtime.process.pid,
