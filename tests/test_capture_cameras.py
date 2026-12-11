@@ -944,3 +944,45 @@ def test_converting_replays_over_the_memory_cap_is_refused(tmp_path: Path) -> No
         replays_to_cameras(text, tmp_path / "cameras.yaml")
     converted = replays_to_cameras(text.replace("10kB", "1MB"), tmp_path / "cameras.yaml")
     assert "big" in converted.text
+
+
+def test_the_urls_endpoint_names_the_capture_servers_address(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from vcam.config import parse_stack_text
+    from vcam.config_store import ConfigStore
+    from vcam.control import Controller
+    from vcam.control_api import create_app
+
+    monkeypatch.setenv("VCAM_STATE_DIR", str(tmp_path / "state"))
+    (tmp_path / "lobby.pcap").write_bytes(b"\0" * 100)
+    text = (
+        "version: 2\n"
+        "server: {host: 192.0.2.10}\n"
+        "control: {enabled: true, port: 0}\n"
+        "captures: {host: 192.0.2.20}\n"
+        "cameras:\n"
+        "  - id: lobby\n"
+        "    sensors: [{id: cam, source: lobby.pcap}]\n"
+        "    streams:\n"
+        "      - {name: main, sensor: cam}\n"
+        "      - {name: sub, sensor: cam, video: {resolution: 640x360}}\n"
+    )
+    config = tmp_path / "cameras.yaml"
+    document = ConfigStore(config).commit(text, expected_revision=None)
+    served = parse_stack_text(text, config, allow_empty=True)
+    runtime = Supervisor(served, None, work_dir=tmp_path / "runtime", allow_empty=True)
+    controller = Controller(
+        runtime, config, effective=lambda s: s, spec=served.control, revision=document.revision
+    )
+    auth = {"Authorization": f"Bearer {controller.token}"}
+    with TestClient(create_app(controller), base_url="http://localhost") as client:
+        links = client.get("/api/v2/urls", headers=auth).json()["urls"]
+        chosen = client.get("/api/v2/urls", params={"host": "cams.local"}, headers=auth).json()
+    assert [link["url"] for link in links] == [
+        "rtsp://192.0.2.20:8600/lobby/main",
+        "rtsp://192.0.2.10:8554/lobby/sub",
+    ]
+    assert chosen["urls"][0]["url"] == "rtsp://cams.local:8600/lobby/main"
