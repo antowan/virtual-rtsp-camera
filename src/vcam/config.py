@@ -195,6 +195,13 @@ def replays_to_cameras(
         ) from exc
     except NotServableError as exc:
         raise ConfigError(f"{where}: {exc}") from exc
+    from .reconcile import capture_memory_rejections
+
+    base = path.parent if path is not None else Path.cwd()
+    if over := capture_memory_rejections(_resolve_sources(served.model_copy(), base), set()):
+        raise ConfigError(
+            f"{where}: {over[0].reason}; raise captures.max_memory before converting its replays"
+        )
 
     host = served.display_host()
     changes: list[ReaderChange] = []
@@ -296,6 +303,8 @@ def _reject_sensors(stack: CameraStack, path: Path | None) -> None:
             f"{path}: sensor is not a version 1 camera setting: {shared}; "
             "use a version 2 file to publish several streams from one sensor"
         )
+    if stack.capture_max_memory is not None or any(r.host for r in stack.replays):
+        raise ConfigError(f"{path}: capture server settings need a version 2 file (captures:)")
     protected = [camera.name for camera in stack.cameras if camera.auth is not None]
     if protected:
         raise ConfigError(

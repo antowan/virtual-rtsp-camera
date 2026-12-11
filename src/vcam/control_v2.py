@@ -35,7 +35,7 @@ from .model_v2 import (
     migrate_v1,
 )
 from .models import CameraSpec, CameraStack, SimulationSpec, VideoSettings
-from .reconcile import CameraKey, ChangePlan, Rejection
+from .reconcile import CameraKey, ChangePlan, Rejection, capture_memory
 from .sources import (
     display_source,
     is_capture_source,
@@ -137,6 +137,8 @@ class V2Views:
     ) -> None:
         self.stack, self.target, self.snapshot = stack, target, snapshot
         self.host = host or target.display_host()
+        #: Exact streams are on the capture server, which may listen elsewhere.
+        self.capture_host = host or target.display_host(stack.captures.host)
         #: Where relative file paths are read: beside the configuration.
         self.base_dir = base_dir or Path.cwd()
         self._file_users: dict[Path, list[dict[str, str]]] | None = None
@@ -150,8 +152,8 @@ class V2Views:
     def port(self, camera: CameraV2) -> int:
         return camera.port or self.target.server.rtsp_port
 
-    def url(self, port: int, path: str) -> str:
-        return f"rtsp://{self.host}:{port}/{path}"
+    def url(self, port: int, path: str, *, exact: bool = False) -> str:
+        return f"rtsp://{self.capture_host if exact else self.host}:{port}/{path}"
 
     def v1_camera(self, camera: CameraV2, stream: StreamSpec) -> CameraSpec | None:
         return self.v1_cameras.get((self.port(camera), camera.stream_path(stream)))
@@ -165,7 +167,8 @@ class V2Views:
         asks this stream's readers for: the camera's own, else the server's.
         """
         port, path = self.stack.stream_port(camera, stream), camera.stream_path(stream)
-        host = self.target.display_host()
+        # The capture server always listens on loopback as well.
+        host = "127.0.0.1" if camera.is_exact(stream) else self.target.display_host()
         if ":" in host:
             host = f"[{host}]"
         auth = camera.auth or self.target.server.auth
@@ -219,7 +222,7 @@ class V2Views:
             "status": status,
             "effective_mode": "exact",
             "encoder": None,
-            "url": self.url(port, path),
+            "url": self.url(port, path, exact=True),
             "generation": None,
             "restarts": live.get("restarts", 0) if live else 0,
             "last_error": live.get("last_error") if live else None,
@@ -384,7 +387,9 @@ class V2Views:
                         "stream": stream.name,
                         "kind": "camera",
                         "url": self.url(
-                            self.stack.stream_port(camera, stream), camera.stream_path(stream)
+                            self.stack.stream_port(camera, stream),
+                            camera.stream_path(stream),
+                            exact=camera.is_exact(stream),
                         ),
                     }
                     for stream in camera.streams
@@ -793,8 +798,12 @@ def impact(
     ports: tuple[int, int],
     plan_id: str | None = None,
     base_revision: str | None = None,
+    target: CameraStack | None = None,
 ) -> dict[str, Any]:
     """The v2 footprint of ``plan``: what each camera, scene, server and replay does.
+
+    ``target``, the stack the engine would serve, adds the capture server's
+    memory estimate (``captures``) when the plan keeps capture cameras.
 
     Changes are scoped (capability ``scoped-apply``): a changed camera restarts
     alone, a clock with a changed member re-forms, and only server or ingest
@@ -891,6 +900,14 @@ def impact(
                 entry["reason"] = regrouped[camera_id]
                 if entry["reason"] not in reasons:
                     reasons.append(entry["reason"])
+            elif now.kind == "capture" and (before.captures.port, before.captures.host) != (
+                after.captures.port,
+                after.captures.host,
+            ):
+                # A new captures.port or captures.host restarts every program.
+                entry["reason"] = "the capture server's settings change"
+                if entry["reason"] not in reasons:
+                    reasons.append(entry["reason"])
             else:
                 # Restarted with a clock that no scene names, e.g. a scene
                 # dissolving around it; still a camera the change did not edit.
@@ -957,6 +974,30 @@ def impact(
         "replays": replays,
         "restart_required": list(plan.restart_required),
         **notes,
+        **(capture_notes(after, target) if target is not None else {}),
+    }
+
+
+def capture_notes(stack: StackV2, target: CameraStack) -> dict[str, dict[str, Any]]:
+    """The memory the capture server would hold for the captures of ``target``.
+
+    Each capture program holds its parsed capture, about six times the file's
+    size; ``captures.max_memory`` caps the total (admission refuses more).
+    """
+    estimates = capture_memory(target)
+    if not estimates:
+        return {}
+    programs = []
+    for (_, name), memory in estimates.items():
+        camera, sensor = name.split("/", 1)
+        programs.append({"camera": camera, "sensor": sensor, "memory": memory})
+    return {
+        "captures": {
+            "port": stack.captures.port,
+            "memory": sum(estimates.values()),
+            "max_memory": int(stack.captures.max_memory),
+            "programs": programs,
+        }
     }
 
 

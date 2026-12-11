@@ -45,6 +45,12 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `VCAM_DEVICE_BACKEND=test` serves a test-pattern device for machines
   without a camera. See [Device cameras](docs/device-cameras.md).
 
+- **Capture server settings `captures.host` and `captures.max_memory`.**
+  `captures.host` sets the address the capture server listens on (default
+  `server.host`); it also listens on loopback, so derived streams keep
+  working. `captures.max_memory` (default `2GB`) caps the parsed captures it
+  holds: plans report the estimate under `captures`, and admission refuses a
+  change over the cap with `capture_memory_exceeded`.
 - **`vcam config migrate --replays-to-cameras`** rewrites every `replays:`
   entry of a version 2 file as a capture camera with one exact `main` stream,
   keeping the replay's ID, and moves scene replays to the scene's cameras.

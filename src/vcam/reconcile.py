@@ -12,6 +12,8 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from pydantic import ByteSize
+
 from .errors import ProbeError, SupervisorError, VcamError
 from .mediamtx import _port_is_free
 from .models import CameraSpec, CameraStack, ReplaySpec
@@ -117,13 +119,19 @@ def file_stamp(path: Path) -> tuple[int, int, int, int]:
 
 def check_listeners(target: CameraStack, owned: set[int], control_port: int | None) -> None:
     ports = {target.effective_port(c): target.server.host for c in target.enabled_cameras}
-    ports.update({r.port: target.server.host for r in target.enabled_replays})
+    ports.update({r.port: r.host or target.server.host for r in target.enabled_replays})
     if target.ingest:
         ports[target.ingest.rtsp_port] = target.ingest.host
+    capture = {r.port for r in target.enabled_replays if r.capture}
+    for bind in {r.host for r in target.enabled_replays if r.capture and r.host}:
+        if not _port_is_free(0, host=bind):  # Binding port 0 fails for a foreign address.
+            raise SupervisorError(f"captures.host {bind} is not an address of this machine")
     for port, host in ports.items():
         # On BSD, probing a wildcard alone can miss an existing loopback bind.
         # Our local publishers must also be able to reach this listener on loopback.
-        hosts: tuple[str, ...] = (host, "127.0.0.1") if host in {"", "0.0.0.0"} else (host,)
+        wildcard = host in {"", "0.0.0.0"}
+        # The capture server also listens on loopback, for derived streams.
+        hosts: tuple[str, ...] = (host, "127.0.0.1") if wildcard or port in capture else (host,)
         if host == "::":
             hosts = (host, "::1", "127.0.0.1")
         if port == control_port or (
@@ -252,6 +260,7 @@ def preflight(
     rejections += _scene_loops(
         target, plan, admission, changed, replays, rejections, loop_of, ffmpeg
     )
+    rejections += capture_memory_rejections(target, replays)
     if rejections:
         raise AdmissionFailed(rejections)
     return admission
@@ -309,6 +318,44 @@ def _device_rejections(
         if problem is not None:
             found.append(Rejection("device_format_unsupported", problem, camera=key))
     return found
+
+
+def capture_memory(stack: CameraStack) -> dict[CameraKey, int]:
+    """Estimated bytes each enabled capture program holds in its capture server."""
+    from .replay_source import estimated_memory
+
+    return {
+        (replay.port, replay.name): estimated_memory(replay.source)
+        for replay in stack.enabled_replays
+        if replay.capture
+    }
+
+
+def capture_memory_rejections(target: CameraStack, changed: set[CameraKey]) -> list[Rejection]:
+    """Refuse a stack whose capture server would hold more than ``capture_max_memory``.
+
+    The programs the change adds or edits carry the rejection, or every program
+    on the port when none does (the cap itself was lowered, or a file grew).
+    """
+    cap = target.capture_max_memory
+    if cap is None:
+        return []
+    by_port: dict[int, dict[CameraKey, int]] = {}
+    for key, estimate in capture_memory(target).items():
+        by_port.setdefault(key[0], {})[key] = estimate
+    rejections: list[Rejection] = []
+    for programs in by_port.values():
+        total = sum(programs.values())
+        if total <= cap:
+            continue
+        size, limit = (ByteSize(n).human_readable(decimal=True) for n in (total, cap))
+        reason = (
+            f"the capture server would hold about {size} of parsed captures, "
+            f"over captures.max_memory ({limit})"
+        )
+        blamed = [key for key in programs if key in changed] or list(programs)
+        rejections += [Rejection("capture_memory_exceeded", reason, replay=key) for key in blamed]
+    return rejections
 
 
 def _scene_loops(
@@ -460,10 +507,19 @@ def scope(plan: ChangePlan, current: CameraStack, target: CameraStack) -> Change
     ]
     reformed = sorted({c.sync_group for c in touched if c.sync_group is not None})
     sensors = {c.sensor for c in touched if c.sensor is not None}
+    # A capture program that restarts takes its derived streams' upstream with it.
+    upstreams = {
+        f"rtsp://127.0.0.1:{replay.port}/{replay.internal_path}"
+        for replay in target.enabled_replays
+        if replay.internal and (replay.port, replay.name) in plan.replays_updated
+    }
     restarted = tuple(
         key
         for key, camera in after.items()
-        if key not in changed and (camera.sync_group in reformed or camera.sensor in sensors)
+        if key not in changed
+        and (
+            camera.sync_group in reformed or camera.sensor in sensors or camera.source in upstreams
+        )
     )
     replays_changed = {*plan.replays_added, *plan.replays_updated}
     replays_restarted = tuple(

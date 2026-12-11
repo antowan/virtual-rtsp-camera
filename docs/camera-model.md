@@ -1350,7 +1350,8 @@ Admission reason codes: `unreadable_source`, `video_track_count`, `not_h264`,
 `not_starting_at_zero`, `irregular_dts`, `unsupported_reordering`,
 `not_idr_start`, `open_gop`, `idr_interval_too_long`, `source_too_large`,
 `clock_too_large`, `fps_mismatch`, `frame_count_mismatch`, `source_changed`,
-`loop_period_mismatch`, `loop_too_short`, `render_failed`.
+`loop_period_mismatch`, `loop_too_short`, `render_failed`,
+`capture_memory_exceeded` (see [Capture cameras](capture-cameras.md)).
 Messages never contain credentials.
 
 ### Events

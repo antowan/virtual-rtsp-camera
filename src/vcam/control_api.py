@@ -905,7 +905,9 @@ def _v2_router(controller: Controller) -> APIRouter:
     def urls(
         host: str | None = Query(default=None, max_length=253), include_disabled: bool = False
     ) -> dict[str, Any]:
-        views = controller.v2_views(_display_host(controller.target_stack, host))[0]
+        # Without a caller's host, each URL names the address its own server listens on.
+        chosen = _display_host(controller.target_stack, host) if host is not None else None
+        views = controller.v2_views(chosen)[0]
         return {"urls": views.urls(include_disabled)}
 
     @v2.get("/config")
