@@ -4,7 +4,12 @@ Describe what this PR changes and why, for a reader who has not seen the issue.
 
 ## Linked issue
 
-Fixes #<issue-number>
+Closes #<issue-number>
+
+<!-- Required. "Closes #N" for the issue this PR finishes, "Refs #N" when it delivers only part of it (then say
+     what is left). One line per issue. Only a change with no issue at all (repository setup, a dependency bump)
+     writes "None:" and the reason. -->
+
 
 ## How to try it
 

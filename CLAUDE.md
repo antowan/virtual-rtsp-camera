@@ -30,7 +30,8 @@ change is done when:
 4. A deployment test ran: an engine started from the branch, the scenario of the change driven through the CLI or
    the control API, and its output checked (`ffprobe` of the stream, a frame grabbed with ffmpeg when the picture
    matters, the API's answers).
-5. The PR description follows `.github/pull_request_template.md`. Only then mark it ready.
+5. The PR description follows `.github/pull_request_template.md`, and its "Linked issue" names the issue it
+   delivers (`Closes #N`, or `Refs #N` for part of it), so the issue closes on merge. Only then mark it ready.
 
 CI is free here (public runners) and runs in full on every PR, macOS included. A macOS job that failed with no
 runner or no steps is a runner shortage: re-run it, do not change code for it.
