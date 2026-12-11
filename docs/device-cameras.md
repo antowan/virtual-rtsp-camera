@@ -69,7 +69,7 @@ Checked on an Apple silicon Mac with Homebrew ffmpeg 9.1:
   `avfoundation` input offers `-framerate`, `-video_size`, `-pixel_format`
   and `-video_device_index`.
 
-To settle with a spike before implementation (checks 2 and 5 are still open, #105):
+Checks run by spikes before implementation (#105; the hardware part of check 5 is still open, #125):
 
 1. **Opening the camera** through the engine, with a main and a sub stream.
    *Settled* on the MacBook Pro Camera: one ffmpeg read
@@ -81,19 +81,48 @@ To settle with a spike before implementation (checks 2 and 5 are still open, #10
    the engine, with the camera usage string and entitlement, gets the
    prompt under its own name when Homebrew's ffmpeg, started by the engine,
    opens the camera.
-   *Partly settled.* macOS asks the app responsible for the process, not
-   ffmpeg: the same command run from Terminal raised a prompt for Terminal,
-   and once allowed, ran. Run under an app that declares no camera usage,
-   it raised no prompt at all: ffmpeg printed the device's formats and then
-   waited for access forever, and ignored `SIGTERM` while waiting. So:
-   - The app that runs the engine must ask for access itself before it
-     turns devices on (see
-     [Apps that run the engine](#apps-that-run-the-engine)).
-   - The engine must stop a device ffmpeg with `SIGKILL` after a deadline,
-     in probe and at start, and report `device_unavailable`.
-   - Still to check on a signed build, which was not available for this check:
-     that the prompt names the app, and what an engine under `launchd`
-     gets.
+   *Settled* on macOS 26.6 with ffmpeg 9.1, with test apps signed ad hoc
+   with the hardened runtime (no Developer ID was available). Each app ran
+   a Python process that starts ffmpeg as the supervisor does, and ffmpeg
+   read 60 frames of the MacBook Pro Camera. The prompts and their answers
+   were read from the TCC log (`log show`, process `tccd`):
+   - **The prompt names the app.** macOS attributes ffmpeg's request to the
+     app responsible for the process tree, through the engine's Python. An
+     app with `NSCameraUsageDescription` and
+     `com.apple.security.device.camera` got the prompt under its own name
+     when only ffmpeg asked, and ffmpeg waited until it was answered, then
+     ran (first frame 4.3 s after start, including the click). When the app
+     asked first (`AVCaptureDevice.requestAccess`), the prompt also named
+     the app and ffmpeg's first frame came 0.7 s after start.
+   - **Without the entitlement**, a hardened app gets no prompt. The app
+     run had neither the entitlement nor the usage string; macOS denied the
+     request ("Prompting policy for hardened runtime … requires
+     entitlement"), but ffmpeg was not told. It waited for access until
+     killed, and ignored `SIGTERM` while waiting.
+   - **A refusal fails at once.** Once the user clicked Don't Allow, ffmpeg
+     exited in 0.13 s with code 251 and `Failed to create AV capture input
+     device: Cannot use MacBook Pro Camera`, on that run and on the next
+     one, which asked nothing.
+   - **Under `launchd`**, an engine started directly (as
+     [`vcam service install`](service.md) does) is its own responsible
+     process: the prompt asks for its interpreter (`python3.14`), and an
+     Allow grants the camera to that interpreter, for every script it runs
+     as a service. A launchd job whose program is the executable inside an
+     app that has access inherits the app's access, without a prompt.
+
+   So:
+   - The engine stops a device ffmpeg with `SIGKILL` after a deadline, in
+     probe and at start, and reports `device_unavailable`. It also
+     recognises the refusal message, which comes at once, and reports the
+     same reason without waiting for the deadline.
+   - An app that runs the engine declares the usage string and the
+     entitlement, and asks for access itself before it turns devices on
+     (see [Apps that run the engine](#apps-that-run-the-engine)): the prompt
+     then comes on the user's click instead of in the middle of a start,
+     where it would count against the deadline.
+   - A Developer ID signature should change only how macOS keys the grant
+     (team and bundle ID rather than the code hash of an ad hoc build), not
+     which app the prompt names. That was not run.
 3. **Listing a device's formats on macOS.** ffmpeg prints them only when an
    open fails on an unsupported format. Whether that needs camera access
    decides how [probe](#control-api-v2) behaves. *Settled:* it needs no
@@ -127,12 +156,19 @@ To settle with a spike before implementation (checks 2 and 5 are still open, #10
    So VideoToolbox gets `-maxrate` and `-bufsize` at 1.5x the bitrate.
 5. **v4l2** in the Docker image with a USB camera passed in, and
    `h264_nvenc` on the Linux workstation.
-   *In the image:* its ffmpeg (Debian 7.1) has the `video4linux2` input
-   and lists `h264_nvenc` and `hevc_nvenc`. Without a GPU, `h264_nvenc`
-   is listed and fails to open, as [Detection](#detection) expects. The
-   image runs as the user `vcam`, which is in no `video` group, so a
-   passed-in device needs `--group-add` with the device's group on the
-   host.
+   *Partly settled,* in the image only, built from `main` on Docker
+   Desktop (arm64):
+   - Its ffmpeg (Debian 7.1) has the `video4linux2` input and lists
+     `h264_nvenc` and `hevc_nvenc`. Without a GPU, `h264_nvenc` is listed
+     and fails to open, as [Detection](#detection) expects.
+   - The image runs as the user `vcam`, which is in no `video` group, so a
+     passed-in device needs `--group-add` with the device's group (see
+     [Docker](#docker)).
+
+   Opening a USB camera with `v4l2` in the image, and `h264_nvenc` on a host
+   with an NVIDIA GPU, are still to run on hardware (#125). Until then the
+   NVENC row of [Options per encoder](#options-per-encoder) stays
+   provisional.
 
 ## Encoders
 
@@ -289,8 +325,11 @@ The camera's streams are served on `server.host` like every stream, which is
 - **Access refused.** When the OS refuses the device, ffmpeg cannot open it,
   and the engine treats it like a missing device: `waiting-for-source`, with
   the reason `device_unavailable` and ffmpeg's message in the stream's
-  state. The engine cannot read the OS permission itself; the app that
-  runs it can (see [Apps that run the engine](#apps-that-run-the-engine)).
+  state. A refusal by the user ends ffmpeg at once (`Cannot use <device>`);
+  access that is never granted leaves ffmpeg waiting, and the engine kills
+  it after its deadline (check 2). The engine cannot read the OS permission
+  itself; the app that runs it can (see
+  [Apps that run the engine](#apps-that-run-the-engine)).
 - **Admission** refuses a `format` the device does not offer
   (`device_format_unsupported`) when the device's formats are known.
 - **Test backend.** With `VCAM_DEVICE_BACKEND=test` the engine lists one
@@ -369,13 +408,20 @@ a frozen engine, owns the camera permission (check 2):
 - **Permission.** macOS asks the app responsible for the engine's process,
   not ffmpeg. The app declares `NSCameraUsageDescription` in its
   `Info.plist` and is signed with `com.apple.security.device.camera`.
+  Under the hardened runtime, an app without the entitlement gets no
+  prompt and ffmpeg waits forever; the engine reports `device_unavailable`
+  after its deadline.
 - **Asking.** The app asks for camera access itself, on the user's click,
   before it turns `devices.enabled` on, and can open System Settings on the
-  camera privacy pane when access is denied. Without that, ffmpeg waits for
-  access forever, and the engine reports `device_unavailable` after its
-  deadline.
+  camera privacy pane when access is denied. If it does not, the prompt
+  still names the app, but comes when ffmpeg first opens the camera, and
+  the time the user takes counts against the engine's deadline.
 - **ffmpeg.** The ffmpeg the engine starts runs with the app's camera
-  access.
+  access. After a refusal, it fails at once.
+- **Running as a service.** A launchd job whose program is inside the app
+  (for example a frozen engine in the app's bundle) has the app's camera
+  access. A launchd job that starts the engine from a Python outside the
+  app does not: macOS asks for that Python instead.
 - **Tests.** CI runners have no camera. An app's tests use the engine's
   test backend (`VCAM_DEVICE_BACKEND=test`).
 
@@ -384,8 +430,12 @@ a frozen engine, owns the camera permission (check 2):
 On Linux, pass the device and its group, and turn devices on:
 
 ```bash
-docker run --device /dev/video0 --group-add video … vcam
+docker run --device /dev/video0 --group-add "$(stat -c %g /dev/video0)" … vcam
 ```
+
+The image runs as the user `vcam`. `--group-add video` names the `video`
+group of the image, which matches the host only when both use the same
+group ID; the host's group ID always does.
 
 Docker Desktop on macOS and Windows cannot pass a camera into a container.
 On a Mac, device cameras need the engine running natively: in an app that
@@ -412,8 +462,11 @@ bundles it, or with `vcam run`.
   input and the encoders depend on the installed build. Detection reports
   what that build can do.
 - **macOS services.** An engine started by `launchd`
-  ([service](service.md)) has no app to show the OS prompt for. Whether it
-  can be granted camera access is not checked.
+  ([service](service.md)) makes macOS ask for camera access in the name of
+  its Python interpreter, and an Allow applies to everything that
+  interpreter runs as a service. Prefer running device cameras in an app
+  that holds the permission, or with `vcam run` from a terminal that has
+  it.
 
 ## Testing
 
