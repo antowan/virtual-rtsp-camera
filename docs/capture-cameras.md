@@ -269,7 +269,7 @@ Capability `capture-cameras`. Engines without it keep the 0.8.0 behaviour: a
   removed, and a change of `captures.port` or `captures.host` as a restart
   of every capture camera. A stream changing between exact and derived is an
   `update` with a `restart`, and the plan says why. While the stack has
-  capture cameras, `captures` gives the memory the capture server would hold,
+  enabled capture cameras, `captures` gives the memory the capture server would hold,
   in bytes:
 
   ```json
