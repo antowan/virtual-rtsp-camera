@@ -392,13 +392,14 @@ replays:
 | Field | Default | Notes |
 | --- | --- | --- |
 | `id` | required | Unique within the camera |
-| `source` | required on create | File path (relative to the config), `rtsp://` / `udp://` URL, or `input://<id>` for a [saved input](#input); see [keeping a stored source](#relay) |
+| `source` | required on create | File path (relative to the config), `rtsp://` / `udp://` URL, `input://<id>` for a [saved input](#input), or `device://<id>` for a camera of the engine's host ([Device cameras](device-cameras.md)); see [keeping a stored source](#relay) |
 | `loop` | `true` | Files only |
 | `realtime` | `true` | Pace files at their native rate; files only |
 | `start_offset` | `0` | Seconds; files only, not on a clock |
 | `source_timeout` | `5` | Live read timeout in seconds |
 | `simulation` | `normal` | v1 [simulation modes](simulation-modes.md), applied to every stream of the sensor |
 | `sdp`, `speed` | none, `1` | Capture sensors only; see [Capture cameras](capture-cameras.md) |
+| `format` | chosen by the engine | Device sensors only: `{resolution, fps, pixel_format}`; see [Device cameras](device-cameras.md#sensor-fields) |
 
 ### Stream
 
@@ -516,6 +517,7 @@ engine without the field serves v1 only.
 | `POST /inputs/scan` | ONVIF devices on the network or at an address (capability `onvif-discovery`; see [ONVIF discovery](#onvif-discovery)) |
 | `POST /inputs/describe` | A device's identity, stream URLs and a draft input (capability `onvif-discovery`) |
 | `GET /encoders` | The encoders the engine's ffmpeg can use, and what `encoder: auto` picks (capability `encoders`; see [Encoders](#encoders)) |
+| `GET /devices`, `POST /devices/probe` | The cameras of the engine's host, and the formats one offers (capability `device-cameras`; see [Device cameras](device-cameras.md#control-api-v2)) |
 
 ### Compatibility
 
@@ -1173,20 +1175,24 @@ keep.
     "streams": [
       {"name": "main", "status": "running", "effective_mode": "copy",
        "encoder": null, "url": "rtsp://host:8554/gate/main", "generation": 3,
-       "restarts": 0, "last_error": null}
+       "restarts": 0, "last_error": null, "reason": null}
     ]
   }
 }
 ```
 
 `scene`, `clock` (`none`, `camera` or `scene`; always `none` with
-`sync_sensors: false`), `kind` (`file`, `capture`, `rtsp` or `udp`),
+`sync_sensors: false`), `kind` (`file`, `capture`, `rtsp`, `udp` or `device`),
 `credentials` and `state` are read-only, as are a sensor's `input`, present
 when its source is a [saved input](#saved-inputs), and a stream's `port` and
 `exact`. Scene membership is edited
 through `/scenes`. A stream's `encoder` in `state` is the encoder its running
 publisher uses, with `auto` resolved, and `null` when it copies its source
-(capability `encoders`).
+(capability `encoders`). A stream's `reason` says why it waits for its
+source: `device_unavailable` for a [device camera](device-cameras.md) whose
+device is not attached, refused access or delivered no frame in time, with
+ffmpeg's last lines in `last_error`; otherwise `null`. A device sensor also
+carries a read-only `device: {name, present}`.
 
 Stream `status` is `starting`, `running`, `restarting`, `stopped`, `suspended`,
 `waiting-for-source`, `failed` or `unknown`. Only a `running` stream can be
@@ -1421,11 +1427,10 @@ feature is in parentheses.
   sensor source next to files and live URLs, with an exact stream on a shared
   capture port and derived streams on the camera's port.
 - **Device cameras and encoder detection** (`device-cameras`, `encoders`),
-  described in [Device cameras](device-cameras.md) for a release after
-  0.10.0: the engine detects the encoders its ffmpeg can use, hardware ones
-  included (`encoders`, implemented; see [Encoders](#encoders)), and a camera
-  attached to the engine's host becomes a sensor source (`device-cameras`,
-  proposed).
+  described in [Device cameras](device-cameras.md), in 0.11.0: the engine
+  detects the encoders its ffmpeg can use, hardware ones included
+  (`encoders`; see [Encoders](#encoders)), and a camera attached to the
+  engine's host becomes a sensor source (`device-cameras`).
 - **Destinations** (`destinations`), proposed in
   [Destinations](proposals/destinations.md): the engine sends a stream to a service
   outside it, such as a YouTube live stream or an RTMP server, started and

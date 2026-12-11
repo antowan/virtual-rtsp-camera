@@ -422,6 +422,32 @@ segment: in a Docker bridge network it finds nothing, so use
 profile as the input's URL and the others as renditions named after their
 profiles. See [ONVIF discovery](camera-model.md#onvif-discovery).
 
+### Device cameras
+
+A camera can publish a camera attached to the engine's host, such as a Mac's
+built-in camera or a USB camera on Linux. Devices are off until the file
+turns them on:
+
+```yaml
+version: 2
+devices: {enabled: true}
+cameras:
+  - id: desk
+    sensors: [{id: cam, source: device://default}]
+    streams:
+      - {name: main, sensor: cam}
+      - {name: sub, sensor: cam, video: {resolution: 640x360}}
+```
+
+```bash
+uv run vcam devices                                  # the host's cameras and their device:// IDs
+uv run vcam camera add device://default --name desk  # on a running engine
+```
+
+Device streams are always encoded, with `encoder: auto` unless they name an
+encoder. On macOS the app or terminal that runs the engine needs camera
+access. See [Device cameras](device-cameras.md).
+
 ## Server binary
 
 Resolution order: `--mediamtx-binary` → `$VCAM_MEDIAMTX_BIN` → `mediamtx` on `PATH` →

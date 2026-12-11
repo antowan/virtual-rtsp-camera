@@ -29,6 +29,22 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Device cameras** (capability `device-cameras`): a sensor can read a
+  camera of the engine's host as `source: device://<id>` (`kind: device`),
+  opened with `avfoundation` on macOS and `v4l2` on Linux through the shared
+  sensor pipeline, so one ffmpeg reads the device for a main and a sub
+  stream. Devices are off until `devices: {enabled: true}`. `GET /devices`
+  lists the host's cameras without turning one on, `POST /devices/probe`
+  lists a device's formats, and a sensor's `format` picks one. Device
+  streams are always encoded, with `encoder: auto`, a keyframe every 2 s and
+  a bitrate that follows their height. A device that delivers no frame
+  within `source_timeout` (on macOS, an app without camera access) is killed
+  and its streams wait with the new stream state `reason:
+  device_unavailable`, as for a device that is not attached or refused.
+  Python client `devices()` and `probe_device()`, and `vcam devices`.
+  `VCAM_DEVICE_BACKEND=test` serves a test-pattern device for machines
+  without a camera. See [Device cameras](docs/device-cameras.md).
+
 - **`vcam config migrate --replays-to-cameras`** rewrites every `replays:`
   entry of a version 2 file as a capture camera with one exact `main` stream,
   keeping the replay's ID, and moves scene replays to the scene's cameras.

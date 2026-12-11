@@ -1,8 +1,8 @@
 # Device cameras and encoder detection (camera model v2)
 
-> **Status: partly implemented.** Encoder detection (`encoders`) is
-> implemented, as [Encoders](camera-model.md#encoders) describes; device
-> cameras (`device-cameras`) are proposed (#106). It adds to the
+> **Status: implemented.** Encoder detection (`encoders`) and device
+> cameras (`device-cameras`) are both implemented. The `v4l2` backend and
+> `h264_nvenc` still await a run on Linux hardware (#125). It adds to the
 > [camera model v2](camera-model.md) under two new capabilities, `encoders`
 > and `device-cameras`, following its
 > [compatibility rules](camera-model.md#compatibility): a new `kind` value,
@@ -254,6 +254,7 @@ scheme.
   Linux), otherwise a slug of its name, such as `macbook-pro-camera`.
 - A hand-written slug is accepted when it matches exactly one device.
 - `device://default` is the first camera the host lists.
+- A malformed ID is refused with the source (`validation_failed`).
 - The engine resolves the ID to the host's current device index or path
   each time it starts the sensor, so replugging a camera does not break the
   configuration.
@@ -265,19 +266,24 @@ Device sensors keep the common fields `id`, `source`, `source_timeout` and
 
 | Field | Default | Notes |
 | --- | --- | --- |
-| `format` | chosen by the engine | `{resolution, fps, pixel_format}`, each optional; must be a format the device offers |
+| `format` | chosen by the engine | `{resolution, fps, pixel_format}`, each optional; must be a format the device offers. `pixel_format` is passed to `avfoundation` as `-pixel_format` and to `v4l2` as `-input_format` (`mjpeg` included) |
+| `source_timeout` | `5` | Seconds the device has to deliver its first frame (see [Access refused](#engine)) |
 
 Without `format`, the engine picks the device's largest format up to
-1920x1080 at the rate closest to 30 fps. `loop`, `realtime` and
-`start_offset` are refused, as for live URLs.
+1920x1080 at the rate closest to 30 fps that the size allows; without a
+rate, the closest to 30 fps. `loop: false`, `realtime: false` and
+`start_offset` are refused (the defaults are accepted, so a client can send
+back what it read).
 
 ### Stream rules
 
 - **Always encoded.** `mode: auto` resolves to `transcode`, and `mode: copy`
   is refused with `validation_failed`.
-- **Defaults.** A stream without `video` settings is encoded at the sensor's
-  format, with `encoder: auto`, a keyframe every 2 s, and a bitrate of 4M at
-  1080p, 2M at 720p and 800k below.
+- **Defaults.** A stream is encoded at the sensor's format unless it sets its
+  own `resolution` or `fps`, with `encoder: auto` unless it names one, a
+  keyframe every 2 s unless it sets `gop`, and, unless it sets `bitrate`, 4M
+  from 1080 lines, 2M from 720 lines and 800k below. The format is known
+  when the sensor starts, so these defaults are filled in then.
 - **No rendition source and no audio.** A stream of a device sensor cannot
   set `source` or `audio`.
 - **Effects** apply as on a relay, to every stream of the sensor.
@@ -288,7 +294,9 @@ Without `format`, the engine picks the device's largest format up to
   sensors, or device and URL sensors together, and cannot join a scene.
 - **One sensor per device.** Two sensors of the engine cannot name the same
   device (`device_in_use`). On Linux a device has one reader; one rule for
-  every platform keeps a configuration portable.
+  every platform keeps a configuration portable. Validation compares the
+  sources as written; admission resolves them, so `device://default` and the
+  ID of the first camera count as the same device.
 
 ### Privacy
 
@@ -312,9 +320,14 @@ The camera's streams are served on `server.host` like every stream, which is
 
 - **Backends** (`devices.py`): `avfoundation` and `v4l2`, each with three
   functions: list the devices, probe one, and build ffmpeg's input options.
-  The macOS backend keeps video devices and drops screens. The Linux backend
-  keeps capture-capable nodes only; a UVC camera also exposes a metadata
-  node.
+  The macOS backend keeps video devices and drops screens and microphones.
+  The Linux backend keeps capture-capable nodes only (asked with
+  `VIDIOC_QUERYCAP`, which starts no stream); a UVC camera also exposes a
+  metadata node. A listing is kept for 2 s, a probe until the device is
+  unplugged.
+- **Publisher** (`processes.py`): a device sensor's ffmpeg is started by a
+  `DevicePublisher`, which resolves the device on its own thread before each
+  start, as a live publisher probes its URL.
 - **Start.** The supervisor resolves the ID, then starts the sensor's
   ffmpeg with the device's index or path, `format` as input options, and the
   shared sensor pipeline after it.
@@ -325,14 +338,20 @@ The camera's streams are served on `server.host` like every stream, which is
   `waiting-for-source`.
 - **Access refused.** When the OS refuses the device, ffmpeg cannot open it,
   and the engine treats it like a missing device: `waiting-for-source`, with
-  the reason `device_unavailable` and ffmpeg's message in the stream's
-  state. A refusal by the user ends ffmpeg at once (`Cannot use <device>`);
-  access that is never granted leaves ffmpeg waiting, and the engine kills
-  it after its deadline (check 2). The engine cannot read the OS permission
+  the reason `device_unavailable` and ffmpeg's last lines in the stream's
+  `last_error`. A refusal by the user ends ffmpeg at once (`Cannot use
+  <device>`); access that is never granted leaves ffmpeg waiting, and the
+  engine kills it with `SIGKILL` when the device has delivered no frame
+  within the sensor's `source_timeout` (check 2). The first frame is seen
+  when the stream's path is ready on its server, which takes a decoded and
+  encoded frame. These retries use the outage backoff (1 s to 30 s) and
+  spend no `--max-restarts` budget. The engine cannot read the OS permission
   itself; the app that runs it can (see
   [Apps that run the engine](#apps-that-run-the-engine)).
-- **Admission** refuses a `format` the device does not offer
-  (`device_format_unsupported`) when the device's formats are known.
+- **Admission** probes an attached device whose sensor sets a `format`, and
+  refuses one the device does not offer (`device_format_unsupported`). It
+  refuses a slug that several devices share (`device_not_found`) and a
+  device two sensors resolve to (`device_in_use`).
 - **Test backend.** With `VCAM_DEVICE_BACKEND=test` the engine lists one
   device, `test-pattern`, read from ffmpeg's `testsrc2`. It delivers raw
   frames like a device, so the whole path runs on machines without a camera.
@@ -353,31 +372,55 @@ input for the host's platform, whether or not `devices.enabled` is on:
   `{id, name, source, present, in_use_by}`, where `source` is the value to
   put in a sensor. `in_use_by` is a list of `{camera, sensor}`, as for the
   feeds and inputs of the [input catalog](input-catalog.md). A device has
-  at most one entry, because one sensor can use it.
-- `POST /devices/probe` with `{"source": "device://…"}` returns the device's
-  formats as `[{resolution, fps, pixel_formats}]`. It may open the device
-  for a moment, so the camera indicator can blink. Results are kept until
-  the device is unplugged.
+  at most one entry, because one sensor can use it. A device a sensor names
+  that is not attached is listed too, with `present: false` and `name:
+  null`. Listing turns no camera on. While `enabled` is `false`, `devices`
+  is empty. An engine without the capability answers
+  `501 capability_unavailable`.
+
+  ```json
+  {"enabled": true, "backend": "avfoundation", "devices": [
+    {"id": "6C707041-05AC-0011-0008-000000000001", "name": "MacBook Pro Camera",
+     "source": "device://6C707041-05AC-0011-0008-000000000001", "present": true,
+     "in_use_by": [{"camera": "desk", "sensor": "cam"}]}]}
+  ```
+- `POST /devices/probe` with `{"source": "device://…"}` returns
+  `{source, name, formats}`, each format
+  `{resolution, min_fps, max_fps, pixel_formats}`. On macOS the probe asks
+  for an unsupported size, so it needs no camera access and turns no camera
+  on; it gives the frame-rate range and no pixel formats (`null`). On Linux
+  `-list_formats all` gives the pixel formats of each size and no rates.
+  Results are kept until the device is unplugged. While devices are off it
+  answers `409 devices_disabled`; a device that is not attached, a malformed
+  ID or an ambiguous slug is `404 device_not_found`.
 - **Sensors.** `kind` gains the value `device`, read-only and derived from
   `source`. Device sensors carry `format` and a read-only
-  `device: {name, present}`.
-- **Validation codes:** `devices_disabled`, `device_in_use`,
-  `device_not_found` for a slug that matches several devices or a malformed
-  ID. **Admission reason code:** `device_format_unsupported`.
-- **Plans** show what `auto` resolves to for each stream that sets it
-  (device streams default to it), and warn when a device is not attached.
+  `device: {name, present}`, from a listing at most 2 s old.
+- **Streams.** Stream state gains `reason`, `device_unavailable` while a
+  device stream waits for its device, else `null`.
+- **Validation codes:** `devices_disabled`, `device_in_use` (the same source
+  written twice). **Admission reason codes:** `device_in_use` (two sources
+  that resolve to one device), `device_not_found` (a slug several devices
+  share), `device_format_unsupported`.
+- **Plans** show what `auto` resolves to for each stream that sets it,
+  device streams included, which default to it, and warn with
+  `device_not_attached` when an enabled device sensor's device is not
+  attached.
 
-Engines without `device-cameras` refuse a `device://` source as an invalid
-source, as 0.8.0 does.
+Engines older than 0.11.0 refuse a `device://` source as an invalid source.
+An engine on a platform with no device input (neither macOS nor Linux, or
+an ffmpeg without the input) does not list `device-cameras`; it still
+accepts the source, and the streams wait with `device_unavailable`.
 
 ## Python client and CLI
 
 - **Client.** `devices()`, `probe_device(source)` and `encoders()`. A device
   camera is created with `create_camera()`.
 - **CLI.** `vcam devices` lists the host's devices and whether they are
-  enabled. `vcam camera add device://…` creates a device camera and says how
-  to turn `devices.enabled` on when it is off. `vcam doctor` lists the
-  encoders and which one `auto` picks.
+  enabled. `vcam camera add device://default --name desk` creates a device
+  camera (one sensor `cam`, one stream `main`) and, when devices are off,
+  says how to turn them on. `vcam doctor` lists the encoders and which one
+  `auto` picks.
 
 ## Clients
 
@@ -477,10 +520,11 @@ bundles it, or with `vcam run`.
   device lists of both backends, with screens and metadata nodes dropped.
   `auto` resolution per codec, on and off a clock. The ffmpeg command for
   one and for several streams.
-- **Live.** The test backend with a main and a sub stream: both decode at
-  their sizes. Detection on the host. `auto` on a file camera's transcoded
-  stream. An unplugged device (the test backend removed) goes to
-  `waiting-for-source` and comes back.
+- **Live** (`VCAM_LIVE_TESTS=1`). The test backend with a main and a sub
+  stream: both decode at their sizes. Detection on the host. `auto` on a
+  file camera's transcoded stream. An unplugged device (the test backend's
+  device removed and its ffmpeg killed) goes to `waiting-for-source` with
+  `device_unavailable`, and comes back.
 - **Hardware, opt-in.** A real camera on macOS and on Linux, through the
   same checks.
 
