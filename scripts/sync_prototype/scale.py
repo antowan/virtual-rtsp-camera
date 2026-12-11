@@ -72,11 +72,23 @@ def read_marker(frame: Any) -> int:
     return value
 
 
+def bitrate(height: int) -> int:
+    return BITRATES.get(height, 5_000_000)
+
+
+def clip_path(cache: Path, width: int, height: int) -> Path:
+    """The cached clip of this size; its name holds every encoding parameter."""
+    name = f"marker-{width}x{height}-{RATE}fps-{FRAMES}f-gop{GOP}-{bitrate(height)}bps.mp4"
+    return cache / name
+
+
 def make_clip(path: Path, width: int, height: int) -> None:
+    """Encode the marker clip to ``path``, in place only once its markers read back."""
     import av
 
-    rate = BITRATES.get(height, 5_000_000)
-    with av.open(str(path), "w") as output:
+    rate = bitrate(height)
+    partial = path.with_name(f".{path.name}.{os.getpid()}.mp4")
+    with av.open(str(partial), "w") as output:
         stream = output.add_stream("libx264", rate=RATE)
         stream.width, stream.height, stream.pix_fmt = width, height, "yuv420p"
         stream.options = {
@@ -93,17 +105,19 @@ def make_clip(path: Path, width: int, height: int) -> None:
                 output.mux(packet)
         for packet in stream.encode():
             output.mux(packet)
-    with av.open(str(path)) as source:
+    with av.open(str(partial)) as source:
         markers = [read_marker(frame) for frame in source.decode(video=0)]
     if markers != list(range(FRAMES)):
+        partial.unlink()
         raise ValueError(f"{path}: the markers do not read back")
+    os.replace(partial, path)
 
 
 def _reader(url: str, stop: Any, out: Any, name: str) -> None:
     import av
 
     samples: list[tuple[int, float, int]] = []
-    error = None
+    error, unreadable = None, 0
     try:
         with av.open(
             url,
@@ -114,14 +128,16 @@ def _reader(url: str, stop: Any, out: Any, name: str) -> None:
                 arrival = time.monotonic_ns()
                 if stop.is_set():
                     break
-                if frame.pts is not None:
-                    samples.append(
-                        (read_marker(frame), float(frame.pts * frame.time_base), arrival)
-                    )
+                if frame.pts is None:
+                    continue
+                try:
+                    samples.append((read_marker(frame), float(frame.time or 0.0), arrival))
+                except ValueError:
+                    unreadable += 1  # A concealed picture: count it and go on.
     except Exception as exc:  # reported, not raised: the run goes on
         if not stop.is_set():
             error = f"{type(exc).__name__}: {exc}"
-    out.put((name, samples, error))
+    out.put((name, samples, error, unreadable))
 
 
 def _spin(stop: Any) -> None:
@@ -136,20 +152,28 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def _frames(samples: list[tuple[int, float, int]], epoch: int, lead: int) -> dict[int, int]:
-    """Scene frame -> decode time, the loop chosen from the scene clock."""
+def scene_frames(
+    samples: list[tuple[int, float, int]], epoch: int, lead: int
+) -> tuple[dict[int, int], int]:
+    """Scene frame -> decode time, the loop chosen from the scene clock.
+
+    Also the number of samples whose marker disagrees with their timestamp,
+    which are left out.
+    """
     first_marker, first_pts, first_arrival = samples[0]
     origin = (
         first_marker
         + round(((first_arrival - epoch) / 1e9 * RATE - lead - first_marker) / FRAMES) * FRAMES
     )
     frames: dict[int, int] = {}
+    mismatched = 0
     for marker, pts, arrival in samples:
         frame = origin + round((pts - first_pts) * RATE)
         if frame % FRAMES != marker:
-            raise ValueError(f"marker {marker} at scene frame {frame}")
+            mismatched += 1
+            continue
         frames.setdefault(frame, arrival)
-    return frames
+    return frames, mismatched
 
 
 def _percentiles(values: list[float]) -> dict[str, float | int]:
@@ -171,7 +195,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     width, height = (int(v) for v in args.size.split("x"))
     cache = Path(args.cache).expanduser()
     cache.mkdir(parents=True, exist_ok=True)
-    clip = cache / f"marker-{width}x{height}.mp4"
+    clip = clip_path(cache, width, height)
     if not clip.exists():
         make_clip(clip, width, height)
     work = Path(tempfile.mkdtemp(prefix="vcam-scale-"))
@@ -204,6 +228,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 raise RuntimeError((work / "run.log").read_text()[-2000:])
             time.sleep(0.05)
         while not json.loads(health.read_text()).get("sync_groups", [{}])[0].get("epoch_ns"):
+            if engine.poll() is not None or time.monotonic() > deadline:
+                raise RuntimeError((work / "run.log").read_text()[-2000:])
             time.sleep(0.05)
         twins = [f"{c.name}-again" for c in (cameras if args.twins else cameras[:1])]
         names = [*(c.name for c in cameras), *twins]
@@ -225,8 +251,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         results = {}
         for _ in readers:
             try:
-                name, samples, error = out.get(timeout=30)
-                results[name] = (samples, error)
+                name, samples, error, unreadable = out.get(timeout=30)
+                results[name] = (samples, error, unreadable)
             except Exception:
                 break
         for process in [*readers, *spinners]:
@@ -239,12 +265,21 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         except subprocess.TimeoutExpired:
             engine.kill()
         log.close()
+        shutil.rmtree(work, ignore_errors=True)
 
     group = snapshot["sync_groups"][0]
     epoch, lead = group["epoch_ns"], group["lead_frames"]
-    errors = {name: error for name, (_, error) in results.items() if error}
-    frames = {
-        name: _frames(samples, epoch, lead) for name, (samples, _) in results.items() if samples
+    errors = {name: error for name, (_, error, _) in results.items() if error}
+    analysed = {
+        name: scene_frames(samples, epoch, lead)
+        for name, (samples, _, _) in results.items()
+        if samples
+    }
+    frames = {name: found for name, (found, _) in analysed.items()}
+    skipped = {
+        name: {"unreadable": results[name][2], "mismatched": analysed.get(name, ({}, 0))[1]}
+        for name in results
+        if results[name][2] or analysed.get(name, ({}, 0))[1]
     }
     members = [c.name for c in cameras]
     common = sorted(set.intersection(*(set(frames.get(m, {})) for m in members)))
@@ -285,7 +320,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "cameras": args.cameras,
         "load": args.load,
         "seconds": args.seconds,
-        "bitrate": BITRATES.get(height),
+        "bitrate": bitrate(height),
         "clip_bytes": clip.stat().st_size,
         "load_average": round(max(loads, default=0.0), 2),
         "frames_compared": len(common),
@@ -299,6 +334,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             if m.get("sync_group") == "scene"
         ],
         "errors": errors,
+        "skipped_samples": skipped,
     }
 
 

@@ -249,8 +249,9 @@ number of cores kept busy by spinning processes.
 | 3840x2160 | 16 | 18 | 8.16 | 16.12 | 20.64 | 44.34 | 7.69 |
 
 The table shows 11 of the 24 runs. The others fall between their neighbours.
-Lateness, a frame's decode time after its deadline on the scene clock, has a
-p50 of 35 to 49 ms: about one frame of lead plus decoding.
+Lateness, a frame's decode time after its deadline on the scene clock (the
+lead already counted), has a p50 of 35 to 49 ms: about one frame period plus
+transport and decoding. Where that frame period comes from was not traced.
 
 - **The p99 stays within half a frame (16.7 ms) up to 1080p with 16 cameras,
   and 4K with 8.** At 4K with 16 cameras the p99 is 21 ms, and the floor
