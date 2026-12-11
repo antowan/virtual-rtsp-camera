@@ -44,7 +44,7 @@ Implemented:
   [ONVIF discovery](camera-model.md#onvif-discovery); `scan_inputs()` and
   `describe_input()` in the Python client; and `vcam inputs scan` and
   `describe`. It is tested against a fake device on loopback; the spike
-  against real cameras is not finished (see [Order of work](#order-of-work)).
+  against real cameras is not finished (#113).
   The points that differ from the first proposal are marked below.
 - **`file-inputs`.** An entry of the `inputs` section with a `path` in
   place of a `url`, for a video file or a capture, and the read-only
@@ -60,10 +60,10 @@ Implemented:
 
 Not implemented yet:
 
-- **Local devices** (step 5). Encoder detection (`encoders`) is merged for
-  the release after 0.10.0; device cameras (`device-cameras`) are proposed.
-- **The hardware check of step 4**: the scan and the lookup against real
-  cameras of two vendors.
+- **Local devices**: device cameras (`device-cameras`, #106). Encoder
+  detection (`encoders`) is implemented.
+- **The hardware check**: the scan and the lookup against real cameras of
+  two vendors (#113).
 
 Clients follow each engine release. This document describes what they
 get from the API ([Clients](#clients)), not how they show it.
@@ -88,7 +88,7 @@ list them in one place and offer them as sources in a camera editor.
 Out of scope:
 
 - Uploading files through the API. It stays an
-  [open question](camera-model.md#open-questions) of the model.
+  open question of the model (#121).
 - ONVIF device emulation, where vcam answers as an ONVIF camera. That is the
   opposite direction (see [Alternatives considered](#alternatives-considered)).
 - PTZ, events and audio of discovered cameras. Discovery reads stream URLs
@@ -236,8 +236,7 @@ camera sensor source      rtsp://127.0.0.1:8654/sim/<camera-id>             rela
   `waiting-for-source` and connects when the simulator starts, as a relay
   does today.
 - **Turning the ingest on** is a configuration change (`ingest: {}`). Today
-  it restarts every camera, and the plan says so
-  (see [Open questions](#open-questions)).
+  it restarts every camera, and the plan says so.
   - *As implemented:* `PUT /ingest` makes that change, and `DELETE /ingest`
     undoes it. The first proposal had no write: a client would send a whole
     configuration document. It cannot, because the document it reads has
@@ -400,7 +399,7 @@ way from a typed URL.
 - **Saved inputs.** `{"input": "north-gate"}` describes a saved input's
   device with its stored credentials, and the draft then carries the
   input's `id`, ready for a `PATCH`. This is the start of refreshing an
-  input by `uuid` (see [Open questions](#open-questions)).
+  input by `uuid`.
 - **Calls.** GetServices finds the media services, with GetCapabilities
   for devices without it. Media2 is used alone when it answers, the Media
   service otherwise, so no profile is listed twice. `device` also gives
@@ -698,47 +697,25 @@ do itself.
 - **Hardware.** The same scan and lookup against real cameras of at least
   two vendors, once, before release.
 
-## Order of work
+## Findings
 
-By readiness. Steps 1 to 3 are small engine additions, and steps 4 and 5
-each start with a spike. Clients follow each step once its engine release
-is out.
+What was checked while building the catalog. Open checks are issues: the
+scan and the lookup against two real cameras (#113), and whether macOS asks
+for access when the engine lists a media root under Documents, Desktop,
+Downloads or an external volume (#114).
 
-1. **Video files.** `asset-roots`. *Done in 0.10.0.*
-2. **Captures.** Release 0.9.0, which holds the engine part of
-   [capture cameras](capture-cameras.md). *Done in 0.9.0.*
-3. **Simulator feeds.** `ingest-feeds`. *Done in 0.10.0.*
-4. **Network cameras.** `network-inputs`: saved inputs first, which need no
-   network code, then scan and lookup (`onvif-discovery`). *Done in 0.10.0,
-   except the hardware check below.*
-5. **Local devices.** The device cameras proposal: encoder detection, then
-   devices. *Encoder detection is merged for the release after 0.10.0;
-   devices are proposed.*
-6. **One list, with pictures.** `file-inputs`, then `input-previews`.
-   *Done for the release after 0.10.0.*
-
-To settle before the step it blocks:
-
-- **Step 1.** Whether macOS asks for access when the engine lists a root
-  under Documents, Desktop, Downloads or an external volume.
-- **Step 3.** That the simulator publishes to the ingest and writes the
-  manifest as described, and whether it needs another protocol. *Settled:*
-  it publishes H.264 over RTSP/TCP to
+- **Simulator feeds.** The simulator publishes H.264 over RTSP/TCP to
   `sim/<camera-id>` as user `sim`, only when it is given a stream URL, and
   writes `sim-streams.json` with schema `eais-sim-streams/1` and an
   `ingest_url` without credentials. It needs no other protocol today. A
   camera started after the manifest was written may be missing from it;
   `GET /ingest` lists it once it publishes.
-- **Step 4.** A spike of the scan and the lookup against two real cameras,
-  and the local network prompt of macOS for an engine run by a signed app,
-  including for the relays that exist today. *Partly settled:* one probe on
-  a network without ONVIF cameras found none, and a Windows PC answered it
-  (hence the filter above). A signed app that runs the engine raised the
-  local network prompt in its own name when it scanned, and once allowed,
-  the scan ran; an ad-hoc signed build may be asked again after each
-  rebuild. The lookup against two vendors is still to run. The engine was
-  built against a fake device meanwhile.
-- **Step 5.** The five checks listed in the device cameras proposal.
+- **ONVIF discovery.** One probe on a network without ONVIF cameras found
+  none, and a Windows PC answered it (hence the filter above). A signed app
+  that runs the engine raised the macOS local network prompt in its own name
+  when it scanned, and once allowed, the scan ran; an ad-hoc signed build may
+  be asked again after each rebuild. The engine was built against a fake
+  device.
 
 ## Alternatives considered
 
@@ -762,23 +739,3 @@ To settle before the step it blocks:
   device emulation makes vcam answer as an ONVIF device,
   through a separate sidecar. It serves the calls this proposal makes, so
   it is a good test peer once it exists, but the two share no code.
-
-## Open questions
-
-- **Scoping the ingest.** Adding or removing `ingest` restarts the whole
-  engine today (`reconcile.py`). Starting and stopping only the ingest
-  server would let a client turn it on without interrupting cameras.
-- **Other ingest protocols.** The ingest accepts RTSP over TCP only.
-  MediaMTX can also take SRT, RTMP and WebRTC; whether to offer them
-  depends on what the simulator can publish.
-- **Push inputs other than the simulator.** The ingest accepts paths under
-  `sim/` from the user `sim`. Other publishers, such as an encoder or a
-  phone, would need their own paths and credentials.
-- **Scanning an address range**, for networks without multicast.
-- **Other discovery protocols**, such as mDNS, for cameras without ONVIF.
-- **Refreshing a saved input** from its device when its address or profiles
-  change, by `uuid`.
-- **Saving a typed URL as an input** from the camera editor, and moving a
-  sensor's stored credentials to it.
-- **Searching assets** on the engine, for libraries larger than a client
-  can walk folder by folder.

@@ -2,12 +2,11 @@
 
 > **Status: partly implemented.** Encoder detection (`encoders`) is
 > implemented, as [Encoders](camera-model.md#encoders) describes; device
-> cameras (`device-cameras`) are proposed. It adds to the
+> cameras (`device-cameras`) are proposed (#106). It adds to the
 > [camera model v2](camera-model.md) under two new capabilities, `encoders`
 > and `device-cameras`, following its
 > [compatibility rules](camera-model.md#compatibility): a new `kind` value,
 > new optional fields, new endpoints, no change to existing behaviour.
-> Target: a release after 0.10.0.
 
 ## Goal
 
@@ -36,8 +35,7 @@ Out of scope:
   another OS permission and are left for later.
 - Windows. The design leaves room for a DirectShow backend.
 - Capturing in the browser, and image transforms on the feed (see
-  [Alternatives considered](#alternatives-considered) and
-  [Open questions](#open-questions)).
+  [Alternatives considered](#alternatives-considered)).
 
 ## How it works
 
@@ -54,7 +52,7 @@ Out of scope:
 - **A device sensor is live.** It has no timeline: no loop, no offset, no
   scene. Rule 5 of the model already says so for live URLs.
 - **Everything after the encoder is unchanged.** Paths, ports, credentials
-  (5a), actions and [recordings](recordings.md) (5b) work as for any stream
+  (5a), actions and [recordings](proposals/recordings.md) (5b) work as for any stream
   MediaMTX serves. Recording a device camera and using the recording as a
   file source turns a webcam into repeatable footage.
 
@@ -71,7 +69,7 @@ Checked on an Apple silicon Mac with Homebrew ffmpeg 9.1:
   `avfoundation` input offers `-framerate`, `-video_size`, `-pixel_format`
   and `-video_device_index`.
 
-Not checked yet, and to settle with a spike before implementation:
+To settle with a spike before implementation (checks 2 and 5 are still open, #105):
 
 1. **Opening the camera** through the engine, with a main and a sub stream.
    *Settled* on the MacBook Pro Camera: one ffmpeg read
@@ -441,25 +439,3 @@ bundles it, or with `vcam run`.
   their own ffmpeg against the device and relay the result. That needs no
   new code, and gives no listing, no supervision, no permission flow and
   nothing for a client to list.
-
-## Open questions
-
-- **On demand.** Opening the device only while a reader is connected, so
-  the camera is off when nobody watches. MediaMTX can start a publisher on
-  demand; the first reader then waits for the device to start.
-- **Audio**, with a microphone as a second device and its own permission.
-- **Screens** as devices.
-- **Device events**, so a client learns of a plugged or unplugged camera
-  without polling `GET /devices`.
-- **Copy from the device.** Some UVC cameras deliver MJPEG or H.264. Using
-  it as input raises the frame rate at high resolutions on USB 2; passing
-  H.264 through would allow `copy`.
-- **Hardware decoding** (`-hwaccel`) for transcoded files and relays.
-- **An engine-wide default** of `auto` for every transcoded stream, for
-  users who prefer hardware everywhere.
-- **Bundling ffmpeg** with the engine or an app that runs it. A build
-  with only the VideoToolbox encoders may avoid the licence terms of
-  `libx264`; that needs a licence review.
-- **Image transforms** on a device feed, such as background blur or other
-  AI effects. A native helper can capture, transform and
-  publish into the engine's ingest today, and a relay camera serves it.

@@ -1,11 +1,10 @@
 # Destinations (camera model v2)
 
 > **Status: proposed.** Nothing here is implemented yet. It adds to the
-> [camera model v2](camera-model.md) under a new capability, `destinations`,
-> following its [compatibility rules](camera-model.md#compatibility): a new
+> [camera model v2](../camera-model.md) under a new capability, `destinations`,
+> following its [compatibility rules](../camera-model.md#compatibility): a new
 > optional section, new endpoints, no change to existing behaviour.
-> Target: after [device cameras](device-cameras.md). It depends on none of
-> the proposed features, so it can move earlier.
+> Tracked in #107.
 
 ## Goal
 
@@ -29,10 +28,9 @@ Out of scope:
 - **The platform's own API.** vcam does not sign in to YouTube, create a
   broadcast, or read its health. The user copies a stream key from YouTube
   Studio.
-- **Other protocols**: SRT, RTSP push, HLS and WHIP ingest (see
-  [Open questions](#open-questions)).
+- **Other protocols**: SRT, RTSP push, HLS and WHIP ingest.
 - **Capture replays and the exact stream of a
-  [capture camera](capture-cameras.md).** They run their own RTSP server,
+  [capture camera](../capture-cameras.md).** They run their own RTSP server,
   not MediaMTX.
 - **Serving other protocols** from vcam, such as HLS or WebRTC for a preview
   in a client. That is a different feature.
@@ -221,7 +219,7 @@ public.
 - **The engine never creates a destination**, and no default configuration
   has one.
 
-A [device camera](device-cameras.md) with a destination puts a room's camera
+A [device camera](../device-cameras.md) with a destination puts a room's camera
 on the internet. Both are off by default, and each needs its own decision.
 
 ## Engine
@@ -356,7 +354,7 @@ lists `destinations`:
   connection. A destination on the local network, such as an RTMP server
   in the same building, comes under the local network permission of macOS,
   because the engine's ffmpeg runs as the app that started it. The
-  [input catalog](input-catalog.md#apps-that-run-the-engine) gives the
+  [input catalog](../input-catalog.md#apps-that-run-the-engine) gives the
   usage string for it, `NSLocalNetworkUsageDescription`.
 - **ffmpeg.** Homebrew's ffmpeg has `rtmps`.
 - **Quitting while live.** An app that stops the engine when it quits stops
@@ -435,22 +433,3 @@ that file from a place only its owner can read.
 - **Sending from a client or the app that runs the engine.** Headless and
   Docker engines would not have it, and the stream would stop with the
   window.
-
-## Open questions
-
-- **Other protocols.** SRT, RTSP push to another media server, HLS and WHIP
-  ingest, each as a `kind`. Homebrew's ffmpeg has no `srt` protocol.
-- **Keeping the key out of the process list**, and out of the file: a key
-  file, an environment variable, or the macOS Keychain of the app that runs
-  the engine.
-- **A connection test** that does not go public. With YouTube's auto-start
-  on, connecting is going live.
-- **YouTube's API**: signing in, picking a broadcast, fetching the key, and
-  reading the stream's health.
-- **Bandwidth and bitrate** of a running destination in its state, read
-  from ffmpeg's progress output.
-- **A backup URL**, sent at the same time, which YouTube offers.
-- **A time limit** after which a started destination stops on its own.
-- **A virtual camera device** on the engine's host as a destination kind,
-  so that video-call apps can use a vcam stream. It needs native code on
-  the host, outside the engine.
