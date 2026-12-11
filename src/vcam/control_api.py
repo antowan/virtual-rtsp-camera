@@ -619,8 +619,8 @@ def _switch_devices(enabled: bool) -> Callable[[CommentedMap, StackV2], None]:
             raise ControlError(
                 409,
                 "device_in_use",
-                f"cameras {', '.join(readers)} read devices of the engine's host; "
-                "delete them before turning devices off",
+                f"{'cameras' if len(readers) > 1 else 'camera'} {', '.join(readers)} "
+                "read a device of the engine's host; delete them before turning devices off",
                 {"cameras": readers},
             )
         node = data.get("devices")
