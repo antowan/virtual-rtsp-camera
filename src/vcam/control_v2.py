@@ -449,7 +449,11 @@ def _sensor(stack: StackV2, sensor: SensorSpec) -> dict[str, Any]:
         "simulation": sensor.simulation.model_dump(mode="json"),
         # Capture sensors only, so other sensors read exactly as before.
         **(
-            {"sdp": str(sensor.sdp) if sensor.sdp else None, "speed": sensor.speed}
+            {
+                "sdp": str(sensor.sdp) if sensor.sdp else None,
+                "speed": sensor.speed,
+                "track": sensor.track,
+            }
             if sensor.kind == "capture"
             else {}
         ),

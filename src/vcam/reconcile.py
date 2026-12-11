@@ -151,7 +151,7 @@ class MediaAdmission:
     loops: dict[tuple[Path, Path | None], tuple[float, float | None]] = field(default_factory=dict)
     """Per capture and SDP override: loop length and frame interval in seconds."""
     tracks: dict[tuple[Path, Path | None], list[ReplayTrack]] = field(default_factory=dict)
-    """Per capture and SDP override: its tracks, described without their packets."""
+    """Per capture and SDP override: its tracks, each with its first packet at most."""
 
 
 #: Frame interval assumed for a scene of replays whose video timing is unknown.
@@ -196,7 +196,9 @@ def preflight(
         if key not in admission.loops:
             source = load(replay.source, sdp_override=replay.sdp)
             admission.loops[key] = (scene_loop_length(source), frame_interval(source))
-            admission.tracks[key] = [ReplayTrack(t.index, t.media) for t in source.tracks]
+            admission.tracks[key] = [
+                ReplayTrack(t.index, t.media, t.packets[:1]) for t in source.tracks
+            ]
         return admission.loops[key]
 
     changed = set(plan.added + plan.updated + plan.restarted)
@@ -358,6 +360,8 @@ def _no_video(replay: ReplaySpec, tracks: list[ReplayTrack]) -> str | None:
         return f"the capture has no track {replay.track!r} (see vcam replay --list-tracks)"
     if track.media_type != "video":
         return f"track {replay.track!r} is {track.media_type}; derived streams decode video"
+    if not track.packets:
+        return f"track {replay.track!r} has no packets in the capture"
     return None
 
 

@@ -351,6 +351,13 @@ class CameraV2(BaseModel):
                     f"{where}: the exact stream serves the capture's own tracks and "
                     "cannot set audio or transport"
                 )
+        decoded = {stream.sensor for stream in self.streams if not self.is_exact(stream)}
+        for sensor in self.sensors:
+            if sensor.track is not None and sensor.id not in decoded:
+                raise ValueError(
+                    f"camera {self.id!r}: sensor {sensor.id!r} sets track, which picks what "
+                    "re-encoded streams decode, and has none; the exact stream serves every track"
+                )
 
     @property
     def display_name(self) -> str:

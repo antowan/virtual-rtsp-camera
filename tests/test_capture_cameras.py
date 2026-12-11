@@ -644,7 +644,7 @@ def test_a_file_sensor_reads_as_before() -> None:
         }
     )
     sensor = V2Views(doc, to_v1(doc), {}).camera(doc.cameras[0])["sensors"][0]
-    assert "speed" not in sensor and "sdp" not in sensor
+    assert "speed" not in sensor and "sdp" not in sensor and "track" not in sensor
 
 
 def test_impact_restarts_a_capture_camera_whose_program_changes() -> None:
@@ -1207,11 +1207,15 @@ def test_track_is_for_capture_sensors_and_version_2_files(tmp_path: Path) -> Non
         parse_stack_text(text, tmp_path / "cameras.yaml")
 
 
-def test_track_reaches_the_program_only_with_derived_streams() -> None:
-    derived = to_v1(stack(capture("lobby", {"name": "main", "sensor": "cam"}, SUB, track=2)))
-    assert [(r.track, r.internal) for r in derived.replays] == [(2, True)]
-    exact = to_v1(stack(capture("lobby", track="streamid=2")))
-    assert [(r.track, r.internal) for r in exact.replays] == [(None, False)]
+def test_track_needs_derived_streams_and_reaches_their_program() -> None:
+    doc = stack(capture("lobby", {"name": "main", "sensor": "cam"}, SUB, track=0))
+    assert [(r.track, r.internal) for r in to_v1(doc).replays] == [(0, True)]
+    sensor = V2Views(doc, to_v1(doc), {}).camera(doc.cameras[0])["sensors"][0]
+    assert sensor["track"] == 0, "a client reads it, so it can send it back"
+    with pytest.raises(ValidationError, match="sets track, which picks what re-encoded"):
+        stack(capture("lobby", track="streamid=2"))
+    with pytest.raises(ValidationError, match="are for capture programs only"):
+        ReplaySpec(name="r", source=Path("x.pcap"), port=8601, track=0)
     with pytest.raises(ValidationError, match="set internal"):
         ReplaySpec(name="l/c", source=Path("x.pcap"), port=8600, capture=True, path="a", track=1)
 
@@ -1231,6 +1235,13 @@ def test_admission_checks_the_track_derived_streams_decode(
     assert admit("streamid=9") == [
         "capture_no_video: the capture has no track 'streamid=9' (see vcam replay --list-tracks)"
     ]
+    # A track the DESCRIBE listed but the recording never set up has no packets.
+    from vcam.reconcile import _no_video
+
+    tracks = replay_source.load(path, sdp_override=sdp).tracks
+    silent = [tracks[0], replay_source.ReplayTrack(1, tracks[2].media)]
+    replay = to_v1(stack(capture("lobby", {"name": "main", "sensor": "cam"}, SUB, track=1)))
+    assert _no_video(replay.replays[0], silent) == "track 1 has no packets in the capture"
 
 
 def test_a_route_with_a_track_serves_that_track_alone(

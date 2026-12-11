@@ -430,12 +430,14 @@ class ReplaySpec(BaseModel):
                     f"replay name {self.name!r} is not a valid RTSP path segment "
                     "(use letters, digits, '_', '-', '.')"
                 )
-            if self.path is not None or self.internal or self.auth or self.host:
-                raise ValueError("path, internal, auth and host are for capture programs only")
+            routed = self.path is not None or self.internal or self.auth or self.host
+            if routed or self.track is not None:
+                raise ValueError(
+                    "path, internal, auth, host and track are for capture programs only"
+                )
+            return self
         if self.track is not None and not self.internal:
             raise ValueError("track picks what derived streams decode; set internal")
-        if not self.capture:
-            return self
         if self.path is not None and not PATH_RE.fullmatch(self.path):
             raise ValueError(f"capture path {self.path!r} must be ID segments joined by '/'")
         if self.path is None and not self.internal:

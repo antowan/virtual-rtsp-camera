@@ -135,10 +135,16 @@ add three optional fields that only a capture sensor accepts:
 
 `vcam replay CAPTURE --list-tracks` lists the tracks with their index and
 recorded control. A control recorded as a URL also matches by its last segment,
-so `track: streamid=1` names `rtsp://camera/live/streamid=1`. The exact stream
-still serves every track. Only derived streams read the one `track` names,
-from the internal path, which serves that track alone. A change of `track`
-restarts the derived streams, not the exact stream's timeline.
+so `track: streamid=1` names `rtsp://camera/live/streamid=1`. The controls the
+capture server serves are not the recorded ones: it numbers tracks
+`trackID=0`, `trackID=1`, … in order, so a camera that recorded `trackID=1`
+for its first track serves it as `trackID=0`. Use the index to avoid the
+doubt.
+
+`track` is for sensors with derived streams. The exact stream still serves
+every track. Derived streams read the one `track` names from the internal
+path, which serves that track alone. A change of `track` restarts the
+derived streams. A sensor with no derived stream refuses `track`.
 
 The file-sensor timeline fields do not apply: `loop` is always `true`,
 `realtime` always `true`, and `start_offset` and `source_timeout` are refused.
@@ -229,7 +235,8 @@ to align them is left for later.
   default; `capture_too_large`), and a capture with no video track when the
   camera has derived streams (`capture_no_video`, which names the camera and
   the sensor but no stream). With `track` set, the same code refuses a track
-  the capture does not have, or one that is not video. A camera with only an
+  the capture does not have, one that is not video, or one with no packets
+  (listed by the camera's `DESCRIBE` but never recorded). A camera with only an
   exact stream relays every track as recorded, so an audio-only capture is
   admitted. Replays keep `unreadable_source` for a file over the limit.
 - **Memory.** The server keeps every capture parsed in RAM, about six times

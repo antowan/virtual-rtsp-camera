@@ -55,8 +55,8 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **Capture sensor field `track`.** It picks the track a capture camera's
   derived streams decode, by index or by the `a=control` it was recorded
-  with, in place of the first video track. A missing or non-video track is
-  refused with `capture_no_video`. `vcam replay --list-tracks` now prints
+  with, in place of the first video track. A missing, non-video or empty
+  track is refused with `capture_no_video`. `vcam replay --list-tracks` now prints
   each track's recorded control.
 
 - **Capture server settings `captures.host` and `captures.max_memory`.**
