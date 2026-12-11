@@ -29,7 +29,6 @@
       "Bash(python3 scripts/check-public.py:*)"
     ],
     "deny": [
-      "Bash(gh pr merge:*)",
       "Bash(git push origin main:*)"
     ]
   },

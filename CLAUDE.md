@@ -59,7 +59,8 @@ no private hosts or personal e-mail addresses, no mention of private client appl
 - `scripts/check-public.py` finds them. It reads extra private terms from `~/.config/vcam/private-terms` (never
   committed). A line that must stay can carry the marker `public-ok`.
 - Git hooks run it on every commit, commit message and push: run `git config core.hooksPath .githooks` once per
-  clone. `scripts/preflight.sh` runs it as its `public` step.
+  clone. `scripts/preflight.sh` runs it as its `public` step. CI runs it on every PR, drafts included
+  (`public-check.yml`: built-in checks only, plus the PR title and description).
 - Claude Code runs it before any `gh` command that publishes text here (`.claude/settings.json` hook). Write PR and
   issue text to a file and pass it with `--body-file`, so the check sees it.
 - A leak already pushed is reported to the maintainer, not fixed by rewriting history.

@@ -16,9 +16,9 @@ tags: [feature, architecture, networking, debugging]
 
 This plan adds two complementary capabilities to `vcam`:
 
-1. **Proxy mode** — vcam sits between a real IP camera and the EdgeAI Station. It transparently forwards RTSP traffic while capturing the raw RTP/RTSP packets into a PCAP file (equivalent to a Wireshark capture). Useful to record real-world traffic from production cameras for later reproduction. **Deferred to a follow-up revision** (see §9).
+1. **Proxy mode** — vcam sits between a real IP camera and the video analytics system that consumes it. It transparently forwards RTSP traffic while capturing the raw RTP/RTSP packets into a PCAP file (equivalent to a Wireshark capture). Useful to record real-world traffic from production cameras for later reproduction. **Deferred to a follow-up revision** (see §9).
 
-2. **PCAP replay mode** — vcam reads a previously recorded PCAP file (`.pcap` / `.pcapng`) and replays the original RTP packets over a fresh RTSP session toward any consumer (e.g., DeepStream on the EdgeAI Station). The goal is **exact wire-level reproduction**: same codec, same packetisation, same packet timing — enabling reproduction of subtle pipeline errors that a re-encoded video file would never trigger.
+2. **PCAP replay mode** — vcam reads a previously recorded PCAP file (`.pcap` / `.pcapng`) and replays the original RTP packets over a fresh RTSP session toward any consumer (e.g., a DeepStream pipeline). The goal is **exact wire-level reproduction**: same codec, same packetisation, same packet timing — enabling reproduction of subtle pipeline errors that a re-encoded video file would never trigger.
 
 ## Revision 1.1 — what changed and why
 
