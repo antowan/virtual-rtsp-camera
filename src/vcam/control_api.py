@@ -29,6 +29,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import ValidationError
+from ruamel.yaml.comments import CommentedMap
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.cors import CORSMiddleware
 from starlette.types import Message, Receive, Scope, Send
@@ -43,6 +44,7 @@ from . import (
     onvif_client,
     previews,
 )
+from .config_store import ConfigMigrationRequired
 from .control import ControlError, Controller, EventLog
 from .control_models import (
     Action,
@@ -70,13 +72,7 @@ from .control_models import (
     StreamLink,
     StreamLinks,
 )
-from .control_v2 import (
-    API_VERSIONS,
-    CAPABILITIES,
-    DEVICE_CAPABILITY,
-    devices_document,
-    switch_devices,
-)
+from .control_v2 import API_VERSIONS, CAPABILITIES, DEVICE_CAPABILITY, devices_document
 from .errors import ProbeError
 from .model_v2 import StackV2
 from .models import LOOPBACK_HOSTS, CameraSpec, CameraStack
@@ -610,6 +606,38 @@ def _probe(controller: Controller, target: Callable[[], CameraSpec]) -> dict[str
         controller.media_slots.release()
 
 
+#: Top-level keys that come before ``devices`` in a v2 document.
+_BEFORE_DEVICES = ("version", "server", "control", "ingest", "captures")
+
+
+def _switch_devices(enabled: bool) -> Callable[[CommentedMap, StackV2], None]:
+    """The edit of ``PUT /devices``: set ``devices.enabled``, keeping the rest of the file."""
+
+    def edit(data: CommentedMap, current: StackV2) -> None:
+        readers = [c.id for c in current.cameras if any(s.kind == "device" for s in c.sensors)]
+        if not enabled and readers:
+            raise ControlError(
+                409,
+                "device_in_use",
+                f"cameras {', '.join(readers)} read devices of the engine's host; "
+                "delete them before turning devices off",
+                {"cameras": readers},
+            )
+        node = data.get("devices")
+        if node is None:
+            if not enabled:
+                return  # Off is the default: no section to write.
+            node = CommentedMap()
+            keys = list(data)
+            at = max((keys.index(k) + 1 for k in _BEFORE_DEVICES if k in data), default=0)
+            data.insert(at, "devices", node)
+        if not isinstance(node, CommentedMap):
+            raise ConfigMigrationRequired("write devices as a mapping before editing")
+        node["enabled"] = enabled
+
+    return edit
+
+
 def _display_host(stack: CameraStack, host: str | None) -> str:
     """Validate a caller-chosen URL host; default to the stack's display host."""
     display = host if host is not None else stack.display_host()
@@ -1023,12 +1051,16 @@ def _v2_router(controller: Controller) -> APIRouter:
         if_match: str | None = Header(default=None),
         idempotency_key: str | None = Header(default=None),
     ) -> JSONResponse:
-        devices_stack()  # 501 when this engine's ffmpeg cannot open devices.
+        if body.enabled and not host_devices().available():
+            # Turning off stays possible, for a file left with devices on.
+            raise ControlError(
+                501, "capability_unavailable", "this engine's ffmpeg cannot open the host's devices"
+            )
         return change(
             controller.edit_v2,
             "v2.devices.put",
             {"enabled": body.enabled},
-            switch_devices(body.enabled),
+            _switch_devices(body.enabled),
             dry_run=dry_run,
             allow_disruption=allow_disruption,
             if_match=if_match,

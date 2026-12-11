@@ -400,13 +400,13 @@ input for the host's platform, whether or not `devices.enabled` is on:
   `allow_disruption`, and answers `200` with the plan for a dry run, else
   `202` with an operation.
   - Turning devices on restarts nothing.
-  - Turning them off is refused with `422 validation_failed` and the
-    validation code `devices_disabled`, naming the camera, while any camera
-    (enabled or not) has a device sensor: delete those cameras first. With
-    none, it restarts nothing. Off when the file has no `devices` section
-    writes nothing.
-  - On an engine that cannot open devices it answers `501
-    capability_unavailable`, as `GET /devices` does.
+  - Turning them off is refused with `409 device_in_use` while any camera
+    (enabled or not) has a device sensor; `details.cameras` lists them, to
+    delete first. With none, it restarts nothing. Off when the file has no
+    `devices` section writes nothing.
+  - Turning them on, on an engine that cannot open devices, answers `501
+    capability_unavailable`, as `GET /devices` does. Turning them off works
+    there too.
 - **Sensors.** `kind` gains the value `device`, read-only and derived from
   `source`. Device sensors carry `format` and a read-only
   `device: {name, present}`, from a listing at most 2 s old.
