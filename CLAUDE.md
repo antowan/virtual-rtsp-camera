@@ -1,0 +1,45 @@
+# vcam
+
+RTSP camera simulator: loops video files and relays live sources as virtual RTSP cameras, with a control API (v1 and
+v2, `docs/control-api.md`, `docs/camera-model.md`). Python, managed with `uv`; MediaMTX and ffmpeg at run time.
+
+This repository is public. Nothing in it (code, docs, commits, issues, PRs) names or describes any private client
+application built on the control API. Describe behaviour in terms of the API and the CLI.
+
+## Commands
+
+- `uv sync --extra control --extra prototype`
+- `uv run --extra control --extra prototype pytest -q` · `uv run ruff check .` · `uv run mypy`
+- `scripts/preflight.sh` (lint, types, tests) is the gate before a PR leaves draft. Add `--live` when streaming
+  changes (needs ffmpeg), `--docker` when the image or its entrypoint changes, `--all` for both. `--in-docker` runs
+  the tests in the image when another engine already holds port 8554. Its Markdown summary goes in the PR.
+- `uv run --extra control vcam run -c cameras.yaml --control` starts an engine with the control API
+  (`http://127.0.0.1:8765` by default, token in `~/Library/Application Support/vcam/control/`).
+- GitHub goes through the `gh` keychain login. If `gh` or `git push` gets a 403, a stale `GITHUB_TOKEN` is in the
+  environment: prefix the command with `env -u GITHUB_TOKEN`.
+
+## Delivering a change
+
+Branch from `origin/main`, not the local `main`: the local copy is often behind. Use the `vcam-deliver` skill. A
+change is done when:
+
+1. `scripts/preflight.sh` passes, with `--live` and `--docker` when the change touches streaming or the image.
+2. New behaviour has tests; user-facing behaviour is documented in `docs/` and the README where it is introduced.
+3. The self-review found nothing left to fix, or each remaining finding is explained in the PR.
+4. A deployment test ran: an engine started from the branch, the scenario of the change driven through the CLI or
+   the control API, and its output checked (`ffprobe` of the stream, a frame grabbed with ffmpeg when the picture
+   matters, the API's answers).
+5. The PR description follows `.github/pull_request_template.md`. Only then mark it ready.
+
+CI is free here (public runners) and runs in full on every PR, macOS included. A macOS job that failed with no
+runner or no steps is a runner shortage: re-run it, do not change code for it.
+
+## Docs
+
+`docs/` describes what has shipped. Designs not built yet go in `docs/proposals/`, decisions with their reasons in
+`docs/adr/`. Backlog, plans and task lists live only in GitHub issues (one milestone per release), never in files.
+
+## Ask before
+
+Merging, tagging or publishing a release, pushing images to Docker Hub, closing an issue by hand, changing CI or
+secrets.
