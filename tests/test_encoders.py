@@ -398,9 +398,8 @@ def test_a_running_transcoded_stream_reports_its_encoder(
     """The camera document's stream state names the encoder, `auto` resolved (#127)."""
     pytest.importorskip("fastapi")
     from test_control_v2_writes import _client, _owner
-
-    from vcam.models import StreamMode
     from vcam.mediamtx import ServerInstance
+    from vcam.models import StreamMode
     from vcam.supervisor import CameraRuntime, ManagedProcess
 
     text = (
