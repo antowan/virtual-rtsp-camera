@@ -57,3 +57,27 @@ def test_the_marker_clip_reads_back_and_is_cached_by_its_parameters(tmp_path: Pa
     assert path.exists() and not list(tmp_path.glob(".*"))
     with av.open(str(path)) as source:
         assert [read_marker(frame) for frame in source.decode(video=0)] == list(range(FRAMES))
+
+
+def test_the_long_run_proxy_counts_rtp_timestamp_wraps_per_session() -> None:
+    from scripts.sync_prototype.long import _watching_proxy
+
+    from captures import rtp_packet
+
+    proxy = _watching_proxy(1)  # Nothing connects: only its counter is used.
+    try:
+        steps = [2**32 - 6000, 2**32 - 3000, 0, 3000]  # Forward across 2^32.
+        for sequence, timestamp in enumerate(steps):
+            proxy.record(rtp_packet(sequence=sequence, timestamp=timestamp, ssrc=7))
+        assert proxy.wraps == 1
+        # Another SSRC keeps its own last timestamp; a small step back is no wrap.
+        proxy.record(rtp_packet(sequence=9, timestamp=5_000_000, ssrc=8))
+        proxy.record(rtp_packet(sequence=10, timestamp=4_999_000, ssrc=8))
+        assert proxy.wraps == 1
+        # A new session starts from a new base: forgotten, so not counted.
+        proxy.last.clear()
+        proxy.record(rtp_packet(sequence=11, timestamp=10, ssrc=7))
+        assert proxy.wraps == 1
+    finally:
+        proxy.stop.set()
+        proxy.thread.join(2)
