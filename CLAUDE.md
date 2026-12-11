@@ -25,6 +25,7 @@ change is done when:
 
 1. `scripts/preflight.sh` passes, with `--live` and `--docker` when the change touches streaming or the image.
 2. New behaviour has tests; user-facing behaviour is documented in `docs/` and the README where it is introduced.
+   Structural changes update `docs/architecture/`; decisions and deliberate departures get a record in `docs/adr/`.
 3. The self-review found nothing left to fix, or each remaining finding is explained in the PR.
 4. A deployment test ran: an engine started from the branch, the scenario of the change driven through the CLI or
    the control API, and its output checked (`ffprobe` of the stream, a frame grabbed with ffmpeg when the picture
@@ -33,6 +34,23 @@ change is done when:
 
 CI is free here (public runners) and runs in full on every PR, macOS included. A macOS job that failed with no
 runner or no steps is a runner shortage: re-run it, do not change code for it.
+
+## Architecture and decisions
+
+- `docs/architecture/` describes how the engine is built, with Mermaid diagrams: components and their boundaries,
+  the main classes, sequences for the key flows (start a camera, apply a plan, replay a capture, recover a source), and
+  the state machines (camera, stream, scene). Read the part you touch before changing it; a change that alters the
+  structure updates its diagrams in the same PR.
+- `docs/adr/` holds the decisions. An accepted record prevails over generic advice from a review, a skill or a
+  common practice (ADR 0001): cite it instead of "fixing" it. A deliberate departure from common practice, or a new
+  rule later changes must follow, gets a record in the PR that makes it.
+- Design for a solid, plain foundation: small cohesive modules with one reason to change, composition over
+  inheritance, `Protocol`s at the seams that really vary (sources, encoders, transports), dependencies passed in rather
+  than reached for, domain logic kept apart from the CLI, HTTP, filesystem and subprocesses, data as typed models,
+  errors as exceptions with a clear type. And no more than that: no abstraction with a single implementation and no
+  prospect of a second, no pattern for its own sake, no layer that only forwards calls. Several modules are over 2000
+  lines (`control.py`, `cli.py`, `supervisor.py`, `control_cli.py`): do not grow them; split along the lines the
+  architecture docs draw when a change touches them.
 
 ## Docs
 
