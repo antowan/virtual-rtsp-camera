@@ -642,6 +642,47 @@ roots, `GET /assets` returns an empty list.
 hidden segments. A path that resolves outside its root, including through a
 symbolic link, is reported as not found, and listings leave such links out.
 
+#### Media roots in protected folders on macOS
+
+macOS asks before a process reads the Documents, Desktop or Downloads folder
+(Files and Folders privacy). The engine reads a media root only when it lists
+or probes it, so the question comes on the first `GET /assets?root=…` under
+such a folder, not when the root is set. Checked on macOS 26.6, from the TCC
+log (`log show`, process `tccd`):
+
+- **Who is asked about** is the app responsible for the engine's process
+  tree, and an answer is kept for that app:
+  - Started from a terminal, the engine has the terminal's access (Terminal,
+    iTerm, or the app that runs the shell). A folder the terminal was already
+    allowed or refused is not asked about again.
+  - Started by `launchd`, the engine is its own responsible process: the
+    question names the program the job starts (`python3.14` for
+    [`vcam service install`](service.md), or `uv` for a job that runs
+    `uv run vcam …`), and an answer applies to everything that program runs.
+  - Started by an app (signed, even ad hoc), the question names the app, as
+    long as the app's own executable starts the engine as a child. An app
+    whose executable is a script that `exec`s the engine is not the
+    responsible process: the question names the program the script became.
+    An app declares `NSDocumentsFolderUsageDescription`,
+    `NSDesktopFolderUsageDescription` and `NSDownloadsFolderUsageDescription`
+    to explain the question.
+- **A listing waits for the answer.** The request does not return until
+  the question is answered, with no time limit (5 to 7 s with a user at the
+  Mac). Each protected folder is asked about separately, and macOS shows one
+  question at a time for the whole Mac, so a listing can also wait behind
+  another app's open question (49 s in one run). Other requests are served
+  meanwhile. Once allowed, the root lists as anywhere else.
+- **A refused folder** (Don't Allow, or access turned off in System Settings)
+  answers at once, in under 30 ms, with no question, on that run and the
+  next ones: `GET /assets` still lists the root with `available: true` (the
+  folder exists), and listing or probing under it fails with
+  `404 asset_not_found` and the message `cannot read this directory`. Access
+  is given back in System Settings, Privacy & Security, Files and Folders.
+- **External volumes:** a disk image attached under `/Volumes` was listed in
+  every case without a question. A USB drive or a network volume was not
+  checked; macOS can ask about those as well (Removable Volumes, Network
+  Volumes).
+
 ### Simulator ingest
 
 Capability `ingest-feeds`. The [ingest](configuration.md#live-sources-and-simulator-ingest)

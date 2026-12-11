@@ -89,6 +89,11 @@ vcam service stop && vcam service start
 `vcam service install` rewrites the plist, so add the entry again after a
 reinstall.
 
+A service is its own responsible process for macOS privacy: the first listing
+of a media root under Documents, Desktop or Downloads asks for access in the
+name of its interpreter (`python3.14`), and that listing waits for the answer.
+See [Media roots in protected folders on macOS](camera-model.md#media-roots-in-protected-folders-on-macos).
+
 ## Distribution notes
 
 The recommended install method is via [uv](https://docs.astral.sh/uv/) or
