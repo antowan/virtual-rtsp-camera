@@ -518,6 +518,7 @@ engine without the field serves v1 only.
 | `POST /inputs/describe` | A device's identity, stream URLs and a draft input (capability `onvif-discovery`) |
 | `GET /encoders` | The encoders the engine's ffmpeg can use, and what `encoder: auto` picks (capability `encoders`; see [Encoders](#encoders)) |
 | `GET /devices`, `POST /devices/probe` | The cameras of the engine's host, and the formats one offers (capability `device-cameras`; see [Device cameras](device-cameras.md#control-api-v2)) |
+| `PUT /devices` | Turn devices on or off (capability `device-cameras`) |
 
 ### Compatibility
 

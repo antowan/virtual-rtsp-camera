@@ -33,7 +33,8 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   camera of the engine's host as `source: device://<id>` (`kind: device`),
   opened with `avfoundation` on macOS and `v4l2` on Linux through the shared
   sensor pipeline, so one ffmpeg reads the device for a main and a sub
-  stream. Devices are off until `devices: {enabled: true}`. `GET /devices`
+  stream. Devices are off until `devices: {enabled: true}`, which
+  `PUT /devices` sets without sending the whole document. `GET /devices`
   lists the host's cameras without turning one on, `POST /devices/probe`
   lists a device's formats, and a sensor's `format` picks one. Device
   streams are always encoded, with `encoder: auto`, a keyframe every 2 s and
@@ -41,7 +42,8 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   within `source_timeout` (on macOS, an app without camera access) is killed
   and its streams wait with the new stream state `reason:
   device_unavailable`, as for a device that is not attached or refused.
-  Python client `devices()` and `probe_device()`, and `vcam devices`.
+  Python client `devices()`, `set_devices()` and `probe_device()`, and
+  `vcam devices`.
   `VCAM_DEVICE_BACKEND=test` serves a test-pattern device for machines
   without a camera. See [Device cameras](docs/device-cameras.md).
 

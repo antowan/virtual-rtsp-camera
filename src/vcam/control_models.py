@@ -97,6 +97,10 @@ class ProbeSource(RequestBody):
     source: str = Field(min_length=1)
 
 
+class DevicesSwitch(RequestBody):
+    enabled: StrictBool
+
+
 class ProbeCamera(RequestBody):
     camera: CameraRef
 

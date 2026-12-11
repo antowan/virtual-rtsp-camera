@@ -831,6 +831,30 @@ class ControlClientV2:
         """The host's cameras (capability ``device-cameras``): ``{enabled, backend, devices}``."""
         return _object(self.http.request("GET", "devices"), "devices")
 
+    def set_devices(
+        self,
+        enabled: bool,
+        *,
+        revision: str | None = None,
+        dry_run: bool = False,
+        allow_disruption: bool = False,
+        wait: bool = True,
+        timeout: float = 120,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Turn devices on or off; off is refused while a camera reads a device."""
+        return self._change(
+            "PUT",
+            "devices",
+            {"enabled": enabled},
+            revision,
+            dry_run,
+            allow_disruption,
+            wait,
+            timeout,
+            idempotency_key,
+        )
+
     def probe_device(self, source: str) -> dict[str, Any]:
         """The formats a device offers; probing turns no camera on."""
         return _object(
