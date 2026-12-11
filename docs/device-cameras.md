@@ -112,9 +112,10 @@ Checks run by spikes before implementation (#105; the hardware part of check 5 i
 
    So:
    - The engine stops a device ffmpeg with `SIGKILL` after a deadline, in
-     probe and at start, and reports `device_unavailable`. It also
-     recognises the refusal message, which comes at once, and reports the
-     same reason without waiting for the deadline.
+     probe and at start, and reports `device_unavailable`. A device ffmpeg
+     that exits before its first frame, as on a refusal, gets the same
+     reason with ffmpeg's last message, so the engine needs no matching of
+     ffmpeg's text.
    - An app that runs the engine declares the usage string and the
      entitlement, and asks for access itself before it turns devices on
      (see [Apps that run the engine](#apps-that-run-the-engine)): the prompt
