@@ -188,7 +188,7 @@ def preflight(
     changed = set(plan.added + plan.updated + plan.restarted)
     groups: dict[str, list[tuple[CameraKey, CopySource]]] = {}
     admission = MediaAdmission()
-    rejections: list[Rejection] = []
+    rejections: list[Rejection] = _device_rejections(target, plan, changed)
     refused: dict[Path, Rejection] = {}
     for camera in target.enabled_cameras:
         key = camera_key(target, camera)
@@ -255,6 +255,50 @@ def preflight(
     if rejections:
         raise AdmissionFailed(rejections)
     return admission
+
+
+def _device_rejections(
+    target: CameraStack, plan: ChangePlan, changed: set[CameraKey]
+) -> list[Rejection]:
+    """Changed device streams: a device the ID names once, one sensor per device, a known format.
+
+    A device that is not attached is admitted: its streams wait for it.
+    """
+    from . import devices
+
+    host = devices.current()
+    readers: dict[str, str] = {}  # device id -> the sensor (or stream) reading it
+    found: list[Rejection] = []
+    for camera in target.enabled_cameras:
+        if not camera.is_device:
+            continue
+        key = camera_key(target, camera)
+        mine = key in changed or plan.full
+        try:
+            device = host.find(str(camera.source))
+        except devices.DeviceError as exc:
+            if mine:
+                found.append(Rejection(exc.code, exc.message, camera=key))
+            continue
+        if device is None:
+            continue
+        reader = camera.sensor or camera.name
+        other = readers.setdefault(device.id, reader)
+        if other != reader and mine:
+            found.append(
+                Rejection(
+                    "device_in_use",
+                    f"{device.name} is already read by another sensor; a device has one sensor",
+                    camera=key,
+                )
+            )
+            continue
+        if camera.device_format is None:
+            continue
+        problem = devices.format_problem(host.formats(device), camera.device_format)
+        if problem is not None and mine:
+            found.append(Rejection("device_format_unsupported", problem, camera=key))
+    return found
 
 
 def _scene_loops(

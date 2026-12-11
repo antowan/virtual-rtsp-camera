@@ -436,6 +436,10 @@ def _client_failure(exc: ControlClientError) -> typer.Exit:
             "preview with --dry-run, then rerun with --allow-disruption",
             2,
         )
+    if any(error.get("code") == "devices_disabled" for error in _rows(exc.details.get("errors"))):
+        from .control_cli_media import ENABLE_DEVICES
+
+        return _fail(f"{exc}; {ENABLE_DEVICES}", 2)
     if exc.code == "config_version_mismatch":
         return _fail(f"{exc}; migrate the config with `vcam config migrate`", 2)
     if exc.code == "revision_mismatch":
@@ -787,28 +791,11 @@ def doctor_remote(remote: Remote, as_json: bool) -> None:
             console.print(f"[green]OK[/]   pcap backend: {escape(str(pcap))}")
         else:
             console.print("[yellow]WARN[/] pcap backend: not available on the engine")
+        from .control_cli_media import print_encoders  # it imports this module
+
         print_encoders(report.get("encoders"))
     if not report["ok"]:
         raise typer.Exit(1)
-
-
-def print_encoders(report: Any) -> None:
-    """The tested encoders and what `encoder: auto` picks; never a failure of the check."""
-    if not isinstance(report, dict) or not isinstance(report.get("encoders"), list):
-        return
-    for entry in report["encoders"]:
-        if not isinstance(entry, dict):
-            continue
-        name = escape(str(entry.get("name")))
-        kind = "hardware" if entry.get("hardware") else "software"
-        if entry.get("usable"):
-            console.print(f"[green]OK[/]   encoder {name} ({kind})")
-        else:
-            console.print(f"[dim]--   encoder {name} ({kind}): not usable[/]")
-    auto = report.get("auto")
-    if isinstance(auto, dict):
-        picks = ", ".join(f"{escape(str(c))} → {escape(str(e))}" for c, e in auto.items())
-        console.print(f"[dim]encoder auto: {picks}[/]")
 
 
 # ---------------------------------------------------------------------------
@@ -2061,7 +2048,10 @@ def inputs_describe(
 
 
 def register(app: typer.Typer) -> None:
+    from .control_cli_media import devices
+
     app.command("status")(status)
+    app.command("devices")(devices)
     app.command("events")(events)
     app.command("logs")(logs)
     app.command("ingest")(ingest)

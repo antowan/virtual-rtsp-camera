@@ -1600,6 +1600,96 @@ def test_encoder_auto_publishes_with_the_detected_encoder(tmp_path: Path) -> Non
     assert not errors, errors
 
 
+DEVICE_CONFIG = """\
+version: 2
+server: {{host: 127.0.0.1, rtsp_port: {rtsp}, api_port: {api}, rtp_port: {rtp}}}
+devices: {{enabled: true}}
+cameras:
+  - id: desk
+    sensors: [{{id: cam, source: "device://test-pattern", format: {{resolution: 1280x720}}}}]
+    streams:
+      - {{name: main, sensor: cam}}
+      - {{name: sub, sensor: cam, video: {{resolution: 640x360}}}}
+"""
+
+
+def test_device_camera_publishes_main_and_sub_and_waits_for_an_unplugged_device(
+    tmp_path: Path,
+) -> None:
+    """The test backend's device, through one ffmpeg, then unplugged and plugged again."""
+    import random
+
+    from vcam import devices
+    from vcam.config import parse_stack_text
+
+    class Pluggable(devices.PatternBackend):
+        attached = True
+
+        def list_devices(self) -> list[devices.Device]:
+            return super().list_devices() if self.attached else []
+
+    backend = Pluggable()
+    before = devices.current()
+    host = devices.Devices(backend)
+    binary = resolve_binary(allow_download=False)
+    rtsp, api = _free_port(), _free_port()
+    text = DEVICE_CONFIG.format(rtsp=rtsp, api=api, rtp=random.randrange(20000, 40000, 8))
+    stack = parse_stack_text(text, tmp_path / "cameras.yaml")
+    supervisor = Supervisor(stack, binary, work_dir=tmp_path / "work", verify=False)
+    devices.use(host)
+    original = devices.configure
+    devices.configure = lambda ffmpeg: host  # type: ignore[assignment]
+    errors: list[Exception] = []
+
+    def serve() -> None:
+        try:
+            supervisor.run()
+        except Exception as exc:
+            errors.append(exc)
+
+    def size(path: str) -> tuple[int, int] | None:
+        try:
+            found = stream_format(f"rtsp://127.0.0.1:{rtsp}/{path}")
+        except subprocess.CalledProcessError:
+            return None
+        return int(found["width"]), int(found["height"])
+
+    def health() -> dict[str, dict]:
+        return {entry["name"]: entry for entry in supervisor.health_snapshot()["cameras"]}
+
+    thread = threading.Thread(target=serve, name="vcam-device-test")
+    try:
+        thread.start()
+        wait_until(lambda: size("desk/main") == (1280, 720), timeout=45)
+        assert size("desk/sub") == (640, 360)
+        assert health()["desk/main"]["mode"] == "transcode"
+        assert health()["desk/main"]["encoder"] == devices_auto()
+        (runtime,) = {id(r.process): r for r in supervisor.runtimes}.values()
+        publisher = runtime.process
+        backend.attached = False
+        assert publisher.process is not None
+        publisher.process.kill()  # what unplugging does to ffmpeg
+        wait_until(lambda: getattr(publisher, "reason", None) == "device_unavailable", 30)
+        assert health()["desk/main"]["state"] == "waiting-for-source"
+        assert publisher.last_error == "the device is not attached"
+        backend.attached = True
+        wait_until(lambda: size("desk/main") == (1280, 720), timeout=60)
+    finally:
+        supervisor._stop.set()
+        thread.join(timeout=20)
+        devices.configure = original  # type: ignore[assignment]
+        devices.use(before)
+    assert not thread.is_alive()
+    assert not errors, errors
+
+
+def devices_auto() -> str:
+    from vcam import encoders
+    from vcam.models import VideoCodec
+
+    return encoders.configure("ffmpeg").detection().auto(VideoCodec.H264)
+
+
 CREDENTIALS_CONFIG = """\
 version: 2
 server: {{host: 127.0.0.1, rtsp_port: {rtsp}, api_port: {api}, rtp_port: {rtp}}}
