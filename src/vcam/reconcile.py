@@ -188,7 +188,7 @@ def preflight(
     changed = set(plan.added + plan.updated + plan.restarted)
     groups: dict[str, list[tuple[CameraKey, CopySource]]] = {}
     admission = MediaAdmission()
-    rejections: list[Rejection] = _device_rejections(target, plan, changed)
+    rejections: list[Rejection] = _device_rejections(target, plan, changed, ffmpeg)
     refused: dict[Path, Rejection] = {}
     for camera in target.enabled_cameras:
         key = camera_key(target, camera)
@@ -258,7 +258,7 @@ def preflight(
 
 
 def _device_rejections(
-    target: CameraStack, plan: ChangePlan, changed: set[CameraKey]
+    target: CameraStack, plan: ChangePlan, changed: set[CameraKey], ffmpeg: str
 ) -> list[Rejection]:
     """Changed device streams: a device the ID names once, one sensor per device, a known format.
 
@@ -266,25 +266,35 @@ def _device_rejections(
     """
     from . import devices
 
-    host = devices.current()
-    readers: dict[str, str] = {}  # device id -> the sensor (or stream) reading it
+    host = devices.configure(ffmpeg)  # the engine's ffmpeg, as its publishers use
     found: list[Rejection] = []
+    resolved: list[tuple[CameraSpec, CameraKey, devices.Device]] = []
     for camera in target.enabled_cameras:
         if not camera.is_device:
             continue
         key = camera_key(target, camera)
         mine = key in changed or plan.full
+        if not host.available():
+            if mine:
+                reason = "this engine's ffmpeg cannot open the host's devices"
+                found.append(Rejection("capability_unavailable", reason, camera=key))
+            continue
         try:
             device = host.find(str(camera.source))
         except devices.DeviceError as exc:
             if mine:
                 found.append(Rejection(exc.code, exc.message, camera=key))
             continue
-        if device is None:
+        if device is not None:
+            resolved.append((camera, key, device))
+    # The sensor (or the stream, when it has its own) reading each device.
+    readers: dict[str, set[str]] = {}
+    for camera, _, device in resolved:
+        readers.setdefault(device.id, set()).add(camera.sensor or camera.name)
+    for camera, key, device in resolved:
+        if not (plan.full or key in changed):
             continue
-        reader = camera.sensor or camera.name
-        other = readers.setdefault(device.id, reader)
-        if other != reader and mine:
+        if len(readers[device.id]) > 1:
             found.append(
                 Rejection(
                     "device_in_use",
@@ -296,7 +306,7 @@ def _device_rejections(
         if camera.device_format is None:
             continue
         problem = devices.format_problem(host.formats(device), camera.device_format)
-        if problem is not None and mine:
+        if problem is not None:
             found.append(Rejection("device_format_unsupported", problem, camera=key))
     return found
 

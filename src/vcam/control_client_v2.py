@@ -832,7 +832,7 @@ class ControlClientV2:
         return _object(self.http.request("GET", "devices"), "devices")
 
     def probe_device(self, source: str) -> dict[str, Any]:
-        """The formats a device offers; may turn the camera on for a moment."""
+        """The formats a device offers; probing turns no camera on."""
         return _object(
             self.http.request("POST", "devices/probe", {"source": source}), "device formats"
         )

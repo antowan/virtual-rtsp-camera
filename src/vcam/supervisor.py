@@ -396,6 +396,8 @@ class Supervisor:
         self.ffmpeg = ffmpeg
         # `encoder: auto` resolves against what this ffmpeg can really use.
         encoders.configure(ffmpeg)
+        # Device sources are listed and opened with the same ffmpeg.
+        devices.configure(ffmpeg)
         self.ffprobe = ffprobe
         self.ffmpeg_log_level = ffmpeg_log_level
         self.health_file = health_file

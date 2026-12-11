@@ -710,6 +710,8 @@ def _build_stack(
         for entry in cameras or []:
             camera_name, camera_source = _parse_camera_argument(entry)
             inline.append(CameraSpec(name=camera_name, source=camera_source))
+        if any(camera.is_device for camera in inline):
+            raise ValueError("device:// needs a version 2 file with devices: {enabled: true}")
     except ValueError as exc:
         raise _fail(f"invalid camera definition: {exc}") from exc
 

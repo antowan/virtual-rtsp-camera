@@ -72,6 +72,8 @@ def _parse_v2_source(value: Path | str, *, rendition: bool) -> Path | str:
 
     A sensor names an input, a stream names one of its renditions.
     """
+    if rendition and is_device_source(value):
+        raise ValueError("a stream reads a device through its sensor, not as its source")
     if not is_input_ref(value):
         return parse_source(value)
     named = parse_input_ref(str(value))[1] is not None

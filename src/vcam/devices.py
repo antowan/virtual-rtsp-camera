@@ -23,7 +23,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -101,6 +101,20 @@ class DeviceFormat:
             "max_fps": self.max_fps,
             "pixel_formats": list(self.pixel_formats) or None,
         }
+
+
+def unique_ids(found: Sequence[Device]) -> list[Device]:
+    """The same devices, a repeated ID numbered from its second use: ``usb-camera-2``.
+
+    Two identical cameras without a unique ID share a slug; numbering them in
+    listing order keeps each one addressable.
+    """
+    seen: dict[str, int] = {}
+    unique: list[Device] = []
+    for device in found:
+        count = seen[device.id] = seen.get(device.id, 0) + 1
+        unique.append(device if count == 1 else replace(device, id=f"{device.id}-{count}"))
+    return unique
 
 
 def slug(name: str) -> str:
@@ -422,6 +436,13 @@ def choose_format(formats: Sequence[DeviceFormat], wanted: SensorFormat | None) 
         return wanted
     size = wanted.size()
     candidates = [f for f in formats if size is None or (f.width, f.height) == size]
+    # Only sizes that offer the rate and the pixel format asked for, when known.
+    if wanted.fps is not None:
+        candidates = [f for f in candidates if f.allows(wanted.fps)] or candidates
+    if wanted.pixel_format is not None:
+        candidates = [
+            f for f in candidates if not f.pixel_formats or wanted.pixel_format in f.pixel_formats
+        ] or candidates
     if not candidates:
         return wanted
     if size is None:
@@ -532,7 +553,7 @@ class Devices:
         with self._lock:
             now = self.clock()
             if fresh or self._listed is None or now - self._listed[0] >= LIST_TTL:
-                devices = self.backend.list_devices()
+                devices = unique_ids(self.backend.list_devices())
                 self._listed = (now, devices)
                 # A device that went away may come back as another model.
                 present = {device.id for device in devices}

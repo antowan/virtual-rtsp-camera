@@ -565,7 +565,8 @@ def _admit(stack: StackV2) -> list[tuple[str, str | None]]:
 def test_admission_resolves_ids_to_find_a_device_read_twice(host: FakeBackend) -> None:
     assert _admit(_stack("device://default", "device://usb-camera")) == []
     assert _admit(_stack("device://default", "device://6C707041-0001")) == [
-        ("device_in_use", "cam1/main")
+        ("device_in_use", "cam0/main"),
+        ("device_in_use", "cam1/main"),
     ]
     assert _admit(_stack("device://unplugged")) == []  # admitted; it waits
 
@@ -684,3 +685,61 @@ def test_client_and_cli_list_devices_and_explain_how_to_turn_them_on(
         refused = engine.cli("camera", "add", "device://default", "--name", "desk")
         assert refused.exit_code == 2, refused.output
         assert "devices: {enabled: true}" in refused.output
+
+
+# ---------------------------------------------------------------------------
+# Review findings
+# ---------------------------------------------------------------------------
+
+
+def test_a_stream_cannot_read_a_device_as_its_source() -> None:
+    document = _document(
+        {"source": "rtsp://cam/main"},
+        {"name": "main", "sensor": "cam", "source": "device://default"},
+        enabled=False,
+    )
+    with pytest.raises(ValidationError, match="reads a device through its sensor"):
+        StackV2.model_validate(document)
+
+
+def test_admission_finds_a_device_read_twice_whichever_camera_changed(host: FakeBackend) -> None:
+    target = to_v1(_stack("device://default", "device://6C707041-0001"))
+    first = (target.effective_port(target.cameras[0]), target.cameras[0].name)
+    with pytest.raises(AdmissionFailed) as caught:
+        preflight(target, ChangePlan(added=(first,)), "ffprobe")
+    assert [(r.code, r.camera) for r in caught.value.rejections] == [("device_in_use", first)]
+
+
+def test_identical_cameras_without_a_unique_id_get_numbered_ids(host: FakeBackend) -> None:
+    host.found.append(Device("usb-cam", "USB Camera", "2"))
+    found = devices.current().list_devices(fresh=True)
+    assert [d.id for d in found] == ["6C707041-0001", "usb-cam", "usb-cam-2"]
+    assert devices.current().find("device://usb-cam-2").locator == "2"
+
+
+def test_a_rate_without_a_size_picks_a_size_that_offers_it() -> None:
+    formats = [DeviceFormat(1920, 1080, 1, 30), DeviceFormat(1280, 720, 1, 60)]
+    assert choose_format(formats, SensorFormat(fps=60)) == SensorFormat(
+        resolution="1280x720", fps=60
+    )
+    v4l2 = parse_v4l2_formats(V4L2_FORMATS)
+    assert choose_format(v4l2, SensorFormat(pixel_format="yuyv422")).resolution == "1280x720"
+
+
+def test_an_engine_that_cannot_open_devices_refuses_device_streams() -> None:
+    before = devices.current()
+    devices.use(Devices(None))
+    try:
+        assert _admit(_stack("device://default")) == [("capability_unavailable", "cam0/main")]
+    finally:
+        devices.use(before)
+
+
+def test_an_inline_run_cannot_publish_a_device(tmp_path: Path) -> None:
+    from typer.testing import CliRunner
+
+    from vcam.cli import app
+
+    result = CliRunner().invoke(app, ["run", "--source", "device://default"])
+    assert result.exit_code != 0
+    assert "device:// needs a version 2 file" in result.output

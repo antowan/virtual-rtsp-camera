@@ -367,25 +367,27 @@ class DevicePublisher(LivePublisher):
     def start(self) -> bool:
         if self.running or self._source_thread is not None or self.suspended or self.held:
             return True
-        self._source_done.clear()
+        # Each attempt has its own event and result: an attempt that outlives a
+        # stop (a listing or a probe can take seconds) cannot answer the next one.
+        done = self._source_done = threading.Event()
         self._source_thread = threading.Thread(
-            target=self._open_source, name=f"vcam-source-{self.name}", daemon=True
+            target=self._open_attempt, args=(done,), name=f"vcam-source-{self.name}", daemon=True
         )
         self._source_thread.start()
         return True
 
-    def _open_source(self) -> None:
+    def _open_attempt(self, done: threading.Event) -> None:
+        opened: Opened | None = None
+        error: str | None = None
         try:
-            self.opened = self.devices.open(str(self.camera.source), self.camera.device_format)
-            self._source_error = None
+            opened = self.devices.open(str(self.camera.source), self.camera.device_format)
         except DeviceError as exc:
-            self.opened = None
-            self._source_error = exc.message
+            error = exc.message
         except Exception as exc:  # a backend failure must not kill the thread silently
-            self.opened = None
-            self._source_error = f"cannot open the device: {exc}"
-        finally:
-            self._source_done.set()
+            error = f"cannot open the device: {exc}"
+        if done is self._source_done:
+            self.opened, self._source_error = opened, error
+        done.set()
 
     def _command(self) -> list[str]:
         assert self.opened is not None
@@ -427,6 +429,8 @@ class DevicePublisher(LivePublisher):
             self._unavailable(now, self._last_lines() or f"ffmpeg exited with code {code}")
             return
         super().tick(now)
+        if self.running and not self._delivered:
+            self.state = "starting"  # alive, but no frame yet
 
     def _started_for(self) -> float:
         return time.monotonic() - self.started_at if self.started_at is not None else 0.0
