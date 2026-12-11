@@ -43,8 +43,9 @@ Implemented:
   the `scan_busy`, `scan_blocked` and three `onvif_` codes, described in
   [ONVIF discovery](camera-model.md#onvif-discovery); `scan_inputs()` and
   `describe_input()` in the Python client; and `vcam inputs scan` and
-  `describe`. It is tested against a fake device on loopback; the spike
-  against real cameras is not finished (#113).
+  `describe`. It is tested against a fake device on loopback, and the scan
+  against one real camera (see [Findings](#findings)); the lookup against
+  real cameras is not finished (#113).
   The points that differ from the first proposal are marked below.
 - **`file-inputs`.** An entry of the `inputs` section with a `path` in
   place of a `url`, for a video file or a capture, and the read-only
@@ -714,6 +715,18 @@ Downloads or an external volume (#114).
   when it scanned, and once allowed, the scan ran; an ad-hoc signed build may
   be asked again after each rebuild. The engine was built against a fake
   device.
+- **ONVIF against a real camera** (macOS 26.6, one camera so far). A TP-Link
+  Tapo C320WS on the same Wi-Fi network was found by `vcam inputs scan` in
+  10 of 12 scans (6 of 7 with the default 3 s, 4 of 5 with 8 s): name and
+  hardware `C320WS`, its address, and the device service on port 2020
+  (`http://<address>:2020/onvif/device_service`), not 80. The misses look
+  like a lost UDP datagram: the scan sends one probe, where SOAP over UDP
+  repeats multicast messages (#135). `vcam inputs
+  describe` on that service without credentials answered
+  `onvif_unauthorized`, as the camera asks for a login for every call; Tapo
+  cameras take the "Camera Account" set in the Tapo app, not the TP-Link
+  cloud account. Still open (#113): the lookup with that account, and a
+  camera of a second vendor.
 
 ## Alternatives considered
 
