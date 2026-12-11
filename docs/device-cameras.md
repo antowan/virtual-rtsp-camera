@@ -127,6 +127,12 @@ To settle with a spike before implementation (checks 2 and 5 are still open, #10
    So VideoToolbox gets `-maxrate` and `-bufsize` at 1.5x the bitrate.
 5. **v4l2** in the Docker image with a USB camera passed in, and
    `h264_nvenc` on the Linux workstation.
+   *In the image:* its ffmpeg (Debian 7.1) has the `video4linux2` input
+   and lists `h264_nvenc` and `hevc_nvenc`. Without a GPU, `h264_nvenc`
+   is listed and fails to open, as [Detection](#detection) expects. The
+   image runs as the user `vcam`, which is in no `video` group, so a
+   passed-in device needs `--group-add` with the device's group on the
+   host.
 
 ## Encoders
 
