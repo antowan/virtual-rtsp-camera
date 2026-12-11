@@ -46,6 +46,7 @@ from .reconcile import (
     CameraKey,
     MediaAdmission,
     camera_key,
+    capture_memory_rejections,
     enabled_by_key,
     file_stamp,
     plan_changes,
@@ -477,6 +478,8 @@ class Supervisor:
             unresolved: list[CameraSpec | ReplaySpec] = [*missing, *missing_captures]
             details = "\n".join(f"  - {item.name}: {item.source}" for item in unresolved)
             raise SupervisorError(f"source file(s) not found:\n{details}")
+        if over := capture_memory_rejections(self.stack, set()):
+            raise SupervisorError(over[0].reason)
 
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self.instances = plan_instances(self.stack)

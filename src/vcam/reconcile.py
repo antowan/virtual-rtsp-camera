@@ -257,7 +257,7 @@ def preflight(
     rejections += _scene_loops(
         target, plan, admission, changed, replays, rejections, loop_of, ffmpeg
     )
-    rejections += _capture_memory_rejections(target, replays)
+    rejections += capture_memory_rejections(target, replays)
     if rejections:
         raise AdmissionFailed(rejections)
     return admission
@@ -328,7 +328,7 @@ def capture_memory(stack: CameraStack) -> dict[CameraKey, int]:
     }
 
 
-def _capture_memory_rejections(target: CameraStack, changed: set[CameraKey]) -> list[Rejection]:
+def capture_memory_rejections(target: CameraStack, changed: set[CameraKey]) -> list[Rejection]:
     """Refuse a stack whose capture server would hold more than ``capture_max_memory``.
 
     The programs the change adds or edits carry the rejection, or every program

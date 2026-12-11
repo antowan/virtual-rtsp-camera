@@ -756,7 +756,7 @@ def test_the_plan_reports_the_capture_servers_memory(tmp_path: Path) -> None:
 
 
 def test_admission_refuses_captures_over_the_memory_cap(tmp_path: Path) -> None:
-    from vcam.reconcile import _capture_memory_rejections
+    from vcam.reconcile import capture_memory_rejections
 
     lobby, door = tmp_path / "lobby.pcap", tmp_path / "door.pcap"
     lobby.write_bytes(b"\0" * 1000)
@@ -768,10 +768,10 @@ def test_admission_refuses_captures_over_the_memory_cap(tmp_path: Path) -> None:
     lobby_camera = {**capture(), "sensors": [{"id": "cam", "source": str(lobby)}]}
     door_camera = {**capture("door"), "sensors": [{"id": "cam", "source": str(door)}]}
     # 6 kB + 18 kB: under a 24 kB cap, over a 20 kB one.
-    assert _capture_memory_rejections(served("24kB", lobby_camera, door_camera), set()) == []
+    assert capture_memory_rejections(served("24kB", lobby_camera, door_camera), set()) == []
     over = served("20kB", lobby_camera, door_camera)
     # The camera the change adds carries the refusal.
-    rejections = _capture_memory_rejections(over, {(8600, "door/cam")})
+    rejections = capture_memory_rejections(over, {(8600, "door/cam")})
     assert [(r.code, r.replay) for r in rejections] == [
         ("capture_memory_exceeded", (8600, "door/cam"))
     ]
@@ -780,7 +780,7 @@ def test_admission_refuses_captures_over_the_memory_cap(tmp_path: Path) -> None:
         "over captures.max_memory (20.0KB)"
     )
     # Nothing changed (a lowered cap, a file that grew): every program carries it.
-    assert {r.replay for r in _capture_memory_rejections(over, set())} == {
+    assert {r.replay for r in capture_memory_rejections(over, set())} == {
         (8600, "lobby/cam"),
         (8600, "door/cam"),
     }
@@ -839,3 +839,16 @@ def test_the_supervisor_restarts_the_capture_server_on_a_new_host(tmp_path: Path
     moved = runtime._capture_host(8600, "10.0.0.5")
     assert moved is not first and moved.bind == "10.0.0.5"
     assert moved.process.command[moved.process.command.index("--host") + 1] == "10.0.0.5"
+
+
+def test_an_engine_over_the_memory_cap_does_not_start(tmp_path: Path) -> None:
+    from vcam.errors import SupervisorError
+
+    capture = tmp_path / "lobby.pcap"
+    capture.write_bytes(b"\0" * 1000)
+    camera = {"id": "lobby", "sensors": [{"id": "cam", "source": str(capture)}]}
+    camera["streams"] = [{"name": "main", "sensor": "cam"}]
+    served = to_v1(stack(camera, captures={"max_memory": "5kB"}))
+    runtime = Supervisor(served, None, work_dir=tmp_path / "runtime")
+    with pytest.raises(SupervisorError, match=r"over captures\.max_memory"):
+        runtime.prepare()
