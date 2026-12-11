@@ -223,7 +223,8 @@ to align them is left for later.
   already does. It refuses a file that cannot be parsed (`unreadable_source`),
   a file over the capture size limit, `VCAM_MAX_CAPTURE_BYTES` (256 MiB by
   default; `capture_too_large`), and a capture with no video track when the
-  camera has derived streams (`capture_no_video`). A camera with only an
+  camera has derived streams (`capture_no_video`, which names the camera and
+  the sensor but no stream). A camera with only an
   exact stream relays every track as recorded, so an audio-only capture is
   admitted. Replays keep `unreadable_source` for a file over the limit.
 - **Memory.** The server keeps every capture parsed in RAM, about six times

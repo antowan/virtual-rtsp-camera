@@ -1065,12 +1065,13 @@ def test_the_new_codes_map_to_the_capture_camera() -> None:
         Rejection("capture_too_large", "too large", replay=(8600, "lobby/cam")),
         Rejection("capture_no_video", "no video", replay=(8600, "lobby/cam")),
     )
-    assert [
-        (r["camera"], r["sensor"], r["code"]) for r in admission_reasons(rejections, doc, 8554)
-    ] == [
+    reasons = admission_reasons(rejections, doc, 8554)
+    assert [(r["camera"], r["sensor"], r["code"]) for r in reasons] == [
         ("lobby", "cam", "capture_too_large"),
         ("lobby", "cam", "capture_no_video"),
     ]
+    assert reasons[0]["stream"] == "main", "the exact stream carries the size limit"
+    assert "stream" not in reasons[1], "no video concerns the derived streams"
 
 
 def test_a_shared_timeline_counts_completed_loops(capture_file: Path) -> None:
