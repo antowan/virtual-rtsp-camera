@@ -11,9 +11,6 @@ Write a record when a change:
 - deliberately departs from a common practice or from a review's recommendation;
 - sets a rule later changes must follow (a boundary between modules, an error policy, a naming scheme).
 
-Visual and wording rules go in `DESIGN.md` / `PRODUCT.md` where they exist; a record is still needed when the reason
-is not obvious from the rule.
-
 Name files `NNNN-short-title.md`, numbered in order, with this template:
 
 ```markdown
