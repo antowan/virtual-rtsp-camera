@@ -652,6 +652,85 @@ def test_api_lists_nothing_and_probes_nothing_while_devices_are_off(
         assert "devices_disabled" in codes
 
 
+def test_api_turns_devices_on_and_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pattern: Devices
+) -> None:
+    pytest.importorskip("fastapi")
+    from test_control_v2_writes import ENABLED, _applied, _client, _owner
+
+    monkeypatch.setattr(devices, "configure", lambda ffmpeg: pattern)
+    owner = _owner(tmp_path, monkeypatch, "# my cameras\n" + ENABLED)
+    config = tmp_path / "cameras.yaml"
+    with _client(owner) as client:
+        stale = client.headers["If-Match"]
+        plan = client.put("devices", json={"enabled": True}, params={"dry_run": True})
+        assert plan.status_code == 200, plan.json()
+        assert not plan.json()["disruptive"]
+        assert all(c["effect"] == "none" for c in plan.json()["cameras"])
+        assert "devices" not in config.read_text(), "a dry run writes nothing"
+
+        _applied(owner, client, client.put("devices", json={"enabled": True}))
+        text = config.read_text()
+        assert text.startswith("# my cameras\nversion: 2\n"), "comments are kept"
+        assert "devices:\n  enabled: true\n" in text
+        assert client.get("devices").json()["enabled"] is True
+
+        # The revision check: a change based on an older document is refused.
+        old = client.put("devices", json={"enabled": False}, headers={"If-Match": stale})
+        assert (old.status_code, old.json()["error"]["code"]) == (412, "revision_mismatch")
+
+        camera = {
+            "id": "desk",
+            "sensors": [{"id": "cam", "source": "device://test-pattern"}],
+            "streams": [{"name": "main", "sensor": "cam"}],
+        }
+        _applied(owner, client, client.post("cameras", json=camera))
+        # Off is refused while a camera reads a device, as the same file would be.
+        refused = client.put("devices", json={"enabled": False})
+        assert refused.status_code == 422
+        errors = refused.json()["error"]["details"]["errors"]
+        assert [e["code"] for e in errors] == ["devices_disabled"]
+        assert "desk" in errors[0]["message"]
+
+        _applied(owner, client, client.delete("cameras/desk"))
+        _applied(owner, client, client.put("devices", json={"enabled": False}))
+        assert "enabled: false" in config.read_text()
+        assert client.get("devices").json() == {"enabled": False, "backend": "test", "devices": []}
+
+        for body in ({}, {"enabled": "yes"}, {"enabled": True, "extra": 1}):
+            bad = client.put("devices", json=body)
+            assert bad.status_code == 422, body
+
+
+def test_api_turning_devices_off_writes_nothing_when_they_were_never_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pattern: Devices
+) -> None:
+    pytest.importorskip("fastapi")
+    from test_control_v2_writes import ENABLED, _applied, _client, _owner
+
+    monkeypatch.setattr(devices, "configure", lambda ffmpeg: pattern)
+    owner = _owner(tmp_path, monkeypatch, ENABLED)
+    with _client(owner) as client:
+        _applied(owner, client, client.put("devices", json={"enabled": False}))
+    assert (tmp_path / "cameras.yaml").read_text() == ENABLED
+
+
+def test_api_cannot_turn_devices_on_without_a_device_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("fastapi")
+    from test_control_v2_writes import ENABLED, _client, _owner
+
+    monkeypatch.setattr(devices, "configure", lambda ffmpeg: Devices(None))
+    owner = _owner(tmp_path, monkeypatch, ENABLED)
+    with _client(owner) as client:
+        refused = client.put("devices", json={"enabled": True})
+        assert (refused.status_code, refused.json()["error"]["code"]) == (
+            501,
+            "capability_unavailable",
+        )
+
+
 def test_api_without_a_device_input_does_not_offer_devices(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -678,6 +757,12 @@ def test_client_and_cli_list_devices_and_explain_how_to_turn_them_on(
     monkeypatch.setattr(devices, "configure", lambda ffmpeg: pattern)
     for engine in _serve(tmp_path, monkeypatch, V2):
         client = engine.client()
+        assert client.devices()["enabled"] is False
+        planned = client.set_devices(True, dry_run=True)
+        assert planned["disruptive"] is False and client.devices()["enabled"] is False
+        client.set_devices(True)
+        assert client.devices()["enabled"] is True
+        client.set_devices(False)
         assert client.devices()["enabled"] is False
         result = engine.cli("devices")
         assert result.exit_code == 0, result.output

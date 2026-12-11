@@ -305,8 +305,8 @@ keep that deliberate:
 
 - `devices.enabled` is `false` by default. While it is off, `GET /devices`
   lists nothing and a device sensor is refused with `devices_disabled`.
-  Turning it on is a configuration change, with a plan like any other, and
-  restarts nothing.
+  Turning it on (in the file, or with `PUT /devices`) is a configuration
+  change, with a plan like any other, and restarts nothing.
 - The engine never creates a device camera on its own, and
   `device://default` is resolved only for a camera a user created.
 - A device is open only while its camera is enabled and running. Stopping or
@@ -393,6 +393,20 @@ input for the host's platform, whether or not `devices.enabled` is on:
   Results are kept until the device is unplugged. While devices are off it
   answers `409 devices_disabled`; a device that is not attached, a malformed
   ID or an ambiguous slug is `404 device_not_found`.
+- `PUT /devices` with `{"enabled": true}` or `{"enabled": false}` sets
+  `devices.enabled` in the configuration file, leaving the rest of the file
+  and its comments as they are. It is a configuration change like a camera
+  write: it takes `If-Match`, `Idempotency-Key`, `dry_run` and
+  `allow_disruption`, and answers `200` with the plan for a dry run, else
+  `202` with an operation.
+  - Turning devices on restarts nothing.
+  - Turning them off is refused with `422 validation_failed` and the
+    validation code `devices_disabled`, naming the camera, while any camera
+    (enabled or not) has a device sensor: delete those cameras first. With
+    none, it restarts nothing. Off when the file has no `devices` section
+    writes nothing.
+  - On an engine that cannot open devices it answers `501
+    capability_unavailable`, as `GET /devices` does.
 - **Sensors.** `kind` gains the value `device`, read-only and derived from
   `source`. Device sensors carry `format` and a read-only
   `device: {name, present}`, from a listing at most 2 s old.
@@ -414,8 +428,8 @@ accepts the source, and the streams wait with `device_unavailable`.
 
 ## Python client and CLI
 
-- **Client.** `devices()`, `probe_device(source)` and `encoders()`. A device
-  camera is created with `create_camera()`.
+- **Client.** `devices()`, `set_devices(enabled)`, `probe_device(source)` and
+  `encoders()`. A device camera is created with `create_camera()`.
 - **CLI.** `vcam devices` lists the host's devices and whether they are
   enabled. `vcam camera add device://default --name desk` creates a device
   camera (one sensor `cam`, one stream `main`) and, when devices are off,
@@ -430,8 +444,9 @@ applies only when the engine lists its capability.
 - **Source.** With `device-cameras`, a client can offer a local device as a
   source: `GET /devices` lists the devices with the `source` to put in a
   sensor, and `POST /devices/probe` gives the formats a sensor's `format`
-  may name. While `enabled` is `false`, turning devices on is a
-  configuration change, so a client can show its plan before applying it.
+  may name. While `enabled` is `false`, a client turns devices on with
+  `PUT /devices` (`dry_run=true` first to show its plan), without reading or
+  sending the whole configuration.
 - **Streams.** Device streams are always encoded; a client does not offer
   `mode: copy` for them. Stream state's `encoder` names the encoder in use.
 - **Encoders.** With `encoders`, `GET /encoders` gives the values a client

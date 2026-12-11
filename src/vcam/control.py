@@ -1909,7 +1909,7 @@ class Controller:
     def reload_v2(self) -> dict[str, Any]:
         return self._v2_plan(self._reload_plan())
 
-    def _edit_v2(
+    def edit_v2(
         self,
         kind: str,
         payload: Any,
@@ -2018,7 +2018,7 @@ class Controller:
             self._check_camera(values, current, None)
             _section(data, "cameras").append(CommentedMap(values))
 
-        return self._edit_v2("v2.camera.create", body, edit, **options)
+        return self.edit_v2("v2.camera.create", body, edit, **options)
 
     def _edit_camera(
         self,
@@ -2040,7 +2040,7 @@ class Controller:
             self._check_camera(values, current, camera_id)
             replace_node(node, values)
 
-        return self._edit_v2(kind, {"id": camera_id, "body": body}, edit, **options)
+        return self.edit_v2(kind, {"id": camera_id, "body": body}, edit, **options)
 
     def replace_camera_v2(
         self, camera_id: str, body: dict[str, Any], **options: Any
@@ -2078,7 +2078,7 @@ class Controller:
                 if isinstance(members, list) and camera_id in members:
                     members.remove(camera_id)
 
-        return self._edit_v2("v2.camera.delete", {"id": camera_id}, edit, **options)
+        return self.edit_v2("v2.camera.delete", {"id": camera_id}, edit, **options)
 
     def put_scene_v2(self, scene_id: str, body: dict[str, Any], **options: Any) -> dict[str, Any]:
         if body.get("id", scene_id) != scene_id:
@@ -2112,14 +2112,14 @@ class Controller:
             else:
                 replace_node(nodes[index], values)
 
-        return self._edit_v2("v2.scene.put", {"id": scene_id, "body": body}, edit, **options)
+        return self.edit_v2("v2.scene.put", {"id": scene_id, "body": body}, edit, **options)
 
     def delete_scene_v2(self, scene_id: str, **options: Any) -> dict[str, Any]:
         def edit(data: CommentedMap, _current: StackV2) -> None:
             nodes = _section(data, "scenes")
             del nodes[_index(nodes, scene_id, "scene")]
 
-        return self._edit_v2("v2.scene.delete", {"id": scene_id}, edit, **options)
+        return self.edit_v2("v2.scene.delete", {"id": scene_id}, edit, **options)
 
     def put_asset_roots_v2(self, body: dict[str, Any], **options: Any) -> dict[str, Any]:
         """Replace ``control.media_roots`` (capability ``asset-roots``).
@@ -2182,7 +2182,7 @@ class Controller:
             if roots or "media_roots" in control:
                 control["media_roots"] = roots
 
-        return self._edit_v2("v2.assets.roots", {"roots": roots}, edit, **options)
+        return self.edit_v2("v2.assets.roots", {"roots": roots}, edit, **options)
 
     def ingest_v2(self, host: str | None = None) -> dict[str, Any]:
         """The ingest and its feeds (capability ``ingest-feeds``).
@@ -2249,7 +2249,7 @@ class Controller:
                 if name in node or value != getattr(defaults, name):
                     node[name] = value
 
-        return self._edit_v2("v2.ingest.put", body, edit, **options)
+        return self.edit_v2("v2.ingest.put", body, edit, **options)
 
     def delete_ingest_v2(self, **options: Any) -> dict[str, Any]:
         """Turn the ingest off. Cameras that read its feeds wait for their source."""
@@ -2257,7 +2257,7 @@ class Controller:
         def edit(data: CommentedMap, _current: StackV2) -> None:
             data.pop("ingest", None)
 
-        return self._edit_v2("v2.ingest.delete", {}, edit, **options)
+        return self.edit_v2("v2.ingest.delete", {}, edit, **options)
 
     def inputs_v2(self) -> tuple[list[dict[str, Any]], str | None]:
         """The saved inputs and the revision they are read at.
@@ -2372,7 +2372,7 @@ class Controller:
                 data.insert(list(data).index("cameras"), "inputs", CommentedSeq())
             _section(data, "inputs").append(CommentedMap(values))
 
-        return self._edit_v2("v2.input.create", body, edit, **options)
+        return self.edit_v2("v2.input.create", body, edit, **options)
 
     def _edit_input(
         self,
@@ -2410,7 +2410,7 @@ class Controller:
             self._check_input(values, current)
             replace_node(node, values)
 
-        return self._edit_v2(kind, {"id": input_id, "body": body}, edit, **options)
+        return self.edit_v2(kind, {"id": input_id, "body": body}, edit, **options)
 
     def replace_input_v2(
         self, input_id: str, body: dict[str, Any], **options: Any
@@ -2464,7 +2464,7 @@ class Controller:
             if not nodes:
                 del data["inputs"]
 
-        return self._edit_v2("v2.input.delete", {"id": input_id}, edit, **options)
+        return self.edit_v2("v2.input.delete", {"id": input_id}, edit, **options)
 
     def resolve_source_v2(self, source: Path | str) -> Path | str:
         """What the engine reads for a sensor source: a saved input becomes its URL."""

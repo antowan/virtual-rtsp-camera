@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import copy
 import stat
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit
@@ -24,6 +25,7 @@ from ruamel.yaml.comments import CommentedMap, CommentedSeq
 from . import devices, encoders
 from .assets import modified_time
 from .config import text_version
+from .config_store import ConfigMigrationRequired
 from .model_v2 import (
     CameraV2,
     InputSpec,
@@ -470,6 +472,29 @@ def device_state(source: str) -> dict[str, Any]:
     except devices.DeviceError:
         found = None
     return {"name": found.name if found else None, "present": found is not None}
+
+
+def switch_devices(enabled: bool) -> Callable[[CommentedMap, StackV2], None]:
+    """The edit of ``PUT /devices``: set ``devices.enabled``, keeping the rest.
+
+    Turning devices off with a device camera declared fails validation
+    (``devices_disabled``), as the same edit in a file would.
+    """
+
+    def edit(data: CommentedMap, _current: StackV2) -> None:
+        node = data.get("devices")
+        if node is None:
+            if not enabled:
+                return  # Off is the default: no section to write.
+            node = CommentedMap()
+            # After the settings that lead a document, before its cameras.
+            leading = sum(1 for key in data if key in ("version", "server", "control", "ingest"))
+            data.insert(leading, "devices", node)
+        if not isinstance(node, CommentedMap):
+            raise ConfigMigrationRequired("write devices as a mapping before editing")
+        node["enabled"] = enabled
+
+    return edit
 
 
 def devices_document(stack: StackV2, host: devices.Devices) -> dict[str, Any]:

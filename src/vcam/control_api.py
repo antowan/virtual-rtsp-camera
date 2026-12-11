@@ -54,6 +54,7 @@ from .control_models import (
     ConfigView,
     Confirmation,
     DescribeRequest,
+    DevicesSwitch,
     EngineAction,
     EngineStatus,
     ErrorEnvelope,
@@ -69,7 +70,13 @@ from .control_models import (
     StreamLink,
     StreamLinks,
 )
-from .control_v2 import API_VERSIONS, CAPABILITIES, DEVICE_CAPABILITY, devices_document
+from .control_v2 import (
+    API_VERSIONS,
+    CAPABILITIES,
+    DEVICE_CAPABILITY,
+    devices_document,
+    switch_devices,
+)
 from .errors import ProbeError
 from .model_v2 import StackV2
 from .models import LOOPBACK_HOSTS, CameraSpec, CameraStack
@@ -1007,6 +1014,26 @@ def _v2_router(controller: Controller) -> APIRouter:
     def list_devices() -> dict[str, Any]:
         # Listing turns no camera on; nothing is listed while devices are off.
         return devices_document(devices_stack(), host_devices())
+
+    @v2.put("/devices", status_code=202, response_model=OperationResult)
+    def put_devices(
+        body: DevicesSwitch,
+        dry_run: bool = False,
+        allow_disruption: bool = False,
+        if_match: str | None = Header(default=None),
+        idempotency_key: str | None = Header(default=None),
+    ) -> JSONResponse:
+        devices_stack()  # 501 when this engine's ffmpeg cannot open devices.
+        return change(
+            controller.edit_v2,
+            "v2.devices.put",
+            {"enabled": body.enabled},
+            switch_devices(body.enabled),
+            dry_run=dry_run,
+            allow_disruption=allow_disruption,
+            if_match=if_match,
+            idempotency_key=idempotency_key,
+        )
 
     @v2.post("/devices/probe")
     def probe_device(body: ProbeSource) -> dict[str, Any]:
