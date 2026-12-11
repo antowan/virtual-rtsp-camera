@@ -392,6 +392,58 @@ def test_api_lists_the_encoders_and_the_doctor_tests_them_again(
             assert stream["encoder"] is None
 
 
+def test_a_running_transcoded_stream_reports_its_encoder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The camera document's stream state names the encoder, `auto` resolved (#127)."""
+    pytest.importorskip("fastapi")
+    from test_control_v2_writes import _client, _owner
+
+    from vcam.models import StreamMode
+    from vcam.mediamtx import ServerInstance
+    from vcam.supervisor import CameraRuntime, ManagedProcess
+
+    text = (
+        "version: 2\n"
+        "control: {enabled: true, port: 0}\n"
+        "cameras:\n"
+        "  - id: front\n"
+        "    sensors: [{id: cam, source: front.mp4}]\n"
+        "    streams:\n"
+        "      - {name: main, sensor: cam, mode: transcode, video: {encoder: auto}}\n"
+        "      - {name: sub, sensor: cam, mode: copy}\n"
+    )
+    monkeypatch.setattr("shutil.which", lambda tool: f"/usr/bin/{tool}")
+    with detector(FakeFfmpeg()):
+        owner = _owner(tmp_path, monkeypatch, text)
+        supervisor = owner.supervisor
+        cameras = supervisor.stack.cameras
+        instance = ServerInstance(rtsp_port=8554, api_port=9997, rtp_port=8000, cameras=cameras)
+        for camera in cameras:
+            transcode = camera.name.endswith("main")
+            supervisor.runtimes.append(
+                CameraRuntime(
+                    camera=camera,
+                    instance=instance,
+                    mode=StreamMode.TRANSCODE if transcode else StreamMode.COPY,
+                    info=None,
+                    read_url="rtsp://127.0.0.1:8554/" + camera.name,
+                    read_url_with_credentials="rtsp://127.0.0.1:8554/" + camera.name,
+                    process=ManagedProcess(camera.name, ["true"], "publisher"),
+                )
+            )
+        supervisor.engine_state = "running"
+        owner.tick(supervisor)
+        with _client(owner) as client:
+            streams = client.get("cameras/front").json()["camera"]["state"]["streams"]
+    assert {s["name"]: s["encoder"] for s in streams} == {
+        "main": "h264_videotoolbox",
+        "sub": None,
+    }
+    health = {c["name"]: c["encoder"] for c in supervisor.health_snapshot()["cameras"]}
+    assert health == {"front/main": "h264_videotoolbox", "front/sub": None}
+
+
 def test_client_and_cli_report_the_engines_encoders(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

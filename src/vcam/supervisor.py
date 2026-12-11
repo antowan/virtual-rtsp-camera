@@ -367,6 +367,13 @@ class CameraRuntime:
     """Drives the dropout cycle of a flaky camera, None otherwise."""
     generation: str = field(default_factory=lambda: uuid.uuid4().hex)
 
+    @property
+    def encoder(self) -> str | None:
+        """The encoder a transcoded stream runs, with `auto` resolved; None for a copy."""
+        if self.mode is not StreamMode.TRANSCODE:
+            return None
+        return encoders.resolve(self.camera.video, on_clock=self.camera.sync_group is not None)
+
 
 @dataclass
 class ReplayRuntime:
@@ -2015,13 +2022,7 @@ class Supervisor:
                     "name": runtime.camera.name,
                     "url": runtime.read_url,
                     "mode": runtime.mode.value,
-                    "encoder": (
-                        encoders.resolve(
-                            runtime.camera.video, on_clock=runtime.camera.sync_group is not None
-                        )
-                        if runtime.mode is StreamMode.TRANSCODE
-                        else None
-                    ),
+                    "encoder": runtime.encoder,
                     "source": display_source(runtime.camera.source),
                     "state": self._camera_state(runtime),
                     "running": runtime.process.running,
