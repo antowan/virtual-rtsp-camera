@@ -756,7 +756,7 @@ class CameraStack(BaseModel):
         The replay runs its own RTSP server on its own port (not the shared
         MediaMTX instance).
         """
-        display_host = host or self.display_host()
+        display_host = host or self.display_host(replay.host)
         credentials = ""
         auth = self.replay_auth(replay)
         if with_credentials and auth is not None:
@@ -791,8 +791,11 @@ class CameraStack(BaseModel):
         """Credentials a reader of ``camera`` needs: its own, else the server's."""
         return camera.auth or self.server.auth
 
-    def display_host(self) -> str:
-        """Hostname to use in URLs (127.0.0.1 if server is bound to all interfaces)."""
-        if self.server.host in ("0.0.0.0", "::", ""):
-            return "127.0.0.1"
-        return self.server.host
+    def display_host(self, bind: str | None = None) -> str:
+        """Hostname to use in URLs (127.0.0.1 if the server is bound to all interfaces).
+
+        ``bind`` is a listener's own address, such as the capture server's, in
+        place of ``server.host``.
+        """
+        host = bind or self.server.host
+        return "127.0.0.1" if host in ("0.0.0.0", "::", "") else host

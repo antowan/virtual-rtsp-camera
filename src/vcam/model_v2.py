@@ -7,6 +7,7 @@ the stream's path, and every camera clock or active scene into one sync group.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
@@ -56,6 +57,10 @@ InputKind = Literal["network", "file", "capture"]
 DEFAULT_CAPTURE_PORT = 8600
 #: ``captures.max_memory`` when unset: 2 GB (decimal), as the docs give it.
 DEFAULT_CAPTURE_MEMORY = 2_000_000_000
+#: An IPv4 address or a host name: the capture server listens on IPv4.
+HOST_RE = re.compile(
+    r"[A-Za-z0-9]([A-Za-z0-9-]{0,62}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,62}[A-Za-z0-9])?)*"
+)
 
 
 def _check_id(value: str, what: str) -> str:
@@ -588,6 +593,14 @@ class CapturesSpec(BaseModel):
         default=None,
         description="Listen address, `server.host` when unset; loopback is always served too",
     )
+
+    @field_validator("host")
+    @classmethod
+    def _check_host(cls, value: str | None) -> str | None:
+        if value is not None and (":" in value or not HOST_RE.fullmatch(value)):
+            raise ValueError("captures.host must be an IPv4 address or a host name")
+        return value
+
     max_memory: ByteSize = Field(
         default=ByteSize(DEFAULT_CAPTURE_MEMORY),
         gt=0,

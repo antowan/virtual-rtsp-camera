@@ -1050,7 +1050,7 @@ class ReplayServer:
 
 def _listens_on_loopback(host: str) -> bool:
     """Whether a listener on ``host`` already accepts readers at ``127.0.0.1``."""
-    return host in ("", "0.0.0.0", "::", "::1", "localhost") or _is_loopback(host)
+    return host in ("", "0.0.0.0", "127.0.0.1", "localhost")
 
 
 def _is_loopback(peer: str) -> bool:

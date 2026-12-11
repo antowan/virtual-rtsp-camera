@@ -137,6 +137,8 @@ class V2Views:
     ) -> None:
         self.stack, self.target, self.snapshot = stack, target, snapshot
         self.host = host or target.display_host()
+        #: Exact streams are on the capture server, which may listen elsewhere.
+        self.capture_host = host or target.display_host(stack.captures.host)
         #: Where relative file paths are read: beside the configuration.
         self.base_dir = base_dir or Path.cwd()
         self._file_users: dict[Path, list[dict[str, str]]] | None = None
@@ -150,8 +152,8 @@ class V2Views:
     def port(self, camera: CameraV2) -> int:
         return camera.port or self.target.server.rtsp_port
 
-    def url(self, port: int, path: str) -> str:
-        return f"rtsp://{self.host}:{port}/{path}"
+    def url(self, port: int, path: str, *, exact: bool = False) -> str:
+        return f"rtsp://{self.capture_host if exact else self.host}:{port}/{path}"
 
     def v1_camera(self, camera: CameraV2, stream: StreamSpec) -> CameraSpec | None:
         return self.v1_cameras.get((self.port(camera), camera.stream_path(stream)))
@@ -165,7 +167,8 @@ class V2Views:
         asks this stream's readers for: the camera's own, else the server's.
         """
         port, path = self.stack.stream_port(camera, stream), camera.stream_path(stream)
-        host = self.target.display_host()
+        # The capture server always listens on loopback as well.
+        host = "127.0.0.1" if camera.is_exact(stream) else self.target.display_host()
         if ":" in host:
             host = f"[{host}]"
         auth = camera.auth or self.target.server.auth
@@ -219,7 +222,7 @@ class V2Views:
             "status": status,
             "effective_mode": "exact",
             "encoder": None,
-            "url": self.url(port, path),
+            "url": self.url(port, path, exact=True),
             "generation": None,
             "restarts": live.get("restarts", 0) if live else 0,
             "last_error": live.get("last_error") if live else None,
@@ -384,7 +387,9 @@ class V2Views:
                         "stream": stream.name,
                         "kind": "camera",
                         "url": self.url(
-                            self.stack.stream_port(camera, stream), camera.stream_path(stream)
+                            self.stack.stream_port(camera, stream),
+                            camera.stream_path(stream),
+                            exact=camera.is_exact(stream),
                         ),
                     }
                     for stream in camera.streams
@@ -895,7 +900,10 @@ def impact(
                 entry["reason"] = regrouped[camera_id]
                 if entry["reason"] not in reasons:
                     reasons.append(entry["reason"])
-            elif now.kind == "capture" and before.captures != after.captures:
+            elif now.kind == "capture" and (before.captures.port, before.captures.host) != (
+                after.captures.port,
+                after.captures.host,
+            ):
                 # A new captures.port or captures.host restarts every program.
                 entry["reason"] = "the capture server's settings change"
                 if entry["reason"] not in reasons:

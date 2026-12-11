@@ -852,3 +852,95 @@ def test_an_engine_over_the_memory_cap_does_not_start(tmp_path: Path) -> None:
     runtime = Supervisor(served, None, work_dir=tmp_path / "runtime")
     with pytest.raises(SupervisorError, match=r"over captures\.max_memory"):
         runtime.prepare()
+
+
+def test_exact_stream_urls_name_the_capture_servers_address() -> None:
+    doc = stack(
+        capture("lobby", {"name": "main", "sensor": "cam"}, SUB),
+        server={"host": "192.0.2.10"},
+        captures={"host": "192.0.2.20"},
+    )
+    served = to_v1(doc)
+    views = V2Views(doc, served, {})
+    camera = views.camera(doc.cameras[0])
+    assert [s["url"] for s in camera["state"]["streams"]] == [
+        "rtsp://192.0.2.20:8600/lobby/main",
+        "rtsp://192.0.2.10:8554/lobby/sub",
+    ]
+    assert [link["url"] for link in views.urls(False)] == [
+        "rtsp://192.0.2.20:8600/lobby/main",
+        "rtsp://192.0.2.10:8554/lobby/sub",
+    ]
+    # The engine reads an exact stream on loopback, which the capture server always serves.
+    assert views.local_url(doc.cameras[0], doc.cameras[0].streams[0]).startswith(
+        "rtsp://127.0.0.1:8600/"
+    )
+    program = next(replay for replay in served.replays if replay.capture)
+    assert served.replay_url(program, with_credentials=False).startswith("rtsp://192.0.2.20:8600/")
+    # A caller's own host name wins, as for every other URL.
+    assert (
+        V2Views(doc, served, {}, host="cams.local")
+        .urls(False)[0]["url"]
+        .startswith("rtsp://cams.local:8600/")
+    )
+
+
+@pytest.mark.parametrize("host", ["127.0.0.2", "192.0.2.20"])
+def test_a_capture_server_on_another_address_also_listens_on_127_0_0_1(host: str) -> None:
+    from vcam.rtsp_replay import _listens_on_loopback
+
+    assert not _listens_on_loopback(host)
+    for served in ("0.0.0.0", "127.0.0.1", "localhost", ""):
+        assert _listens_on_loopback(served)
+
+
+@pytest.mark.parametrize("host", ["::1", "fe80::1", "bad host", "-x.example"])
+def test_captures_host_is_an_ipv4_address_or_a_host_name(host: str) -> None:
+    with pytest.raises(ValidationError, match="IPv4 address or a host name"):
+        stack(capture(), captures={"host": host})
+    stack(capture(), captures={"host": "cams.example.com"})
+
+
+def test_admission_refuses_a_captures_host_this_machine_does_not_have() -> None:
+    from vcam.errors import SupervisorError
+    from vcam.reconcile import check_listeners
+
+    served = to_v1(stack(capture(), captures={"host": "192.0.2.77"}))  # TEST-NET-1
+    with pytest.raises(SupervisorError, match="not an address of this machine"):
+        check_listeners(served, owned={8600}, control_port=None)
+
+
+def test_derived_streams_restart_with_their_capture_program() -> None:
+    before = stack(capture("lobby", {"name": "main", "sensor": "cam"}, SUB))
+    after = stack(
+        capture("lobby", {"name": "main", "sensor": "cam"}, SUB), captures={"host": "127.0.0.1"}
+    )
+    plan = plan_changes(to_v1(before), to_v1(after))
+    assert plan.replays_updated == ((8600, "lobby/cam"),)
+    assert plan.restarted == ((8554, "lobby/sub"),)
+    assert not plan.disruptive_reasons
+
+
+def test_a_memory_cap_alone_gives_no_capture_server_reason() -> None:
+    before = stack(capture())
+    after = stack(capture(), captures={"max_memory": "1GB"})
+    report = impact(before, after, plan_changes(to_v1(before), to_v1(after)), ports=(8554, 8554))
+    assert all("reason" not in camera for camera in report["cameras"])
+
+
+def test_converting_replays_over_the_memory_cap_is_refused(tmp_path: Path) -> None:
+    from vcam.config import replays_to_cameras
+    from vcam.errors import ConfigError
+
+    (tmp_path / "big.pcap").write_bytes(b"\0" * 2000)
+    text = (
+        "version: 2\n"
+        "captures: {max_memory: 10kB}\n"
+        "cameras: []\n"
+        "replays:\n"
+        "  - {id: big, source: big.pcap, port: 8601}\n"
+    )
+    with pytest.raises(ConfigError, match=r"raise captures\.max_memory"):
+        replays_to_cameras(text, tmp_path / "cameras.yaml")
+    converted = replays_to_cameras(text.replace("10kB", "1MB"), tmp_path / "cameras.yaml")
+    assert "big" in converted.text

@@ -123,6 +123,9 @@ def check_listeners(target: CameraStack, owned: set[int], control_port: int | No
     if target.ingest:
         ports[target.ingest.rtsp_port] = target.ingest.host
     capture = {r.port for r in target.enabled_replays if r.capture}
+    for bind in {r.host for r in target.enabled_replays if r.capture and r.host}:
+        if not _port_is_free(0, host=bind):  # Binding port 0 fails for a foreign address.
+            raise SupervisorError(f"captures.host {bind} is not an address of this machine")
     for port, host in ports.items():
         # On BSD, probing a wildcard alone can miss an existing loopback bind.
         # Our local publishers must also be able to reach this listener on loopback.
@@ -504,10 +507,19 @@ def scope(plan: ChangePlan, current: CameraStack, target: CameraStack) -> Change
     ]
     reformed = sorted({c.sync_group for c in touched if c.sync_group is not None})
     sensors = {c.sensor for c in touched if c.sensor is not None}
+    # A capture program that restarts takes its derived streams' upstream with it.
+    upstreams = {
+        f"rtsp://127.0.0.1:{replay.port}/{replay.internal_path}"
+        for replay in target.enabled_replays
+        if replay.internal and (replay.port, replay.name) in plan.replays_updated
+    }
     restarted = tuple(
         key
         for key, camera in after.items()
-        if key not in changed and (camera.sync_group in reformed or camera.sensor in sensors)
+        if key not in changed
+        and (
+            camera.sync_group in reformed or camera.sensor in sensors or camera.source in upstreams
+        )
     )
     replays_changed = {*plan.replays_added, *plan.replays_updated}
     replays_restarted = tuple(

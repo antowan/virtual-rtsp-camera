@@ -195,6 +195,13 @@ def replays_to_cameras(
         ) from exc
     except NotServableError as exc:
         raise ConfigError(f"{where}: {exc}") from exc
+    from .reconcile import capture_memory_rejections
+
+    base = path.parent if path is not None else Path.cwd()
+    if over := capture_memory_rejections(_resolve_sources(served.model_copy(), base), set()):
+        raise ConfigError(
+            f"{where}: {over[0].reason}; raise captures.max_memory before converting its replays"
+        )
 
     host = served.display_host()
     changes: list[ReaderChange] = []

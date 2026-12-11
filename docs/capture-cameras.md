@@ -169,13 +169,15 @@ Rule 6 of the model, "A camera has one RTSP port", becomes:
 | Field | Default | Notes |
 | --- | --- | --- |
 | `captures.port` | `8600` | Must differ from every camera, server and replay port |
-| `captures.host` | `server.host` | The address the capture server listens on. When it is one address other than loopback, the server also listens on `127.0.0.1` at the same port, for derived streams |
+| `captures.host` | `server.host` | The address the capture server listens on: an IPv4 address of this machine or a host name. Unless it is `0.0.0.0` or `127.0.0.1`, the server also listens on `127.0.0.1` at the same port, for derived streams. Exact-stream URLs name it |
 | `captures.max_memory` | `2GB` | Cap on the parsed captures the capture server holds, as bytes or with a unit (`512MB`, `1GiB`) |
 
-A new `captures.host` restarts every capture camera, like a new
-`captures.port`; the plan gives them the reason `the capture server's
-settings change`. A new `captures.max_memory` restarts nothing: admission
-checks the next plans against it.
+A new `captures.host` restarts every capture camera, derived streams
+included, like a new `captures.port`; the plan gives them the reason `the
+capture server's settings change`. A plan whose `captures.host` is not an
+address of this machine is refused with `409 listener_unavailable`. A new
+`captures.max_memory` restarts nothing: admission checks the next plans
+against it.
 
 `captures` is a top-level section, not part of `server`, so changing it
 restarts only the capture cameras and never the engine. The capture server
@@ -230,7 +232,8 @@ to align them is left for later.
   `captures.max_memory` with `capture_memory_exceeded`. The rejection names
   the capture cameras the change adds or edits, or every capture camera when
   the change edits none (a lowered cap, a capture file that grew). An engine
-  started over the cap does not start.
+  started over the cap does not start, and `vcam config migrate
+  --replays-to-cameras` refuses a conversion that would be over it.
 - **Failure.** If the capture server crashes, every exact stream drops and
   every program restarts with the server. The supervisor restarts it with the
   same backoff as MediaMTX. A derived stream that fails `max_restarts` times
