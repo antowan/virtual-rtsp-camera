@@ -37,13 +37,11 @@ runner or no steps is a runner shortage: re-run it, do not change code for it.
 
 ## Architecture and decisions
 
-- The maintainers keep the architecture diagrams and the decision records in a private repository,
-  `antowan/vcam-docs` (`architecture/engine/`, `adr/`). The `vcam-deliver` skill has its local path. Read the part
-  you touch before changing it. Nothing from it is copied here.
+- The maintainers keep the architecture diagrams and the decision records in a private repository; the `vcam-deliver`
+  skill knows where. Read the part you touch before changing it. Nothing from it is copied here.
 - An accepted decision record prevails over generic advice from a review, a skill or a common practice: cite it
   instead of "fixing" it. A change that alters the structure, departs from common practice on purpose or sets a new
-  rule comes with a docs PR on a branch of the same name that updates the diagrams or adds the record. The docs PR
-  links this one; this PR does not link back.
+  rule comes with a docs change there, on a branch of the same name. Nothing here links to it.
 - Design for a solid, plain foundation: small cohesive modules with one reason to change, composition over
   inheritance, `Protocol`s at the seams that really vary (sources, encoders, transports), dependencies passed in rather
   than reached for, domain logic kept apart from the CLI, HTTP, filesystem and subprocesses, data as typed models,
@@ -51,6 +49,20 @@ runner or no steps is a runner shortage: re-run it, do not change code for it.
   prospect of a second, no pattern for its own sake, no layer that only forwards calls. Several modules are over 2000
   lines (`control.py`, `cli.py`, `supervisor.py`, `control_cli.py`): do not grow them; split along the lines the
   architecture docs draw when a change touches them.
+
+## This repository is public
+
+Nothing private goes into a commit, a commit message, a PR, an issue, a comment or a release note here: no local
+paths (a home folder or a user name in a path), no names of or links to private repositories, issues or documents,
+no private hosts or personal e-mail addresses, no mention of private client applications.
+
+- `scripts/check-public.py` finds them. It reads extra private terms from `~/.config/vcam/private-terms` (never
+  committed). A line that must stay can carry the marker `public-ok`.
+- Git hooks run it on every commit, commit message and push: run `git config core.hooksPath .githooks` once per
+  clone. `scripts/preflight.sh` runs it as its `public` step.
+- Claude Code runs it before any `gh` command that publishes text here (`.claude/settings.json` hook). Write PR and
+  issue text to a file and pass it with `--body-file`, so the check sees it.
+- A leak already pushed is reported to the maintainer, not fixed by rewriting history.
 
 ## Docs
 

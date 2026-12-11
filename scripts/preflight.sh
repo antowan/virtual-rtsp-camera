@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Run CI's checks on this machine before pushing or opening a pull request.
 #
-#   scripts/preflight.sh                 lint, types and the test suite
+#   scripts/preflight.sh                 no private information, lint, types and the test suite
 #   scripts/preflight.sh --live          ... plus the live RTSP checks (ffmpeg)
 #   scripts/preflight.sh --docker        ... plus the image build and smoke tests
 #   scripts/preflight.sh --in-docker     run the test suite in the image's test stage
 #                                        (Linux, its own ports) instead of on this machine
 #   scripts/preflight.sh --all           everything above
-#   scripts/preflight.sh --only live     one step: lint | types | tests | tests-docker | live | docker
+#   scripts/preflight.sh --only live     one step: public | lint | types | tests | tests-docker | live | docker
 #   scripts/preflight.sh --python 3.11   test with another Python (default: the project's)
 #
 # CI runs these checks too (ci.yml, on Ubuntu and macOS); running them here
@@ -17,7 +17,7 @@ set -uo pipefail
 
 cd "$(dirname "$0")/.." || exit 2
 
-steps=(lint types tests)
+steps=(public lint types tests)
 python=""
 in_docker=0
 while (($#)); do
@@ -25,7 +25,7 @@ while (($#)); do
         --live) steps+=(live) ;;
         --docker) steps+=(docker) ;;
         --in-docker) in_docker=1 ;;
-        --all) steps=(lint types tests live docker) ;;
+        --all) steps=(public lint types tests live docker) ;;
         --only) steps=("${2:?--only needs a step}"); shift ;;
         --python) python="${2:?--python needs a version}"; shift ;;
         -h | --help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
@@ -58,6 +58,7 @@ LIVE_TESTS='control_cli_adds_camera or control_requires_confirmation or inline_c
 
 step() {
     case "$1" in
+        public) python3 scripts/check-public.py ;;
         lint) run ruff check . && run ruff format --check . ;;
         types) run mypy ;;
         tests) ports_free && run pytest -q ;;

@@ -25,8 +25,25 @@
       "Bash(gh issue create:*)",
       "Bash(gh run list:*)",
       "Bash(gh run view:*)",
-      "Bash(gh run rerun:*)"
+      "Bash(gh run rerun:*)",
+      "Bash(python3 scripts/check-public.py:*)"
     ],
-    "deny": ["Bash(gh pr merge:*)", "Bash(git push origin main:*)"]
+    "deny": [
+      "Bash(gh pr merge:*)",
+      "Bash(git push origin main:*)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$CLAUDE_PROJECT_DIR/scripts/check-public.py\" --claude-hook"
+          }
+        ]
+      }
+    ]
   }
 }
