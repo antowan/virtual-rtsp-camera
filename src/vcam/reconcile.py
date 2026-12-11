@@ -14,7 +14,7 @@ from typing import Any
 
 from pydantic import ByteSize
 
-from .errors import ProbeError, SupervisorError, VcamError
+from .errors import CaptureTooLarge, ProbeError, SupervisorError, VcamError
 from .mediamtx import _port_is_free
 from .models import CameraSpec, CameraStack, ReplaySpec
 from .probe import MediaInfo, probe
@@ -147,6 +147,8 @@ class MediaAdmission:
     synchronized: dict[Path, CopySource] = field(default_factory=dict)
     loops: dict[tuple[Path, Path | None], tuple[float, float | None]] = field(default_factory=dict)
     """Per capture and SDP override: loop length and frame interval in seconds."""
+    video: dict[tuple[Path, Path | None], bool] = field(default_factory=dict)
+    """Per capture and SDP override: whether it holds a video track."""
 
 
 #: Frame interval assumed for a scene of replays whose video timing is unknown.
@@ -191,6 +193,7 @@ def preflight(
         if key not in admission.loops:
             source = load(replay.source, sdp_override=replay.sdp)
             admission.loops[key] = (scene_loop_length(source), frame_interval(source))
+            admission.video[key] = any(t.media_type == "video" for t in source.tracks)
         return admission.loops[key]
 
     changed = set(plan.added + plan.updated + plan.restarted)
@@ -249,6 +252,21 @@ def preflight(
                 if replay.sdp and replay.sdp not in admission.stamps:
                     admission.stamps[replay.sdp] = file_stamp(replay.sdp)
                 loop_of(replay)
+                if replay.internal and not admission.video[(replay.source, replay.sdp)]:
+                    reason = "derived streams need a video track, and the capture has none"
+                    rejections.append(
+                        Rejection("capture_no_video", reason, replay=(replay.port, replay.name))
+                    )
+            except CaptureTooLarge as exc:
+                if not replay.capture:  # Replays keep the code they always had.
+                    reason, code = "cannot read the capture", "unreadable_source"
+                else:
+                    size, limit = (ByteSize(n).human_readable(decimal=True) for n in exc.sizes)
+                    reason = (
+                        f"the capture is {size}, over the {limit} limit (VCAM_MAX_CAPTURE_BYTES)"
+                    )
+                    code = "capture_too_large"
+                rejections.append(Rejection(code, reason, replay=(replay.port, replay.name)))
             except (VcamError, OSError, ValueError):
                 rejections.append(
                     Rejection(

@@ -43,8 +43,6 @@ Not yet implemented, each a later addition:
 
 - The sensor field `track`: derived streams decode the capture's first video
   track (#111).
-- The reason codes `capture_too_large` and `capture_no_video`, and `loops` in
-  exact-stream state (#112).
 
 ## Goal
 
@@ -222,10 +220,12 @@ to align them is left for later.
   found no source backed off for up to 30 s. A program that restarts also restarts its
   derived streams, which get a fresh session instead of a timeout.
 - **Admission** probes the capture with `probe_capture`, as `/api/v2/assets`
-  already does. It refuses a file that cannot be parsed (`unreadable_source`).
-  *Not yet implemented:* a file over the existing capture size limit
-  (`capture_too_large`), and a capture with no video track when the camera
-  has derived streams (`capture_no_video`).
+  already does. It refuses a file that cannot be parsed (`unreadable_source`),
+  a file over the capture size limit, `VCAM_MAX_CAPTURE_BYTES` (256 MB by
+  default; `capture_too_large`), and a capture with no video track when the
+  camera has derived streams (`capture_no_video`). A camera with only an
+  exact stream relays every track as recorded, so an audio-only capture is
+  admitted. Replays keep `unreadable_source` for a file over the limit.
 - **Memory.** The server keeps every capture parsed in RAM, about six times
   its file size. Plans report the estimate (see [Control API v2](#control-api-v2)),
   and admission refuses a stack that would take the capture server over
@@ -261,8 +261,10 @@ Capability `capture-cameras`. Engines without it keep the 0.8.0 behaviour: a
 - **Streams.** A read-only `exact: true` marks the exact stream. Its `port` is
   the capture port, and `GET /urls` lists it with that port.
 - **State.** `state.streams[]` of an exact stream gives the program's
-  `status`, `readers` and `late_packets`, the count the replay server
-  already logs as a warning (`loops` is not yet implemented).
+  `status`, `readers`, `late_packets` (the count the replay server already
+  logs as a warning) and `loops`, the loops its timeline has completed since
+  the program started (or since its scene's epoch), whether read or not. The
+  capture server reports them every second, so they can lag a little.
 - **Actions.** `start`, `stop` and `restart` on a capture camera act on its
   program and its derived streams. They still affect only their target camera.
 - **Plans** list the program of each capture camera that is added, changed or

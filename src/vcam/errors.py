@@ -35,6 +35,15 @@ class ReplaySourceError(VcamError):
     """Replay source initialization or playback failed."""
 
 
+class CaptureTooLarge(ReplaySourceError):
+    """A capture over the size limit (``VCAM_MAX_CAPTURE_BYTES``)."""
+
+    def __init__(self, message: str, size: int, limit: int) -> None:
+        super().__init__(message)
+        self.sizes = (size, limit)
+        """The capture's size and the limit, in bytes."""
+
+
 class RtspFramingError(VcamError):
     """RTSP message parsing or framing error."""
 

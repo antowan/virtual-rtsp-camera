@@ -200,6 +200,7 @@ class CaptureServer:
                 "spec": spec_hash(spec),
                 "readers": self.server.readers(name),
                 "late_packets": program.late_packets,
+                "loops": program.shared.loops(time.monotonic_ns()) if program.shared else 0,
             }
         return {"pid": os.getpid(), "port": self.server.port, "programs": report}
 

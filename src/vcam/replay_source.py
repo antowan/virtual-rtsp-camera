@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import rtp, sdp
-from .errors import ReplaySourceError
+from .errors import CaptureTooLarge, ReplaySourceError
 from .pcap import Datagram, PcapError, iter_datagrams
 from .rtsp_messages import (
     InterleavedFrame,
@@ -401,11 +401,13 @@ def _check_capture_size(capture: Path) -> None:
         return  # iter_datagrams reports a missing or unreadable file properly
     limit = _max_capture_bytes()
     if size > limit:
-        raise ReplaySourceError(
+        raise CaptureTooLarge(
             f"{capture} is {size / 1e6:.0f} MB, over the {limit / 1e6:.0f} MB replay "
             f"limit; loading it would need roughly {size * LOAD_MEMORY_FACTOR / 1e9:.1f} GB "
             "of memory. Trim it (`editcap -A/-B`, or a tighter tcpdump filter) or raise "
-            f"${MAX_CAPTURE_BYTES_ENV}"
+            f"${MAX_CAPTURE_BYTES_ENV}",
+            size,
+            limit,
         )
 
 

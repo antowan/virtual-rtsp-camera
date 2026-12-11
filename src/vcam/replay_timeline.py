@@ -163,6 +163,12 @@ class SharedTimeline:
         """Wall-clock seconds between the starts of two loops."""
         return self.loop_period / self.speed
 
+    def loops(self, now_ns: int) -> int:
+        """Loops completed by ``now_ns`` (on ``time.monotonic_ns``), whether read or not."""
+        if self.period <= 0 or now_ns <= self.epoch_ns:
+            return 0
+        return int((now_ns - self.epoch_ns) / 1e9 // self.period)
+
     def start_ns(self, join: Join) -> int:
         """When the first packet of ``join`` is due, on ``time.monotonic_ns``."""
         offset = self.source.timeline[join.position].offset / self.speed

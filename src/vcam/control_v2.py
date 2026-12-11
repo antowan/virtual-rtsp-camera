@@ -229,6 +229,7 @@ class V2Views:
             "reason": None,
             "readers": live.get("readers") if live else None,
             "late_packets": live.get("late_packets") if live else None,
+            "loops": live.get("loops") if live else None,
         }
 
     # -- resources ----------------------------------------------------------------
