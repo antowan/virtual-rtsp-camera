@@ -1,0 +1,3 @@
+#!/bin/sh
+# Refuse a commit that adds private information to this public repository.
+exec python3 "$(git rev-parse --show-toplevel)/scripts/check-public.py" --staged

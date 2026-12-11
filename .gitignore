@@ -22,3 +22,7 @@ videos/
 
 # OS
 .DS_Store
+
+# Claude Code: per-machine settings and worktrees (the shared .claude/settings.json is committed)
+.claude/settings.local.json
+.claude/worktrees/

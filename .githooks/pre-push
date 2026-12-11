@@ -1,0 +1,15 @@
+#!/bin/sh
+# Check every commit about to be pushed: its added lines and its message.
+root="$(git rev-parse --show-toplevel)"
+zero=0000000000000000000000000000000000000000
+status=0
+while read -r _local_ref local_sha _remote_ref remote_sha; do
+    [ "$local_sha" = "$zero" ] && continue # a deletion
+    if [ "$remote_sha" = "$zero" ]; then
+        base="$(git merge-base origin/main "$local_sha" 2>/dev/null)" || continue
+    else
+        base="$remote_sha"
+    fi
+    python3 "$root/scripts/check-public.py" --range "$base..$local_sha" || status=1
+done
+exit $status
