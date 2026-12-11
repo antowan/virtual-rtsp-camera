@@ -413,7 +413,7 @@ def test_a_running_transcoded_stream_reports_its_encoder(
         "      - {name: sub, sensor: cam, mode: copy}\n"
     )
     monkeypatch.setattr("shutil.which", lambda tool: f"/usr/bin/{tool}")
-    with detector(FakeFfmpeg()):
+    with detector(FakeFfmpeg()) as made:
         owner = _owner(tmp_path, monkeypatch, text)
         supervisor = owner.supervisor
         cameras = supervisor.stack.cameras
@@ -432,15 +432,20 @@ def test_a_running_transcoded_stream_reports_its_encoder(
                 )
             )
         supervisor.engine_state = "running"
-        owner.tick(supervisor)
-        with _client(owner) as client:
-            streams = client.get("cameras/front").json()["camera"]["state"]["streams"]
-    assert {s["name"]: s["encoder"] for s in streams} == {
-        "main": "h264_videotoolbox",
-        "sub": None,
-    }
-    health = {c["name"]: c["encoder"] for c in supervisor.health_snapshot()["cameras"]}
-    assert health == {"front/main": "h264_videotoolbox", "front/sub": None}
+
+        def reported() -> dict[str, str | None]:
+            owner.tick(supervisor)
+            with _client(owner) as client:
+                streams = client.get("cameras/front").json()["camera"]["state"]["streams"]
+            return {s["name"]: s["encoder"] for s in streams}
+
+        # The monitor thread never runs detection itself: `auto` waits for a kept result.
+        assert reported() == {"main": None, "sub": None}
+        assert made.known() is None
+        made.detection()
+        assert reported() == {"main": "h264_videotoolbox", "sub": None}
+        health = {c["name"]: c["encoder"] for c in supervisor.health_snapshot()["cameras"]}
+        assert health == {"front/main": "h264_videotoolbox", "front/sub": None}
 
 
 def test_client_and_cli_report_the_engines_encoders(

@@ -372,7 +372,8 @@ class CameraRuntime:
         """The encoder a transcoded stream runs, with `auto` resolved; None for a copy."""
         if self.mode is not StreamMode.TRANSCODE:
             return None
-        return encoders.resolve(self.camera.video, on_clock=self.camera.sync_group is not None)
+        on_clock = self.camera.sync_group is not None
+        return encoders.resolve_known(self.camera.video, on_clock=on_clock)
 
 
 @dataclass
