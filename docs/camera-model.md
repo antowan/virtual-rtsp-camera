@@ -1415,7 +1415,7 @@ feature is in parentheses.
   camera's `auth` replaces `server.auth` for its streams through
   path-scoped MediaMTX reader permissions, changed in place without restarting
   publishers.
-- **5b. Recordings** (`recordings`), proposed in [Recordings](recordings.md).
+- **5b. Recordings** (`recordings`), proposed in [Recordings](proposals/recordings.md).
 - **Capture cameras** (`capture-cameras`), in 0.9.0, described in
   [Capture cameras](capture-cameras.md): a network capture becomes a
   sensor source next to files and live URLs, with an exact stream on a shared
@@ -1427,7 +1427,7 @@ feature is in parentheses.
   attached to the engine's host becomes a sensor source (`device-cameras`,
   proposed).
 - **Destinations** (`destinations`), proposed in
-  [Destinations](destinations.md): the engine sends a stream to a service
+  [Destinations](proposals/destinations.md): the engine sends a stream to a service
   outside it, such as a YouTube live stream or an RTMP server, started and
   stopped by an action.
 - **Input catalog** (`asset-roots`, `ingest-feeds`, `network-inputs`,
@@ -1441,10 +1441,9 @@ feature is in parentheses.
   gives a thumbnail and a short clip of each input (`input-previews`). All
   six are implemented. The engine also shows what each camera stream
   publishes the same way (`camera-previews`).
-- Planned next: network faults and ONVIF identity.
+- Network faults (#115) and ONVIF identity (#116) are next to be designed.
 
 ## Open questions
 
-- Mixing live and file sensors in one camera.
-- Audio on synchronized sensors.
-- Uploading media through the API.
+Mixing live and file sensors in one camera, audio on synchronized sensors, and
+uploading media through the API are open; see #121.

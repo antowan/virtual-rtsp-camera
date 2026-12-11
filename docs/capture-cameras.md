@@ -5,7 +5,7 @@
 > It adds to the [camera model v2](camera-model.md) under the new capability
 > `capture-cameras`, following its [compatibility rules](camera-model.md#compatibility):
 > a new `kind` value, new optional fields, no change to existing behaviour.
-> It shipped with per-camera credentials (5a); [recordings](recordings.md)
+> It shipped with per-camera credentials (5a); [recordings](proposals/recordings.md)
 > (5b) are still proposed.
 
 ## Implementation status
@@ -39,11 +39,12 @@ Changed from the proposal:
 
 Not yet implemented, each a later addition:
 
-- `captures.host`, `captures.max_memory` and the plan's memory estimate.
+- `captures.host`, `captures.max_memory` and the plan's memory estimate
+  (#110).
 - The sensor field `track`: derived streams decode the capture's first video
-  track.
+  track (#111).
 - The reason codes `capture_too_large` and `capture_no_video`, and `loops` in
-  exact-stream state.
+  exact-stream state (#112).
 
 ## Goal
 

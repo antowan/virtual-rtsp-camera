@@ -2,12 +2,11 @@
 
 > **Status: partly implemented.** Encoder detection (`encoders`) is
 > implemented, as [Encoders](camera-model.md#encoders) describes; device
-> cameras (`device-cameras`) are proposed. It adds to the
+> cameras (`device-cameras`) are proposed (#106). It adds to the
 > [camera model v2](camera-model.md) under two new capabilities, `encoders`
 > and `device-cameras`, following its
 > [compatibility rules](camera-model.md#compatibility): a new `kind` value,
 > new optional fields, new endpoints, no change to existing behaviour.
-> Target: a release after 0.10.0.
 
 ## Goal
 
@@ -54,7 +53,7 @@ Out of scope:
 - **A device sensor is live.** It has no timeline: no loop, no offset, no
   scene. Rule 5 of the model already says so for live URLs.
 - **Everything after the encoder is unchanged.** Paths, ports, credentials
-  (5a), actions and [recordings](recordings.md) (5b) work as for any stream
+  (5a), actions and [recordings](proposals/recordings.md) (5b) work as for any stream
   MediaMTX serves. Recording a device camera and using the recording as a
   file source turns a webcam into repeatable footage.
 
@@ -71,7 +70,7 @@ Checked on an Apple silicon Mac with Homebrew ffmpeg 9.1:
   `avfoundation` input offers `-framerate`, `-video_size`, `-pixel_format`
   and `-video_device_index`.
 
-Not checked yet, and to settle with a spike before implementation:
+To settle with a spike before implementation (checks 2 and 5 are still open, #105):
 
 1. **Opening the camera** through the engine, with a main and a sub stream.
    *Settled* on the MacBook Pro Camera: one ffmpeg read

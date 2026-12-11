@@ -1,9 +1,10 @@
 # Recordings (camera model v2, phase 5b)
 
 > **Status: proposed.** Nothing here is implemented yet. It adds to the
-> [camera model v2](camera-model.md) under the reserved capability
-> `recordings`, following its [compatibility rules](camera-model.md#compatibility):
+> [camera model v2](../camera-model.md) under the reserved capability
+> `recordings`, following its [compatibility rules](../camera-model.md#compatibility):
 > new optional fields, new endpoints, no change to existing behaviour.
+> Tracked in #108.
 
 ## Goal
 
@@ -17,7 +18,7 @@ Out of scope for 5b:
 
 - RTSP replay of recordings (ONVIF Profile G, `Range` and `Rate-Control`
   headers). That belongs with ONVIF identity, planned next (see
-  [Phases](camera-model.md#phases)).
+  [Phases](../camera-model.md#phases)).
 - Event- or motion-triggered recording. 5b records continuously.
 - Recording capture replays. They run their own RTSP server, not MediaMTX.
 
