@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
 from . import rtp
-from .replay_source import ReplaySource, ReplayTrack, TimelineEntry
+from .replay_source import ReplaySource, ReplayTrack, TimelineEntry, find_track
 from .replay_timeline import Join, SharedTimeline
 from .rtp_sender import Pacer, RtpSender, bind_rtp_pair
 from .rtsp_messages import (
@@ -124,6 +124,8 @@ class Route:
     """Base64 of ``username:password`` for Basic authentication, or None."""
     loopback_only: bool = False
     """Only readers on this host may use it (derived streams read it)."""
+    track: int | str | None = None
+    """Serve this track alone (see :func:`find_track`); None serves every track."""
 
     @classmethod
     def build(
@@ -133,6 +135,7 @@ class Route:
         password: str | None = None,
         *,
         loopback_only: bool = False,
+        track: int | str | None = None,
     ) -> Route:
         if (username is None) != (password is None):
             raise ValueError("username and password must be given together")
@@ -145,7 +148,14 @@ class Route:
             if username is not None
             else None
         )
-        return cls(path.strip("/"), credentials, loopback_only)
+        return cls(path.strip("/"), credentials, loopback_only, track)
+
+    def tracks(self, source: ReplaySource) -> list[ReplayTrack]:
+        """The tracks served here: every one, or the one ``track`` names if the capture has it."""
+        if self.track is None:
+            return list(source.tracks)
+        found = find_track(source.tracks, self.track)
+        return [found] if found is not None else []
 
 
 @dataclass(eq=False)
@@ -909,9 +919,13 @@ class ReplayServer:
         if resolved is None or resolved[2]:
             return self._error(404, cseq), True
         program, route, _ = resolved
+        served = route.tracks(program.source)
+        if not served:
+            return self._error(404, cseq), True
         if not self._bind(connection, program, route):
             return self._error(455, cseq), True
-        body = program.source.sdp_text().encode("utf-8")
+        only = served[0].index if route.track is not None else None
+        body = program.source.sdp_text(only=only).encode("utf-8")
         headers = self._base_headers(connection, cseq) | {
             "Content-Type": "application/sdp",
             "Content-Base": f"{self._route_url(connection)}/",
@@ -919,8 +933,8 @@ class ReplayServer:
         return build_response(200, _REASONS[200], headers, body), True
 
     @staticmethod
-    def _track_for(program: Program, remainder: str) -> ReplayTrack | None:
-        tracks = program.source.tracks
+    def _track_for(program: Program, route: Route, remainder: str) -> ReplayTrack | None:
+        tracks = route.tracks(program.source)
         if not remainder:
             # A reader that sets up the aggregate URL gets the first track.
             return tracks[0] if tracks else None
@@ -936,7 +950,7 @@ class ReplayServer:
         if resolved is None:
             return self._error(404, cseq), True
         program, route, remainder = resolved
-        track = self._track_for(program, remainder)
+        track = self._track_for(program, route, remainder)
         if track is None:
             return self._error(404, cseq), True
         if not self._bind(connection, program, route):

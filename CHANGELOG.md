@@ -53,6 +53,12 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   The state of an exact stream gives `loops`, the loops its timeline has
   completed.
 
+- **Capture sensor field `track`.** It picks the track a capture camera's
+  derived streams decode, by index or by the `a=control` it was recorded
+  with, in place of the first video track. A missing or non-video track is
+  refused with `capture_no_video`. `vcam replay --list-tracks` now prints
+  each track's recorded control.
+
 - **Capture server settings `captures.host` and `captures.max_memory`.**
   `captures.host` sets the address the capture server listens on (default
   `server.host`); it also listens on loopback, so derived streams keep

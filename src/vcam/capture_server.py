@@ -100,6 +100,7 @@ def _routes(spec: dict[str, Any]) -> tuple[Route, ...]:
             route.get("username"),
             route.get("password"),
             loopback_only=bool(route.get("loopback_only", False)),
+            track=route.get("track"),
         )
         for route in spec.get("routes", [])
     )

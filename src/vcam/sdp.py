@@ -122,8 +122,12 @@ def render(
     session_name: str = "vcam replay",
     connection_address: str = "0.0.0.0",
     duration: float | None = None,
+    only: int | None = None,
 ) -> str:
-    """Render a description for serving, with our own origin and control URLs."""
+    """Render a description for serving, with our own origin and control URLs.
+
+    ``only`` serves that media block alone; it keeps its control, ``trackID=<index>``.
+    """
     lines = [
         "v=0",
         f"o=- 0 0 IN IP4 {connection_address}",
@@ -137,6 +141,8 @@ def render(
     lines.extend(description.preserved_session_lines())
 
     for index, media in enumerate(description.media):
+        if only is not None and index != only:
+            continue
         lines.append(media.media_line)
         lines.append(f"a=control:trackID={index}")
         lines.extend(media.preserved_lines())

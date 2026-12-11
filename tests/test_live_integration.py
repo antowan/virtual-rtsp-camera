@@ -2200,3 +2200,76 @@ def test_saved_input_is_read_with_its_credentials(tmp_path: Path) -> None:
                 engine.wait(timeout=5)
                 raise
     assert not list((state / "control").glob("*.json"))
+
+
+def _rtp_capture(size: str, payload_type: int, frames: int, tmp: Path) -> tuple[list, str]:
+    """Real H.264 RTP from ffmpeg: the datagrams and their SDP media block."""
+    receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    receiver.bind(("127.0.0.1", 0))
+    receiver.settimeout(0.5)
+    sdp = tmp / f"{size}.sdp"
+    sender = subprocess.Popen(
+        ["ffmpeg", "-nostdin", "-v", "error", "-re", "-f", "lavfi", "-i",
+         f"testsrc2=size={size}:rate=25", "-frames:v", str(frames), "-pix_fmt", "yuv420p",
+         "-c:v", "libx264", "-x264-params", "keyint=10:scenecut=0:bframes=0:repeat-headers=1",
+         "-payload_type", str(payload_type), "-f", "rtp", "-sdp_file", str(sdp),
+         f"rtp://127.0.0.1:{receiver.getsockname()[1]}"],
+    )  # fmt: skip
+    datagrams: list[tuple[float, bytes]] = []
+    try:
+        while True:
+            try:
+                datagrams.append((time.time(), receiver.recv(65536)))
+            except TimeoutError:
+                if sender.poll() is not None:
+                    break
+    finally:
+        sender.wait(timeout=30)
+        receiver.close()
+    text = sdp.read_text()
+    return datagrams, text[text.index("m=video") :]
+
+
+def test_a_capture_route_with_a_track_feeds_ffmpeg_that_track(tmp_path: Path) -> None:
+    """#111: a derived stream decodes the track its sensor names, not the first one."""
+    from vcam import replay_source
+    from vcam.pcap import PcapWriter
+    from vcam.rtsp_replay import Program, ReplayServer, Route
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.fail("ffmpeg and ffprobe are required for VCAM_LIVE_TESTS=1")
+    big, big_media = _rtp_capture("640x360", 96, 50, tmp_path)
+    small, small_media = _rtp_capture("160x120", 97, 50, tmp_path)
+    capture, sdp = tmp_path / "cam.pcap", tmp_path / "cam.sdp"
+    with PcapWriter(capture) as writer:
+        for ts, data in big:
+            writer.write_udp(data, ts, src=("192.168.1.10", 40000), dst=("192.168.1.50", 60000))
+        for ts, data in small:
+            writer.write_udp(data, ts, src=("192.168.1.10", 40002), dst=("192.168.1.50", 60002))
+    header = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=Two\r\nc=IN IP4 0.0.0.0\r\nt=0 0\r\n"
+    sdp.write_text(
+        header
+        + big_media.strip() + "\r\na=control:streamid=0\r\n"
+        + small_media.strip() + "\r\na=control:streamid=1\r\n"
+    )  # fmt: skip
+    source = replay_source.load(capture, sdp_override=sdp)
+    assert len(source.tracks) == 2
+    server = ReplayServer(host="127.0.0.1", port=0)
+    server.add_program(
+        Program(
+            source,
+            name="lobby/cam",
+            routes=(Route.build("first"), Route.build("second", track="streamid=1")),
+            epoch_ns=time.monotonic_ns(),
+        )
+    )
+    server.start()
+    try:
+        sizes = {
+            path: stream_format(f"rtsp://127.0.0.1:{server.port}/{path}")
+            for path in ("first", "second")
+        }
+    finally:
+        server.shutdown()
+    assert (sizes["first"]["width"], sizes["first"]["height"]) == (640, 360)
+    assert (sizes["second"]["width"], sizes["second"]["height"]) == (160, 120)

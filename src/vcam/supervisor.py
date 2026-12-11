@@ -457,7 +457,8 @@ class Supervisor:
                 credentials = {"username": auth.username, "password": auth.password} if auth else {}
                 routes.append({"path": replay.path, **credentials})
             if replay.internal:
-                routes.append({"path": replay.internal_path, "loopback_only": True})
+                internal = {"path": replay.internal_path, "loopback_only": True}
+                routes.append(internal | {"track": replay.track})
             return {
                 "name": replay.name,
                 "source": str(replay.source),

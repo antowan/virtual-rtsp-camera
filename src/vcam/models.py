@@ -8,7 +8,15 @@ from enum import Enum
 from pathlib import Path, PurePosixPath
 from urllib.parse import quote, urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictInt,
+    StrictStr,
+    field_validator,
+    model_validator,
+)
 
 from .sources import LIVE_READ_TIMEOUT, is_device_source, is_live_source, parse_source
 
@@ -406,6 +414,13 @@ class ReplaySpec(BaseModel):
             "listens on loopback for derived streams. Set by version 2 configurations."
         ),
     )
+    track: StrictInt | StrictStr | None = Field(
+        default=None,
+        description=(
+            "The track the loopback path serves to derived streams, by index or recorded "
+            "control; the first video track when unset. Set by version 2 configurations."
+        ),
+    )
 
     @model_validator(mode="after")
     def _check_capture(self) -> ReplaySpec:
@@ -417,6 +432,9 @@ class ReplaySpec(BaseModel):
                 )
             if self.path is not None or self.internal or self.auth or self.host:
                 raise ValueError("path, internal, auth and host are for capture programs only")
+        if self.track is not None and not self.internal:
+            raise ValueError("track picks what derived streams decode; set internal")
+        if not self.capture:
             return self
         if self.path is not None and not PATH_RE.fullmatch(self.path):
             raise ValueError(f"capture path {self.path!r} must be ID segments joined by '/'")

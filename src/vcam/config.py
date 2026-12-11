@@ -303,7 +303,9 @@ def _reject_sensors(stack: CameraStack, path: Path | None) -> None:
             f"{path}: sensor is not a version 1 camera setting: {shared}; "
             "use a version 2 file to publish several streams from one sensor"
         )
-    if stack.capture_max_memory is not None or any(r.host for r in stack.replays):
+    if stack.capture_max_memory is not None or any(
+        r.host or r.track is not None for r in stack.replays
+    ):
         raise ConfigError(f"{path}: capture server settings need a version 2 file (captures:)")
     protected = [camera.name for camera in stack.cameras if camera.auth is not None]
     if protected:

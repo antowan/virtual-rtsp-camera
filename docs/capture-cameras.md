@@ -31,6 +31,8 @@ Implemented, with capability `capture-cameras`:
   (`capture_memory_exceeded`).
 - `vcam config migrate --replays-to-cameras`, which rewrites `replays:`
   entries as capture cameras (see [Converting replays](#converting-replays)).
+- The sensor field `track`, the track derived streams decode (see
+  [Sensor fields](#sensor-fields)).
 
 Changed from the proposal:
 
@@ -38,11 +40,6 @@ Changed from the proposal:
   readers only and return `404` to anyone else, as MediaMTX does for its own
   publishers. A process on the host can read them, as it can read the
   capture file itself.
-
-Not yet implemented, each a later addition:
-
-- The sensor field `track`: derived streams decode the capture's first video
-  track (#111).
 
 ## Goal
 
@@ -134,7 +131,14 @@ add three optional fields that only a capture sensor accepts:
 | --- | --- | --- |
 | `sdp` | none | SDP file describing the tracks when the capture has no RTSP `DESCRIBE` |
 | `speed` | `1` | Playback rate. Must be `1` when the camera has derived streams or is in a scene |
-| `track` | first video track | The track derived streams decode, by SDP control or index (not yet implemented) |
+| `track` | first video track | The track derived streams decode: its index from 0, or the `a=control` it was recorded with |
+
+`vcam replay CAPTURE --list-tracks` lists the tracks with their index and
+recorded control. A control recorded as a URL also matches by its last segment,
+so `track: streamid=1` names `rtsp://camera/live/streamid=1`. The exact stream
+still serves every track. Only derived streams read the one `track` names,
+from the internal path, which serves that track alone. A change of `track`
+restarts the derived streams, not the exact stream's timeline.
 
 The file-sensor timeline fields do not apply: `loop` is always `true`,
 `realtime` always `true`, and `start_offset` and `source_timeout` are refused.
@@ -224,7 +228,8 @@ to align them is left for later.
   a file over the capture size limit, `VCAM_MAX_CAPTURE_BYTES` (256 MiB by
   default; `capture_too_large`), and a capture with no video track when the
   camera has derived streams (`capture_no_video`, which names the camera and
-  the sensor but no stream). A camera with only an
+  the sensor but no stream). With `track` set, the same code refuses a track
+  the capture does not have, or one that is not video. A camera with only an
   exact stream relays every track as recorded, so an audio-only capture is
   admitted. Replays keep `unreadable_source` for a file over the limit.
 - **Memory.** The server keeps every capture parsed in RAM, about six times
@@ -257,8 +262,7 @@ Capability `capture-cameras`. Engines without it keep the 0.8.0 behaviour: a
 `unreadable_source`.
 
 - **Sensors.** `kind` gains the value `capture`. It stays read-only and derived
-  from `source`. Capture sensors carry `sdp` and `speed` (`track` is not yet
-  implemented).
+  from `source`. Capture sensors carry `sdp`, `speed` and `track`.
 - **Streams.** A read-only `exact: true` marks the exact stream. Its `port` is
   the capture port, and `GET /urls` lists it with that port.
 - **State.** `state.streams[]` of an exact stream gives the program's

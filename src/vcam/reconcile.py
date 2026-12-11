@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import ByteSize
 
@@ -19,6 +19,9 @@ from .mediamtx import _port_is_free
 from .models import CameraSpec, CameraStack, ReplaySpec
 from .probe import MediaInfo, probe
 from .synchronized import CopySource
+
+if TYPE_CHECKING:
+    from .replay_source import ReplayTrack
 
 CameraKey = tuple[int, str]
 
@@ -147,8 +150,8 @@ class MediaAdmission:
     synchronized: dict[Path, CopySource] = field(default_factory=dict)
     loops: dict[tuple[Path, Path | None], tuple[float, float | None]] = field(default_factory=dict)
     """Per capture and SDP override: loop length and frame interval in seconds."""
-    video: dict[tuple[Path, Path | None], bool] = field(default_factory=dict)
-    """Per capture and SDP override: whether it holds a video track."""
+    tracks: dict[tuple[Path, Path | None], list[ReplayTrack]] = field(default_factory=dict)
+    """Per capture and SDP override: its tracks, described without their packets."""
 
 
 #: Frame interval assumed for a scene of replays whose video timing is unknown.
@@ -184,7 +187,7 @@ def preflight(
     render that fails is rejected before anything restarts.
     """
     from .render import clock_input, needs_render
-    from .replay_source import load
+    from .replay_source import ReplayTrack, load
     from .replay_timeline import frame_interval, scene_loop_length
     from .synchronized import SourceRejected, admit_source, compatible_sources
 
@@ -193,7 +196,7 @@ def preflight(
         if key not in admission.loops:
             source = load(replay.source, sdp_override=replay.sdp)
             admission.loops[key] = (scene_loop_length(source), frame_interval(source))
-            admission.video[key] = any(t.media_type == "video" for t in source.tracks)
+            admission.tracks[key] = [ReplayTrack(t.index, t.media) for t in source.tracks]
         return admission.loops[key]
 
     changed = set(plan.added + plan.updated + plan.restarted)
@@ -252,8 +255,8 @@ def preflight(
                 if replay.sdp and replay.sdp not in admission.stamps:
                     admission.stamps[replay.sdp] = file_stamp(replay.sdp)
                 loop_of(replay)
-                if replay.internal and not admission.video[(replay.source, replay.sdp)]:
-                    reason = "derived streams need a video track, and the capture has none"
+                reason = _no_video(replay, admission.tracks[(replay.source, replay.sdp)])
+                if reason is not None:
                     rejections.append(
                         Rejection("capture_no_video", reason, replay=(replay.port, replay.name))
                     )
@@ -340,6 +343,22 @@ def capture_memory(stack: CameraStack) -> dict[CameraKey, int]:
         for replay in stack.enabled_replays
         if replay.capture
     }
+
+
+def _no_video(replay: ReplaySpec, tracks: list[ReplayTrack]) -> str | None:
+    """Why the track a capture's derived streams decode is missing or not video, if it is."""
+    from .replay_source import find_track
+
+    if not replay.internal:
+        return None
+    track = find_track(tracks, replay.track)
+    if replay.track is None:
+        return None if track else "derived streams need a video track, and the capture has none"
+    if track is None:
+        return f"the capture has no track {replay.track!r} (see vcam replay --list-tracks)"
+    if track.media_type != "video":
+        return f"track {replay.track!r} is {track.media_type}; derived streams decode video"
+    return None
 
 
 def _too_large(replay: ReplaySpec, exc: CaptureTooLarge) -> Rejection:

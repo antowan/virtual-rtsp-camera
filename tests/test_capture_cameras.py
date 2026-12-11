@@ -68,7 +68,7 @@ def test_the_source_decides_the_sensor_kind() -> None:
 
 
 def test_capture_fields_are_for_captures_only() -> None:
-    with pytest.raises(ValidationError, match="sdp and speed are for capture sources only"):
+    with pytest.raises(ValidationError, match="sdp, speed and track are for capture sources only"):
         stack(
             {
                 "id": "gate",
@@ -1123,3 +1123,151 @@ def test_a_refused_capture_does_not_count_toward_the_memory_cap(tmp_path: Path) 
     served, added = to_v1(doc), {(8600, "big/cam"), (8600, "small/cam")}
     assert {r.replay for r in capture_memory_rejections(served, added)} == added
     assert capture_memory_rejections(served, added, {(8600, "big/cam")}) == []
+
+
+# -- the sensor field track (#111) ---------------------------------------------------
+
+
+THREE_TRACK_SDP = (
+    "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=Cam\r\nc=IN IP4 0.0.0.0\r\nt=0 0\r\n"
+    "m=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=control:rtsp://cam/live/streamid=0\r\n"
+    "m=audio 0 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=control:streamid=1\r\n"
+    "m=video 0 RTP/AVP 97\r\na=rtpmap:97 H264/90000\r\na=control:streamid=2\r\n"
+)
+
+
+@pytest.fixture
+def three_tracks(tmp_path: Path) -> tuple[Path, Path]:
+    """A capture without its handshake, described by an SDP file: video, audio, video.
+
+    The streams are told apart by flow and ordered by size, as the SDP lists them.
+    """
+    path, sdp = tmp_path / "cam.pcap", tmp_path / "cam.sdp"
+    audio = rtp_series(9, ssrc=2, payload_type=0)
+    second = rtp_series(6, ssrc=3, payload_type=97)
+    write_udp_capture(
+        path,
+        packets=rtp_series(12, ssrc=1),
+        interval=0.01,
+        with_handshake=False,
+        extra_udp_datagrams=[
+            *((p, ("192.168.1.10", 40002), ("192.168.1.50", 60002)) for p in audio),
+            *((p, ("192.168.1.10", 40004), ("192.168.1.50", 60004)) for p in second),
+        ],
+    )
+    sdp.write_text(THREE_TRACK_SDP)
+    return path, sdp
+
+
+def test_find_track_by_index_or_recorded_control(three_tracks: tuple[Path, Path]) -> None:
+    path, sdp = three_tracks
+    tracks = replay_source.load(path, sdp_override=sdp).tracks
+    assert [t.media_type for t in tracks] == ["video", "audio", "video"]
+    find = replay_source.find_track
+    assert find(tracks, None) is tracks[0], "the first video track by default"
+    assert find(tracks, 2) is tracks[2]
+    assert find(tracks, "streamid=2") is tracks[2]
+    assert find(tracks, "streamid=0") is tracks[0], "an absolute control matches by its end"
+    assert find(tracks, "rtsp://cam/live/streamid=0") is tracks[0]
+    assert find(tracks, 3) is None and find(tracks, "trackID=2") is None
+    assert find(tracks[1:2], None) is None, "no video track"
+    assert "control=streamid=2" in replay_source.describe(
+        replay_source.load(path, sdp_override=sdp)
+    )
+
+
+@pytest.mark.parametrize(
+    ("track", "message"),
+    [
+        (-1, "track is an index from 0"),
+        ("", "track control must be nonempty"),
+        (" streamid=1", "track control must be nonempty"),
+        (True, "track"),
+        (1.5, "track"),
+    ],
+)
+def test_track_is_an_index_or_a_control(track: Any, message: str) -> None:
+    with pytest.raises(ValidationError, match=message):
+        stack(capture("lobby", track=track))
+
+
+def test_track_is_for_capture_sensors_and_version_2_files(tmp_path: Path) -> None:
+    from vcam.config import parse_stack_text
+    from vcam.errors import ConfigError
+
+    camera = {
+        "id": "gate",
+        "sensors": [{"id": "cam", "source": "clip.mp4", "track": 1}],
+        "streams": [{"name": "main", "sensor": "cam"}],
+    }
+    with pytest.raises(ValidationError, match="sdp, speed and track are for capture sources only"):
+        stack(camera)
+    text = "replays:\n  - {id: r, source: r.pcap, track: 1}\n"
+    with pytest.raises((ConfigError, ValidationError), match="track"):
+        parse_stack_text(text, tmp_path / "cameras.yaml")
+
+
+def test_track_reaches_the_program_only_with_derived_streams() -> None:
+    derived = to_v1(stack(capture("lobby", {"name": "main", "sensor": "cam"}, SUB, track=2)))
+    assert [(r.track, r.internal) for r in derived.replays] == [(2, True)]
+    exact = to_v1(stack(capture("lobby", track="streamid=2")))
+    assert [(r.track, r.internal) for r in exact.replays] == [(None, False)]
+    with pytest.raises(ValidationError, match="set internal"):
+        ReplaySpec(name="l/c", source=Path("x.pcap"), port=8600, capture=True, path="a", track=1)
+
+
+def test_admission_checks_the_track_derived_streams_decode(
+    three_tracks: tuple[Path, Path],
+) -> None:
+    path, sdp = three_tracks
+    files = {"source": str(path), "sdp": str(sdp)}
+
+    def admit(track: Any) -> list[str]:
+        doc = stack(capture("lobby", {"name": "main", "sensor": "cam"}, SUB, track=track, **files))
+        return [f"{r.code}: {r.reason}" for r in _admit(doc)]
+
+    assert admit(None) == [] and admit(2) == [] and admit("streamid=2") == []
+    assert admit(1) == ["capture_no_video: track 1 is audio; derived streams decode video"]
+    assert admit("streamid=9") == [
+        "capture_no_video: the capture has no track 'streamid=9' (see vcam replay --list-tracks)"
+    ]
+
+
+def test_a_route_with_a_track_serves_that_track_alone(
+    server: Any, three_tracks: tuple[Path, Path]
+) -> None:
+    path, sdp = three_tracks
+    source = replay_source.load(path, sdp_override=sdp)
+    routes = (
+        Route.build("lobby/all"),
+        Route.build("lobby/second", track="streamid=2"),
+        Route.build("lobby/missing", track=7),
+    )
+    server.add_program(Program(source, name="lobby/cam", routes=routes, epoch_ns=0))
+    every = RtspClient("127.0.0.1", server.port, "lobby/all")
+    second = RtspClient("127.0.0.1", server.port, "lobby/second")
+    missing = RtspClient("127.0.0.1", server.port, "lobby/missing")
+    try:
+        assert every.request("DESCRIBE").body.decode().count("m=") == 3
+        body = second.request("DESCRIBE").body.decode()
+        assert body.count("m=") == 1
+        assert "m=video 0 RTP/AVP 97" in body and "a=control:trackID=2" in body
+        refused = second.request("SETUP", f"{second.url}/trackID=0", Transport="RTP/AVP/TCP")
+        assert refused.status == 404
+        setup = second.request(
+            "SETUP", f"{second.url}/trackID=2", Transport="RTP/AVP/TCP;interleaved=4-5"
+        )
+        assert setup.status == 200
+        second.request("PLAY")
+        assert second.interleaved(1, channel=4)
+        assert missing.request("DESCRIBE").status == 404
+    finally:
+        for client in (every, second, missing):
+            client.close()
+
+
+def test_the_capture_server_passes_the_track_to_its_route(tmp_path: Path) -> None:
+    from vcam.capture_server import _routes
+
+    (route,) = _routes({"routes": [{"path": "_vcam/a/b", "loopback_only": True, "track": 2}]})
+    assert (route.loopback_only, route.track) == (True, 2)
