@@ -52,6 +52,7 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   video track for a camera with derived streams with `capture_no_video`.
   The state of an exact stream gives `loops`, the loops its timeline has
   completed.
+
 - **Capture server settings `captures.host` and `captures.max_memory`.**
   `captures.host` sets the address the capture server listens on (default
   `server.host`); it also listens on loopback, so derived streams keep

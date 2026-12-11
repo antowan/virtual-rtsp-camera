@@ -7,7 +7,7 @@ plus an addition.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -258,15 +258,7 @@ def preflight(
                         Rejection("capture_no_video", reason, replay=(replay.port, replay.name))
                     )
             except CaptureTooLarge as exc:
-                if not replay.capture:  # Replays keep the code they always had.
-                    reason, code = "cannot read the capture", "unreadable_source"
-                else:
-                    size, limit = (ByteSize(n).human_readable(decimal=True) for n in exc.sizes)
-                    reason = (
-                        f"the capture is {size}, over the {limit} limit (VCAM_MAX_CAPTURE_BYTES)"
-                    )
-                    code = "capture_too_large"
-                rejections.append(Rejection(code, reason, replay=(replay.port, replay.name)))
+                rejections.append(_too_large(replay, exc))
             except (VcamError, OSError, ValueError):
                 rejections.append(
                     Rejection(
@@ -278,7 +270,8 @@ def preflight(
     rejections += _scene_loops(
         target, plan, admission, changed, replays, rejections, loop_of, ffmpeg
     )
-    rejections += capture_memory_rejections(target, replays)
+    refused_programs = {r.replay for r in rejections if r.replay is not None}
+    rejections += capture_memory_rejections(target, replays, refused_programs)
     if rejections:
         raise AdmissionFailed(rejections)
     return admission
@@ -349,18 +342,32 @@ def capture_memory(stack: CameraStack) -> dict[CameraKey, int]:
     }
 
 
-def capture_memory_rejections(target: CameraStack, changed: set[CameraKey]) -> list[Rejection]:
+def _too_large(replay: ReplaySpec, exc: CaptureTooLarge) -> Rejection:
+    """``capture_too_large`` for a capture program; replays keep the code they always had."""
+    key = (replay.port, replay.name)
+    if not replay.capture:
+        return Rejection("unreadable_source", "cannot read the capture", replay=key)
+    size, limit = (ByteSize(n).human_readable() for n in exc.sizes)
+    reason = f"the capture is {size}, over the {limit} limit (VCAM_MAX_CAPTURE_BYTES)"
+    return Rejection("capture_too_large", reason, replay=key)
+
+
+def capture_memory_rejections(
+    target: CameraStack, changed: set[CameraKey], refused: Collection[CameraKey] = ()
+) -> list[Rejection]:
     """Refuse a stack whose capture server would hold more than ``capture_max_memory``.
 
     The programs the change adds or edits carry the rejection, or every program
     on the port when none does (the cap itself was lowered, or a file grew).
+    Programs already ``refused`` for another reason will not load: they do not count.
     """
     cap = target.capture_max_memory
     if cap is None:
         return []
     by_port: dict[int, dict[CameraKey, int]] = {}
     for key, estimate in capture_memory(target).items():
-        by_port.setdefault(key[0], {})[key] = estimate
+        if key not in refused:
+            by_port.setdefault(key[0], {})[key] = estimate
     rejections: list[Rejection] = []
     for programs in by_port.values():
         total = sum(programs.values())
@@ -423,6 +430,9 @@ def _scene_loops(
                 continue
             try:
                 period, interval = loop_of(replay)
+            except CaptureTooLarge as exc:
+                found.append(_too_large(replay, exc))
+                continue
             except (VcamError, OSError, ValueError):
                 found.append(Rejection("unreadable_source", "cannot read the capture", replay=key))
                 continue

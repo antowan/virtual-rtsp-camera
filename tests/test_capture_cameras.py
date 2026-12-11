@@ -1016,7 +1016,7 @@ def test_admission_refuses_a_capture_over_the_size_limit(
     path = tmp_path / "lobby.pcap"
     write_udp_capture(path, packets=rtp_series(6), interval=0.01)
     monkeypatch.setenv("VCAM_MAX_CAPTURE_BYTES", "100")
-    size = ByteSize(path.stat().st_size).human_readable(decimal=True)
+    size = ByteSize(path.stat().st_size).human_readable()
     assert _admit(stack(capture("lobby", source=str(path)))) == [
         Rejection(
             "capture_too_large",
@@ -1092,9 +1092,13 @@ def test_exact_stream_state_gives_loops(tmp_path: Path, capture_file: Path) -> N
     spec = {"name": "lobby/cam", "source": str(capture_file), "routes": [{"path": "lobby/main"}]}
     spec["epoch_ns"] = time.monotonic_ns() - 10 * 1_000_000_000
     programs.write_text(json.dumps({"programs": [spec]}))
-    served = CaptureServer(ReplayServer(host="127.0.0.1", port=0), programs, status)
-    served.reload()
-    report = served.status()["programs"]["lobby/cam"]
+    replay = ReplayServer(host="127.0.0.1", port=0)
+    try:
+        served = CaptureServer(replay, programs, status)
+        served.reload()
+        report = served.status()["programs"]["lobby/cam"]
+    finally:
+        replay.shutdown()
     assert report["loops"] >= 10 / replay_source.load(capture_file).loop_period() - 1
     assert report["loops"] > 0
 
@@ -1102,3 +1106,19 @@ def test_exact_stream_state_gives_loops(tmp_path: Path, capture_file: Path) -> N
     live = {"replays": [{"port": 8600, "name": "lobby/cam", "state": "running", "loops": 7}]}
     views = V2Views(doc, to_v1(doc), {"engine": "running", **live})
     assert views.camera(doc.cameras[0])["state"]["streams"][0]["loops"] == 7
+
+
+def test_a_refused_capture_does_not_count_toward_the_memory_cap(tmp_path: Path) -> None:
+    from vcam.reconcile import capture_memory_rejections
+
+    big, small = tmp_path / "big.pcap", tmp_path / "small.pcap"
+    big.write_bytes(b"\0" * 3000)
+    small.write_bytes(b"\0" * 100)
+    doc = stack(
+        capture("big", source=str(big)),
+        capture("small", source=str(small)),
+        captures={"max_memory": "10kB"},
+    )
+    served, added = to_v1(doc), {(8600, "big/cam"), (8600, "small/cam")}
+    assert {r.replay for r in capture_memory_rejections(served, added)} == added
+    assert capture_memory_rejections(served, added, {(8600, "big/cam")}) == []

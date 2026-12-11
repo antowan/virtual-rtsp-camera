@@ -23,10 +23,10 @@ Implemented, with capability `capture-cameras`:
   started before the publishers that read them, and camera actions on
   programs.
 - `/api/v2`: `exact` and `port` on streams, capture URLs, exact-stream state
-  (`status`, `readers`, `late_packets`), plans and admission rejections mapped
-  to the camera. Unreadable captures are refused with `unreadable_source`, as
-  for replays, and the existing capture size limit (`VCAM_MAX_CAPTURE_BYTES`)
-  applies. Plans give the capture server's memory estimate (`captures`), and
+  (`status`, `readers`, `late_packets`, `loops`), plans and admission
+  rejections mapped to the camera. Captures are refused when unreadable
+  (`unreadable_source`), over the capture size limit (`capture_too_large`), or
+  without a video track for derived streams (`capture_no_video`). Plans give the capture server's memory estimate (`captures`), and
   admission refuses a change over `captures.max_memory`
   (`capture_memory_exceeded`).
 - `vcam config migrate --replays-to-cameras`, which rewrites `replays:`
@@ -221,7 +221,7 @@ to align them is left for later.
   derived streams, which get a fresh session instead of a timeout.
 - **Admission** probes the capture with `probe_capture`, as `/api/v2/assets`
   already does. It refuses a file that cannot be parsed (`unreadable_source`),
-  a file over the capture size limit, `VCAM_MAX_CAPTURE_BYTES` (256 MB by
+  a file over the capture size limit, `VCAM_MAX_CAPTURE_BYTES` (256 MiB by
   default; `capture_too_large`), and a capture with no video track when the
   camera has derived streams (`capture_no_video`). A camera with only an
   exact stream relays every track as recorded, so an audio-only capture is
