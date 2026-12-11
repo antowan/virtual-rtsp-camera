@@ -46,6 +46,28 @@ def with_credentials(url: str, username: str, password: str) -> str:
     return urlunsplit(parsed._replace(netloc=f"{userinfo}@{parsed.netloc.rsplit('@', 1)[-1]}"))
 
 
+#: Scheme of a camera attached to the engine's host (docs/device-cameras.md).
+DEVICE_SCHEME = "device://"
+#: A device ID: a unique ID (macOS), a ``/dev/v4l/by-id`` name (Linux) or a slug.
+DEVICE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", re.ASCII)
+
+
+def is_device_source(source: object) -> bool:
+    """A camera of the engine's host: ``device://<id>``."""
+    return isinstance(source, str) and source.startswith(DEVICE_SCHEME)
+
+
+def device_id(source: str) -> str:
+    """The ID of a ``device://<id>`` source."""
+    value = source.removeprefix(DEVICE_SCHEME)
+    if not is_device_source(source) or not DEVICE_ID_RE.fullmatch(value):
+        raise ValueError(
+            "a device source is device://<id>, with the id GET /devices gives, "
+            "a slug of the device's name, or default"
+        )
+    return value
+
+
 def is_capture_source(source: Path | str) -> bool:
     """A network capture (.pcap, .pcapng), replayed packet for packet."""
     return isinstance(source, Path) and source.suffix.lower() in CAPTURE_SUFFIXES
@@ -60,6 +82,9 @@ def parse_source(value: Path | str) -> Path | str:
     if not isinstance(value, (Path, str)):
         raise ValueError("source must be a file path or live URL")
     if isinstance(value, str) and "://" in value:
+        if is_device_source(value):
+            device_id(value)
+            return value
         if not is_live_source(value):
             raise ValueError("live sources must use rtsp:// or udp://")
         parsed = urlsplit(value)

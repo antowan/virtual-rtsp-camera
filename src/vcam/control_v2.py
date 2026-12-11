@@ -21,7 +21,7 @@ import yaml
 from pydantic import BaseModel, ValidationError
 from ruamel.yaml.comments import CommentedMap, CommentedSeq
 
-from . import encoders
+from . import devices, encoders
 from .assets import modified_time
 from .config import text_version
 from .model_v2 import (
@@ -39,6 +39,7 @@ from .reconcile import CameraKey, ChangePlan, Rejection
 from .sources import (
     display_source,
     is_capture_source,
+    is_device_source,
     is_live_source,
     redact_text,
     resolved_path,
@@ -70,6 +71,9 @@ CAPABILITIES = [
     "sync-transcode",
     "v2-writes",
 ]
+
+#: Listed only when the engine's ffmpeg can open the host's devices.
+DEVICE_CAPABILITY = "device-cameras"
 
 STREAM_STATUSES = frozenset(
     {
@@ -195,6 +199,8 @@ class V2Views:
             "generation": live.get("generation") if live else None,
             "restarts": live.get("restarts", 0) if live else 0,
             "last_error": live.get("last_error") if live else None,
+            # Why a stream waits for its source, such as device_unavailable.
+            "reason": live.get("reason") if live else None,
         }
 
     def _exact_state(
@@ -217,6 +223,7 @@ class V2Views:
             "generation": None,
             "restarts": live.get("restarts", 0) if live else 0,
             "last_error": live.get("last_error") if live else None,
+            "reason": None,
             "readers": live.get("readers") if live else None,
             "late_packets": live.get("late_packets") if live else None,
         }
@@ -408,6 +415,8 @@ def file_state(file: Path) -> dict[str, Any]:
 def _kind(source: Path | str) -> str:
     if is_capture_source(source):
         return "capture"
+    if is_device_source(source):
+        return "device"
     if not is_live_source(source):
         return "file"
     return "rtsp" if str(source).startswith("rtsp://") else "udp"
@@ -438,7 +447,100 @@ def _sensor(stack: StackV2, sensor: SensorSpec) -> dict[str, Any]:
             if sensor.kind == "capture"
             else {}
         ),
+        # Device sensors only, likewise.
+        **(
+            {
+                "format": (
+                    sensor.format.model_dump(mode="json", exclude_none=True)
+                    if sensor.format
+                    else None
+                ),
+                "device": device_state(str(sensor.source)),
+            }
+            if sensor.kind == "device"
+            else {}
+        ),
     }
+
+
+def device_state(source: str) -> dict[str, Any]:
+    """``{name, present}`` of the device a sensor reads, from a recent listing."""
+    try:
+        found = devices.current().find(source)
+    except devices.DeviceError:
+        found = None
+    return {"name": found.name if found else None, "present": found is not None}
+
+
+def devices_document(stack: StackV2, host: devices.Devices) -> dict[str, Any]:
+    """``GET /devices``: the host's cameras, and the configured ones that are not attached.
+
+    Nothing is listed while ``devices.enabled`` is off.
+    """
+    if not stack.devices.enabled:
+        return {"enabled": False, "backend": host.backend_name, "devices": []}
+    users = stack.device_users()
+    listed = host.list_devices(fresh=True)
+    entries: list[dict[str, Any]] = []
+    claimed: set[str] = set()
+    for device in listed:
+        used: list[dict[str, str]] = []
+        for source, readers in users.items():
+            try:
+                match = host.find(source)
+            except devices.DeviceError:
+                continue
+            if match is not None and match.id == device.id:
+                used += readers
+                claimed.add(source)
+        entries.append(
+            {
+                "id": device.id,
+                "name": device.name,
+                "source": device.source,
+                "present": True,
+                "in_use_by": used,
+            }
+        )
+    for source, readers in users.items():
+        if source not in claimed:
+            missing = source.removeprefix(devices.DEVICE_SCHEME)
+            entries.append(
+                {
+                    "id": missing,
+                    "name": None,
+                    "source": source,
+                    "present": False,
+                    "in_use_by": readers,
+                }
+            )
+    return {"enabled": True, "backend": host.backend_name, "devices": entries}
+
+
+def device_warnings(stack: StackV2) -> list[dict[str, Any]]:
+    """Plan warnings for enabled device sensors whose device is not attached."""
+    warnings: list[dict[str, Any]] = []
+    for camera in stack.cameras:
+        if not camera.enabled:
+            continue
+        for sensor in camera.sensors:
+            if sensor.kind != "device":
+                continue
+            ref = {"camera": camera.id, "sensor": sensor.id}
+            try:
+                found = devices.current().find(str(sensor.source))
+            except devices.DeviceError as exc:
+                warnings.append({**ref, "code": exc.code, "message": exc.message})
+                continue
+            if found is None:
+                warnings.append(
+                    {
+                        **ref,
+                        "code": "device_not_attached",
+                        "message": f"{sensor.source} is not attached; its streams wait for it",
+                    }
+                )
+    return warnings
 
 
 def _stream(stack: StackV2, camera: CameraV2, stream: StreamSpec) -> dict[str, Any]:
@@ -463,7 +565,7 @@ def _stream(stack: StackV2, camera: CameraV2, stream: StreamSpec) -> dict[str, A
 #: Response fields a client may send back unchanged; they are never stored.
 READ_ONLY = {
     "camera": {"scene", "clock", "state"},
-    "sensor": {"kind", "credentials", "input"},
+    "sensor": {"kind", "credentials", "input", "device"},
     "input": {"in_use_by", "kind", "available", "size", "modified"},
     "stream": {"port", "exact"},
 }
@@ -840,6 +942,8 @@ def impact(
                     reasons.append(entry["reason"])
         replays.append(entry)
 
+    notes = encoder_notes(after)
+    notes["warnings"] += device_warnings(after)
     return {
         "plan_id": plan_id,
         "base_revision": base_revision,
@@ -852,7 +956,7 @@ def impact(
         ],
         "replays": replays,
         "restart_required": list(plan.restart_required),
-        **encoder_notes(after),
+        **notes,
     }
 
 
@@ -868,6 +972,11 @@ def encoder_notes(stack: StackV2) -> dict[str, list[dict[str, Any]]]:
         on_clock = stack.clock_of(camera) != "none"
         for stream in camera.streams:
             video = stream.video
+            if camera.sensor(stream.sensor).kind == "device" and (
+                video is None or not video.encoder
+            ):
+                # Device streams default to `auto`.
+                video = (video or VideoSettings()).model_copy(update={"encoder": encoders.AUTO})
             if video is None or video.encoder is None:
                 continue
             ref = {"camera": camera.id, "stream": stream.name}

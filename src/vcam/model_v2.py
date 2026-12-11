@@ -25,6 +25,7 @@ from .models import (
     ControlSpec,
     IngestSpec,
     ReplaySpec,
+    SensorFormat,
     ServerSpec,
     SimulationMode,
     SimulationSpec,
@@ -38,6 +39,7 @@ from .sources import (
     LIVE_READ_TIMEOUT,
     VIDEO_SUFFIXES,
     is_capture_source,
+    is_device_source,
     is_input_ref,
     is_live_source,
     parse_input_ref,
@@ -46,7 +48,7 @@ from .sources import (
     with_credentials,
 )
 
-SensorKind = Literal["file", "live", "capture"]
+SensorKind = Literal["file", "live", "capture", "device"]
 InputKind = Literal["network", "file", "capture"]
 
 #: Default port of the capture server, which serves the exact stream of every
@@ -61,8 +63,8 @@ def _check_id(value: str, what: str) -> str:
 
 
 def _is_live(source: Path | str) -> bool:
-    """A live URL, or a saved input, which always names one."""
-    return is_live_source(source) or is_input_ref(source)
+    """A live URL, a saved input, which always names one, or a device of the host."""
+    return is_live_source(source) or is_input_ref(source) or is_device_source(source)
 
 
 def _parse_v2_source(value: Path | str, *, rendition: bool) -> Path | str:
@@ -70,6 +72,8 @@ def _parse_v2_source(value: Path | str, *, rendition: bool) -> Path | str:
 
     A sensor names an input, a stream names one of its renditions.
     """
+    if rendition and is_device_source(value):
+        raise ValueError("a stream reads a device through its sensor, not as its source")
     if not is_input_ref(value):
         return parse_source(value)
     named = parse_input_ref(str(value))[1] is not None
@@ -96,6 +100,8 @@ class SensorSpec(BaseModel):
     """Capture sensors: the SDP of a capture recorded without its DESCRIBE."""
     speed: float = Field(default=1.0, gt=0, le=100)
     """Capture sensors: playback rate."""
+    format: SensorFormat | None = None
+    """Device sensors: the format the device is opened with; the engine picks one if unset."""
 
     @field_validator("id")
     @classmethod
@@ -114,27 +120,35 @@ class SensorSpec(BaseModel):
 
     @model_validator(mode="after")
     def _check_kind_fields(self) -> SensorSpec:
+        if self.format is not None and self.kind != "device":
+            raise ValueError(f"sensor {self.id!r}: format is for device:// sources only")
+        if self.kind == "device":
+            self._check_timeline("a device is live and")
         if self.kind != "capture":
             if self.sdp is not None or self.speed != 1:
                 raise ValueError(f"sensor {self.id!r}: sdp and speed are for capture sources only")
             return self
+        self._check_timeline(
+            "a capture always loops in real time and",
+            # Defaults are accepted, so a client can send back what it read.
+            ("source_timeout", self.source_timeout == LIVE_READ_TIMEOUT),
+        )
+        return self
+
+    def _check_timeline(self, why: str, *extra: tuple[str, bool]) -> None:
+        """Refuse timeline fields set away from their defaults."""
         refused = [
             name
             for name, ok in (
                 ("loop: false", self.loop),
                 ("realtime: false", self.realtime),
                 ("start_offset", not self.start_offset),
-                # Defaults are accepted, so a client can send back what it read.
-                ("source_timeout", self.source_timeout == LIVE_READ_TIMEOUT),
+                *extra,
             )
             if not ok
         ]
         if refused:
-            raise ValueError(
-                f"sensor {self.id!r}: a capture always loops in real time and cannot set "
-                + ", ".join(refused)
-            )
-        return self
+            raise ValueError(f"sensor {self.id!r}: {why} cannot set " + ", ".join(refused))
 
     @property
     def is_live(self) -> bool:
@@ -142,6 +156,8 @@ class SensorSpec(BaseModel):
 
     @property
     def kind(self) -> SensorKind:
+        if is_device_source(self.source):
+            return "device"
         if _is_live(self.source):
             return "live"
         return "capture" if is_capture_source(self.source) else "file"
@@ -221,7 +237,8 @@ class CameraV2(BaseModel):
         paths = [self.stream_path(stream) for stream in self.streams]
         if len(set(paths)) != len(paths):
             raise ValueError(f"camera {self.id!r}: stream paths must be unique")
-        kinds = {sensor.kind for sensor in self.sensors}
+        # Devices and live URLs are both live: a camera can mix them.
+        kinds = {"live" if sensor.kind == "device" else sensor.kind for sensor in self.sensors}
         if len(kinds) > 1:
             if "capture" in kinds:
                 raise ValueError(
@@ -232,6 +249,8 @@ class CameraV2(BaseModel):
             self._check_capture_streams()
             return self
         for stream in self.streams:
+            if self.sensor(stream.sensor).kind == "device":
+                self._check_device_stream(stream)
             if stream.source is None:
                 continue
             if _is_live(stream.source) != self.is_live:
@@ -252,6 +271,24 @@ class CameraV2(BaseModel):
                         f"camera {self.id!r}: start_offset is only supported for file sources"
                     )
         return self
+
+    def _check_device_stream(self, stream: StreamSpec) -> None:
+        """A device delivers raw frames: every stream encodes, video only, from the device."""
+        refused = [
+            name
+            for name, used in (
+                ("mode: copy", stream.mode is StreamMode.COPY),
+                ("source", stream.source is not None),
+                ("audio", stream.audio),
+            )
+            if used
+        ]
+        if refused:
+            raise ValueError(
+                f"camera {self.id!r}: stream {stream.name!r} reads device sensor "
+                f"{stream.sensor!r}, which is always encoded and video only, and cannot set "
+                + ", ".join(refused)
+            )
 
     def _check_capture_streams(self) -> None:
         """A capture sensor has at most one exact stream; the rest are re-encoded."""
@@ -384,7 +421,7 @@ class ReplayV2(BaseModel):
 
 def _input_url(value: str) -> str:
     """A live URL of a saved input: its credentials are stored apart, in ``auth``."""
-    if not isinstance(parse_source(value), str):
+    if not is_live_source(parse_source(value)):
         raise ValueError("an input URL must start with rtsp:// or udp://")
     parsed = urlsplit(value)
     if parsed.username is not None or parsed.password is not None:
@@ -530,6 +567,15 @@ class InputSpec(BaseModel):
         return with_credentials(url, self.auth.username, self.auth.password)
 
 
+class DevicesSpec(BaseModel):
+    """Cameras attached to the engine's host (docs/device-cameras.md)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    """Off by default: a device camera puts what a room's camera sees on the network."""
+
+
 class CapturesSpec(BaseModel):
     """The capture server, which serves every capture camera's exact stream."""
 
@@ -548,6 +594,7 @@ class StackV2(BaseModel):
     ingest: IngestSpec | None = None
     control: ControlSpec = Field(default_factory=ControlSpec)
     captures: CapturesSpec = Field(default_factory=CapturesSpec)
+    devices: DevicesSpec = Field(default_factory=DevicesSpec)
     inputs: list[InputSpec] = Field(default_factory=list)
     cameras: list[CameraV2] = Field(default_factory=list)
     scenes: list[SceneSpec] = Field(default_factory=list)
@@ -565,6 +612,7 @@ class StackV2(BaseModel):
             raise ValueError(f"camera, scene and replay ids must be unique: {duplicates}")
 
         self._check_inputs()
+        self._check_devices()
 
         seen: set[tuple[int, str]] = set()
         for camera in self.cameras:
@@ -692,6 +740,42 @@ class StackV2(BaseModel):
                             "rendition": repr(rendition),
                         },
                     )
+
+    def _check_devices(self) -> None:
+        """Devices are off unless turned on, and one sensor reads a device."""
+        used: dict[str, str] = {}
+        for camera in self.cameras:
+            for sensor in camera.sensors:
+                if sensor.kind != "device":
+                    continue
+                where = f"camera {camera.id!r}: sensor {sensor.id!r}"
+                if not self.devices.enabled:
+                    raise PydanticCustomError(
+                        "devices_disabled",
+                        "{where} reads a device of the engine's host, and devices are off; "
+                        "turn them on with devices.enabled: true",
+                        {"where": where},
+                    )
+                source = str(sensor.source)
+                if source in used:
+                    raise PydanticCustomError(
+                        "device_in_use",
+                        "{where} reads {source}, which {other} already reads; "
+                        "a device has one sensor",
+                        {"where": where, "source": source, "other": used[source]},
+                    )
+                used[source] = where
+
+    def device_users(self) -> dict[str, list[dict[str, str]]]:
+        """The sensors that read each ``device://`` source, as written."""
+        users: dict[str, list[dict[str, str]]] = {}
+        for camera in self.cameras:
+            for sensor in camera.sensors:
+                if sensor.kind == "device":
+                    users.setdefault(str(sensor.source), []).append(
+                        {"camera": camera.id, "sensor": sensor.id}
+                    )
+        return users
 
     def input(self, input_id: str) -> InputSpec | None:
         return next((item for item in self.inputs if item.id == input_id), None)
@@ -994,6 +1078,7 @@ def to_v1(stack: StackV2) -> CameraStack:
         for stream in camera.streams:
             sensor = camera.sensor(stream.sensor)
             shared = group is None and stream.source is None and readers[stream.sensor] > 1
+            device = sensor.kind == "device"
             cameras.append(
                 CameraSpec(
                     name=camera.stream_path(stream),
@@ -1004,16 +1089,19 @@ def to_v1(stack: StackV2) -> CameraStack:
                     enabled=camera.enabled,
                     loop=sensor.loop,
                     realtime=sensor.realtime,
-                    mode=stream.mode,
+                    mode=StreamMode.TRANSCODE if device else stream.mode,
                     start_offset=sensor.start_offset,
                     transport=stream.transport,
                     audio=stream.audio,
                     port=camera.port,
-                    video=stream.video or VideoSettings(),
+                    video=(
+                        _device_video(stream.video) if device else stream.video or VideoSettings()
+                    ),
                     simulation=sensor.simulation,
                     sync_group=group,
                     sensor=f"{camera.id}/{sensor.id}" if shared else None,
                     auth=camera.auth,
+                    device_format=sensor.format if device else None,
                 )
             )
     replays = [
@@ -1037,6 +1125,16 @@ def to_v1(stack: StackV2) -> CameraStack:
         cameras=cameras,
         replays=[*replays, *captures],
     )
+
+
+def _device_video(video: VideoSettings | None) -> VideoSettings:
+    """A device stream's settings: ``encoder: auto`` unless it names one.
+
+    The bitrate and keyframe defaults depend on the format the device opens
+    with, which is known only when the sensor starts (:func:`vcam.devices.stream_video`).
+    """
+    video = video or VideoSettings()
+    return video if video.encoder is not None else video.model_copy(update={"encoder": "auto"})
 
 
 def _capture_camera(stack: StackV2, camera: CameraV2) -> tuple[list[ReplaySpec], list[CameraSpec]]:
@@ -1091,7 +1189,7 @@ def dump_v2(stack: StackV2) -> str:
     """Serialise a v2 stack to YAML, omitting defaults for readability."""
     payload = stack.model_dump(mode="json", exclude_defaults=True, exclude_none=True)
     payload = {"version": 2, **payload}
-    for key in ("server", "control", "captures", "inputs", "scenes", "replays"):
+    for key in ("server", "control", "captures", "devices", "inputs", "scenes", "replays"):
         if not payload.get(key):
             payload.pop(key, None)
     payload.setdefault("cameras", [])

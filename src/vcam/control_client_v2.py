@@ -827,6 +827,16 @@ class ControlClientV2:
         """The tested encoders and what ``encoder: auto`` picks (capability ``encoders``)."""
         return _object(self.http.request("GET", "encoders"), "encoders")
 
+    def devices(self) -> dict[str, Any]:
+        """The host's cameras (capability ``device-cameras``): ``{enabled, backend, devices}``."""
+        return _object(self.http.request("GET", "devices"), "devices")
+
+    def probe_device(self, source: str) -> dict[str, Any]:
+        """The formats a device offers; probing turns no camera on."""
+        return _object(
+            self.http.request("POST", "devices/probe", {"source": source}), "device formats"
+        )
+
     def probe(
         self,
         source: str | None = None,

@@ -33,7 +33,16 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.cors import CORSMiddleware
 from starlette.types import Message, Receive, Scope, Send
 
-from . import __version__, assets, diagnostics, discovery, encoders, onvif_client, previews
+from . import (
+    __version__,
+    assets,
+    devices,
+    diagnostics,
+    discovery,
+    encoders,
+    onvif_client,
+    previews,
+)
 from .control import ControlError, Controller, EventLog
 from .control_models import (
     Action,
@@ -60,7 +69,7 @@ from .control_models import (
     StreamLink,
     StreamLinks,
 )
-from .control_v2 import API_VERSIONS, CAPABILITIES
+from .control_v2 import API_VERSIONS, CAPABILITIES, DEVICE_CAPABILITY, devices_document
 from .errors import ProbeError
 from .model_v2 import StackV2
 from .models import LOOPBACK_HOSTS, CameraSpec, CameraStack
@@ -694,7 +703,9 @@ def _v2_router(controller: Controller) -> APIRouter:
             **controller.status(),
             "api_version": 2,
             "api_versions": API_VERSIONS,
-            "capabilities": CAPABILITIES,
+            "capabilities": sorted(
+                [*CAPABILITIES, DEVICE_CAPABILITY] if host_devices().available() else CAPABILITIES
+            ),
         }
 
     @v2.get("/health")
@@ -981,6 +992,40 @@ def _v2_router(controller: Controller) -> APIRouter:
     def list_encoders() -> dict[str, Any]:
         # Detected on first use, then kept; the doctor runs detection again.
         return encoders.configure(controller.supervisor.ffmpeg).detection().to_dict()
+
+    def host_devices() -> devices.Devices:
+        return devices.configure(controller.supervisor.ffmpeg)
+
+    def devices_stack() -> StackV2:
+        if not host_devices().available():
+            raise ControlError(
+                501, "capability_unavailable", "this engine's ffmpeg cannot open the host's devices"
+            )
+        return controller.v2_views()[0].stack
+
+    @v2.get("/devices")
+    def list_devices() -> dict[str, Any]:
+        # Listing turns no camera on; nothing is listed while devices are off.
+        return devices_document(devices_stack(), host_devices())
+
+    @v2.post("/devices/probe")
+    def probe_device(body: ProbeSource) -> dict[str, Any]:
+        if not devices_stack().devices.enabled:
+            raise ControlError(
+                409, "devices_disabled", "devices are off; turn them on with devices.enabled: true"
+            )
+        try:
+            found = host_devices().find(body.source, fresh=True)
+        except devices.DeviceError as exc:
+            raise ControlError(404, exc.code, exc.message) from None
+        if found is None:
+            raise ControlError(404, "device_not_found", f"{body.source} is not attached")
+        formats = host_devices().formats(found)
+        return {
+            "source": found.source,
+            "name": found.name,
+            "formats": [item.to_dict() for item in formats],
+        }
 
     def media_roots() -> list[assets.MediaRoot]:
         # Read per request: applying new roots needs no restart.

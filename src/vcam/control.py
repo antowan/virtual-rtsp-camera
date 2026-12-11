@@ -822,7 +822,7 @@ class Controller:
                         else {}
                     ),
                     "last_exit_code": runtime.process.last_exit_code,
-                    "last_error": getattr(runtime.process, "last_error", None),
+                    **{k: getattr(runtime.process, k, None) for k in ("last_error", "reason")},
                     **(
                         {"simulation_state": runtime.scheduler.state_label}
                         if runtime.scheduler is not None

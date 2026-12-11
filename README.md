@@ -44,6 +44,8 @@ docker run --rm -p 8554:8554 -v "$PWD/videos:/vcam/videos:ro" \
   optional [Toxiproxy sidecar](docs/network-chaos.md) injects network-layer chaos.
 - **Replay the real thing** — [replay packet captures](docs/capture-replay.md) from
   actual cameras byte for byte when a synthetic feed is not faithful enough.
+- **Publish a real camera too** — [device cameras](docs/device-cameras.md) serve the
+  engine host's webcam or USB camera as a main and a sub stream, opt-in.
 - **Runs anywhere** — multi-arch Docker image (amd64 + arm64, including Jetson edge
   devices), Python CLI, or a [systemd/launchd service](docs/service.md).
 

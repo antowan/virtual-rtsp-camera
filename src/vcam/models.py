@@ -10,7 +10,7 @@ from urllib.parse import quote, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from .sources import LIVE_READ_TIMEOUT, is_live_source, parse_source
+from .sources import LIVE_READ_TIMEOUT, is_device_source, is_live_source, parse_source
 
 CAMERA_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 #: One or more name segments joined by ``/``: an RTSP path a camera publishes at.
@@ -122,6 +122,29 @@ class VideoSettings(BaseModel):
         match = RESOLUTION_RE.match(self.resolution)
         assert match is not None  # guaranteed by the validator
         return int(match.group(1)), int(match.group(2))
+
+
+class SensorFormat(BaseModel):
+    """The format a device sensor asks of its camera; each field is optional."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    resolution: str | None = Field(default=None, description="WIDTHxHEIGHT, e.g. 1280x720")
+    fps: float | None = Field(default=None, gt=0, le=240)
+    pixel_format: str | None = Field(
+        default=None, pattern=r"^[a-z0-9_]{1,32}$", description="e.g. nv12, yuyv422 or mjpeg"
+    )
+
+    @field_validator("resolution")
+    @classmethod
+    def _check_resolution(cls, value: str | None) -> str | None:
+        if value is not None and not RESOLUTION_RE.match(value):
+            raise ValueError(f"resolution must look like 1280x720, got {value!r}")
+        return value
+
+    def size(self) -> tuple[int, int] | None:
+        match = RESOLUTION_RE.match(self.resolution or "")
+        return (int(match.group(1)), int(match.group(2))) if match else None
 
 
 class SimulationSpec(BaseModel):
@@ -249,9 +272,18 @@ class CameraSpec(BaseModel):
             "Set by version 2 configurations; version 1 files cannot use it."
         ),
     )
+    device_format: SensorFormat | None = Field(
+        default=None,
+        description=(
+            "The format a device:// source is opened with. "
+            "Set by version 2 configurations; version 1 files cannot use it."
+        ),
+    )
 
     @model_validator(mode="after")
     def _check_sync_settings(self) -> CameraSpec:
+        if self.device_format is not None and not self.is_device:
+            raise ValueError("device_format is for device:// sources only")
         if self.is_live and self.start_offset:
             raise ValueError("start_offset is only supported for file sources")
         if self.sensor is not None:
@@ -303,7 +335,12 @@ class CameraSpec(BaseModel):
 
     @property
     def is_live(self) -> bool:
-        return is_live_source(self.source)
+        """A live URL or a device: no file, no timeline."""
+        return is_live_source(self.source) or self.is_device
+
+    @property
+    def is_device(self) -> bool:
+        return is_device_source(self.source)
 
     def path_suffix(self) -> str:
         return self.name
@@ -577,7 +614,15 @@ class ControlSpec(BaseModel):
 
 
 #: What the cameras of one sensor share: one ffmpeg reads the source once for all.
-SENSOR_FIELDS = ("source", "source_timeout", "loop", "realtime", "start_offset", "simulation")
+SENSOR_FIELDS = (
+    "source",
+    "source_timeout",
+    "loop",
+    "realtime",
+    "start_offset",
+    "simulation",
+    "device_format",
+)
 
 
 class CameraStack(BaseModel):

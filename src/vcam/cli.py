@@ -21,7 +21,7 @@ from pydantic import ValidationError
 from rich.console import Console
 from rich.table import Table
 
-from . import __version__, binaries, control_cli, encoders
+from . import __version__, binaries, control_cli, control_cli_media, encoders
 from . import service as _service
 from .cli_helpers import OverridesResolver, RunContext
 from .config import (
@@ -710,6 +710,8 @@ def _build_stack(
         for entry in cameras or []:
             camera_name, camera_source = _parse_camera_argument(entry)
             inline.append(CameraSpec(name=camera_name, source=camera_source))
+        if any(camera.is_device for camera in inline):
+            raise ValueError("device:// needs a version 2 file with devices: {enabled: true}")
     except ValueError as exc:
         raise _fail(f"invalid camera definition: {exc}") from exc
 
@@ -1779,7 +1781,7 @@ def doctor(
     # Which encoders this ffmpeg can really use; informative, never a failure.
     detected = encoders.detect("ffmpeg").to_dict() if tools["ffmpeg"] else None
     if not as_json:
-        control_cli.print_encoders(detected)
+        control_cli_media.print_encoders(detected)
 
     if as_json:
         # `ok` is the exit status: here MediaMTX is optional because it is downloaded on first run.

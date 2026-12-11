@@ -60,8 +60,6 @@ Implemented:
 
 Not implemented yet:
 
-- **Local devices**: device cameras (`device-cameras`, #106). Encoder
-  detection (`encoders`) is implemented.
 - **The hardware check**: the scan and the lookup against real cameras of
   two vendors (#113).
 
@@ -129,7 +127,7 @@ below, before any part of this proposal was implemented.
 | Network capture | `replays:` entries, read-only in the API. As a sensor source: shipped in 0.9.0 (capability `capture-cameras`) | `/assets` lists and probes `.pcap` and `.pcapng` |
 | Simulator feed | `ingest` section: a separate MediaMTX the simulator publishes to, and cameras that relay it | `vcam import-sim` reads the simulator's manifest; CLI only, writes a version 1 file |
 | Network camera | Relay of `rtsp://` and `udp://` URLs | None |
-| Local device | None. Proposed in [Device cameras](device-cameras.md), not implemented | None |
+| Local device | None before 0.11.0. Now a `device` sensor ([Device cameras](device-cameras.md), capability `device-cameras`) | `GET /devices`, `POST /devices/probe` |
 
 Two findings shape the plan:
 
@@ -497,9 +495,9 @@ camera model has the sizes, the headers and the errors.
 
 ## Local devices
 
-Nothing to add. [Device cameras](device-cameras.md) proposes `GET /devices`,
+Nothing to add. [Device cameras](device-cameras.md) adds `GET /devices`,
 `POST /devices/probe` and the `device://` source (capability
-`device-cameras`; its encoder detection, `encoders`, is already merged). It rests on the same rule as this proposal: a device
+`device-cameras`, with encoder detection, `encoders`). It rests on the same rule as this proposal: a device
 belongs to the engine's host. A client on a laptop connected to a remote
 engine lists that engine's devices, not the laptop's webcam.
 

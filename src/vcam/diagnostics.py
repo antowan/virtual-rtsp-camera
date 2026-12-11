@@ -37,6 +37,8 @@ def doctor(ffmpeg: str, ffprobe: str, mediamtx_binary: Path | None) -> dict[str,
 
 def media_probe(camera: CameraSpec, base_dir: Path, ffprobe: str) -> dict[str, Any]:
     source = camera.source
+    if camera.is_device:
+        raise ProbeError("a device has no media to probe; list its formats with /devices/probe")
     if isinstance(source, Path):
         source = (base_dir / source).resolve()
         if not source.is_file():

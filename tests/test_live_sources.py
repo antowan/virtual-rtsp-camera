@@ -276,7 +276,7 @@ def test_supervisor_prepares_absent_live_sources(tmp_path: Path) -> None:
 
 
 def live_publisher(monkeypatch: pytest.MonkeyPatch, max_restarts: int = 0) -> LivePublisher:
-    monkeypatch.setattr("vcam.supervisor.shutil.which", lambda _: "/ffprobe")
+    monkeypatch.setattr("vcam.processes.shutil.which", lambda _: "/ffprobe")
     return LivePublisher(
         CameraSpec(name="front", source=URL),
         "rtsp://127.0.0.1:8554/front",
@@ -300,7 +300,7 @@ def test_source_outage_backoff_and_recovery_do_not_spend_budget(
     def unavailable(*args, **kwargs):
         raise ProbeError("not published yet")
 
-    monkeypatch.setattr("vcam.supervisor.probe", unavailable)
+    monkeypatch.setattr("vcam.processes.probe", unavailable)
     for failures in range(1, 8):
         before = time.monotonic()
         publisher.start()
@@ -310,7 +310,7 @@ def test_source_outage_backoff_and_recovery_do_not_spend_budget(
         assert publisher.restarts == 0
         assert not publisher.gave_up
 
-    monkeypatch.setattr("vcam.supervisor.probe", lambda *a, **kw: MediaInfo(path=URL, codec="h264"))
+    monkeypatch.setattr("vcam.processes.probe", lambda *a, **kw: MediaInfo(path=URL, codec="h264"))
     launched = []
     monkeypatch.setattr(ManagedProcess, "start", lambda self: launched.append(self.command) or True)
     publisher.start()
@@ -329,7 +329,7 @@ def test_available_source_publisher_failure_respects_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     publisher = live_publisher(monkeypatch)
-    monkeypatch.setattr("vcam.supervisor.probe", lambda *a, **kw: MediaInfo(path=URL, codec="h264"))
+    monkeypatch.setattr("vcam.processes.probe", lambda *a, **kw: MediaInfo(path=URL, codec="h264"))
     monkeypatch.setattr(ManagedProcess, "start", lambda self: True)
     publisher.start()
     finish_check(publisher)
@@ -346,7 +346,7 @@ def test_shutdown_joins_inflight_source_probe(monkeypatch: pytest.MonkeyPatch) -
         time.sleep(0.05)
         raise ProbeError("offline")
 
-    monkeypatch.setattr("vcam.supervisor.probe", slow_probe)
+    monkeypatch.setattr("vcam.processes.probe", slow_probe)
     publisher.start()
     publisher.stop()
     assert publisher._source_thread is None
@@ -354,7 +354,7 @@ def test_shutdown_joins_inflight_source_probe(monkeypatch: pytest.MonkeyPatch) -
 
 def test_live_flaky_restart_is_planned_not_failed(monkeypatch: pytest.MonkeyPatch) -> None:
     publisher = live_publisher(monkeypatch)
-    monkeypatch.setattr("vcam.supervisor.probe", lambda *a, **kw: MediaInfo(path=URL, codec="h264"))
+    monkeypatch.setattr("vcam.processes.probe", lambda *a, **kw: MediaInfo(path=URL, codec="h264"))
     monkeypatch.setattr(ManagedProcess, "start", lambda self: True)
     publisher.start()
     finish_check(publisher)
