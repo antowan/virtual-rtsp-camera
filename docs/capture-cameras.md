@@ -152,10 +152,10 @@ numbers and timestamps increasing across the loop; it is not a sensor field.
   `transcode`, as for files and relays. A capture camera with effects therefore
   has no exact stream, and the plan shows `main` changing from exact to
   transcode. Keeping an exact `main` next to a noisy `sub` needs stream-level
-  effects (see [Open questions](#open-questions)).
+  effects.
 - **One kind per camera.** A capture sensor cannot share its camera with file
-  or live sensors. Mixing kinds is already an [open question](camera-model.md#open-questions)
-  of the model.
+  or live sensors. Mixing kinds is already an open question
+  of the model (#121).
 
 ### Ports
 
@@ -426,17 +426,3 @@ adds `EXPOSE 8600`.
 - **Running the capture server inside the supervisor.** Saves a process, but
   packet pacing would share the supervisor's interpreter and a crash would
   take the engine down.
-
-## Open questions
-
-- **Stream-level effects**, so a capture camera keeps an exact `main` and has
-  a noisy or degraded `sub`. That is also useful for file and relay cameras.
-- **Digest authentication** on the capture port. MediaMTX offers it; the
-  replay server only offers Basic.
-- **Derived streams in scenes**: aligning them on the scene clock instead of
-  following the exact stream.
-- **`speed` other than 1** on a shared timeline: the replay server supports it
-  per reader, and it needs a live check before it is offered with derived
-  streams.
-- **`start_offset`** for captures, to start two cameras from the same capture
-  at different points.

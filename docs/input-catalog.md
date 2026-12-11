@@ -88,7 +88,7 @@ list them in one place and offer them as sources in a camera editor.
 Out of scope:
 
 - Uploading files through the API. It stays an
-  [open question](camera-model.md#open-questions) of the model.
+  open question of the model (#121).
 - ONVIF device emulation, where vcam answers as an ONVIF camera. That is the
   opposite direction (see [Alternatives considered](#alternatives-considered)).
 - PTZ, events and audio of discovered cameras. Discovery reads stream URLs
@@ -236,8 +236,7 @@ camera sensor source      rtsp://127.0.0.1:8654/sim/<camera-id>             rela
   `waiting-for-source` and connects when the simulator starts, as a relay
   does today.
 - **Turning the ingest on** is a configuration change (`ingest: {}`). Today
-  it restarts every camera, and the plan says so
-  (see [Open questions](#open-questions)).
+  it restarts every camera, and the plan says so.
   - *As implemented:* `PUT /ingest` makes that change, and `DELETE /ingest`
     undoes it. The first proposal had no write: a client would send a whole
     configuration document. It cannot, because the document it reads has
@@ -400,7 +399,7 @@ way from a typed URL.
 - **Saved inputs.** `{"input": "north-gate"}` describes a saved input's
   device with its stored credentials, and the draft then carries the
   input's `id`, ready for a `PATCH`. This is the start of refreshing an
-  input by `uuid` (see [Open questions](#open-questions)).
+  input by `uuid`.
 - **Calls.** GetServices finds the media services, with GetCapabilities
   for devices without it. Media2 is used alone when it answers, the Media
   service otherwise, so no profile is listed twice. `device` also gives
@@ -740,23 +739,3 @@ Downloads or an external volume (#114).
   device emulation makes vcam answer as an ONVIF device,
   through a separate sidecar. It serves the calls this proposal makes, so
   it is a good test peer once it exists, but the two share no code.
-
-## Open questions
-
-- **Scoping the ingest.** Adding or removing `ingest` restarts the whole
-  engine today (`reconcile.py`). Starting and stopping only the ingest
-  server would let a client turn it on without interrupting cameras.
-- **Other ingest protocols.** The ingest accepts RTSP over TCP only.
-  MediaMTX can also take SRT, RTMP and WebRTC; whether to offer them
-  depends on what the simulator can publish.
-- **Push inputs other than the simulator.** The ingest accepts paths under
-  `sim/` from the user `sim`. Other publishers, such as an encoder or a
-  phone, would need their own paths and credentials.
-- **Scanning an address range**, for networks without multicast.
-- **Other discovery protocols**, such as mDNS, for cameras without ONVIF.
-- **Refreshing a saved input** from its device when its address or profiles
-  change, by `uuid`.
-- **Saving a typed URL as an input** from the camera editor, and moving a
-  sensor's stored credentials to it.
-- **Searching assets** on the engine, for libraries larger than a client
-  can walk folder by folder.

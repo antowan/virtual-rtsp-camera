@@ -28,8 +28,7 @@ Out of scope:
 - **The platform's own API.** vcam does not sign in to YouTube, create a
   broadcast, or read its health. The user copies a stream key from YouTube
   Studio.
-- **Other protocols**: SRT, RTSP push, HLS and WHIP ingest (see
-  [Open questions](#open-questions)).
+- **Other protocols**: SRT, RTSP push, HLS and WHIP ingest.
 - **Capture replays and the exact stream of a
   [capture camera](../capture-cameras.md).** They run their own RTSP server,
   not MediaMTX.
@@ -434,22 +433,3 @@ that file from a place only its owner can read.
 - **Sending from a client or the app that runs the engine.** Headless and
   Docker engines would not have it, and the stream would stop with the
   window.
-
-## Open questions
-
-- **Other protocols.** SRT, RTSP push to another media server, HLS and WHIP
-  ingest, each as a `kind`. Homebrew's ffmpeg has no `srt` protocol.
-- **Keeping the key out of the process list**, and out of the file: a key
-  file, an environment variable, or the macOS Keychain of the app that runs
-  the engine.
-- **A connection test** that does not go public. With YouTube's auto-start
-  on, connecting is going live.
-- **YouTube's API**: signing in, picking a broadcast, fetching the key, and
-  reading the stream's health.
-- **Bandwidth and bitrate** of a running destination in its state, read
-  from ffmpeg's progress output.
-- **A backup URL**, sent at the same time, which YouTube offers.
-- **A time limit** after which a started destination stops on its own.
-- **A virtual camera device** on the engine's host as a destination kind,
-  so that video-call apps can use a vcam stream. It needs native code on
-  the host, outside the engine.

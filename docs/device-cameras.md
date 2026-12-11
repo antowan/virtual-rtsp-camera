@@ -35,8 +35,7 @@ Out of scope:
   another OS permission and are left for later.
 - Windows. The design leaves room for a DirectShow backend.
 - Capturing in the browser, and image transforms on the feed (see
-  [Alternatives considered](#alternatives-considered) and
-  [Open questions](#open-questions)).
+  [Alternatives considered](#alternatives-considered)).
 
 ## How it works
 
@@ -440,25 +439,3 @@ bundles it, or with `vcam run`.
   their own ffmpeg against the device and relay the result. That needs no
   new code, and gives no listing, no supervision, no permission flow and
   nothing for a client to list.
-
-## Open questions
-
-- **On demand.** Opening the device only while a reader is connected, so
-  the camera is off when nobody watches. MediaMTX can start a publisher on
-  demand; the first reader then waits for the device to start.
-- **Audio**, with a microphone as a second device and its own permission.
-- **Screens** as devices.
-- **Device events**, so a client learns of a plugged or unplugged camera
-  without polling `GET /devices`.
-- **Copy from the device.** Some UVC cameras deliver MJPEG or H.264. Using
-  it as input raises the frame rate at high resolutions on USB 2; passing
-  H.264 through would allow `copy`.
-- **Hardware decoding** (`-hwaccel`) for transcoded files and relays.
-- **An engine-wide default** of `auto` for every transcoded stream, for
-  users who prefer hardware everywhere.
-- **Bundling ffmpeg** with the engine or an app that runs it. A build
-  with only the VideoToolbox encoders may avoid the licence terms of
-  `libx264`; that needs a licence review.
-- **Image transforms** on a device feed, such as background blur or other
-  AI effects. A native helper can capture, transform and
-  publish into the engine's ingest today, and a relay camera serves it.

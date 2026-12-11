@@ -1442,8 +1442,3 @@ feature is in parentheses.
   six are implemented. The engine also shows what each camera stream
   publishes the same way (`camera-previews`).
 - Network faults (#115) and ONVIF identity (#116) are next to be designed.
-
-## Open questions
-
-Mixing live and file sensors in one camera, audio on synchronized sensors, and
-uploading media through the API are open; see #121.

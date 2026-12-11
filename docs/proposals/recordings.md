@@ -179,11 +179,3 @@ retention. The image runs as a non-root user; the volume must be writable by it.
   which can reuse the same archive.
 - **Recording in vcam with a second ffmpeg per stream.** That doubles reads and
   processes; MediaMTX records from the stream it already serves.
-
-## Open questions
-
-- Whether `retention` and `max_size` need per-camera overrides.
-- Whether downloads should also offer fragmented MP4 (`format=fmp4`) for
-  players that start before the file is complete.
-- Recording audio: MediaMTX records it with the video when the stream publishes
-  it; should the API say whether a span has audio?
