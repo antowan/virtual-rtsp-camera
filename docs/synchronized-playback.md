@@ -218,8 +218,78 @@ publishers and an independent camera each decoded 180 consecutive native-PTS
 frames, followed by clean SIGTERM shutdown. This verifies packaging and runtime
 startup, not synchronization accuracy in arbitrary deployment environments.
 
+### Scale observations
+
+`scripts/sync_prototype/scale.py` measures one scene at a given size, camera
+count and CPU load (#120). It starts `vcam run` with N synchronized copy
+cameras that play a 4-second, 30 fps clip with no B frames, at a camera-like
+bitrate (1, 2.5, 5 and 15 Mbit/s for 360p, 720p, 1080p and 4K). One reader
+process per camera decodes its stream over RTSP/TCP. The spread is, for each
+scene frame, the time between the first and the last camera's decoded frame.
+A second reader of the first camera gives the **measurement floor**: the
+spread the readers add themselves. Readers, publishers and MediaMTX share one
+machine, so decoding is part of the load. Each run lasted 30 s, about 840
+compared frames, and none had a restart, a GOP skip or a reader error.
+
+macOS 26.6, arm64, 18 CPUs. Spread in ms, then the floor's p95. "Load" is the
+number of cores kept busy by spinning processes.
+
+| Size | Cameras | Load | Spread p50 | p95 | p99 | max | Floor p95 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 640x360 | 4 | 0 | 0.18 | 0.95 | 1.57 | 2.73 | 0.16 |
+| 640x360 | 16 | 18 | 1.01 | 2.02 | 2.80 | 4.71 | 0.30 |
+| 1280x720 | 4 | 0 | 0.23 | 0.76 | 1.04 | 1.62 | 0.25 |
+| 1280x720 | 8 | 0 | 1.33 | 4.81 | 6.11 | 35.61 | 0.75 |
+| 1280x720 | 16 | 18 | 1.99 | 3.65 | 4.90 | 8.54 | 0.86 |
+| 1920x1080 | 4 | 0 | 0.57 | 1.41 | 2.05 | 33.94 | 0.46 |
+| 1920x1080 | 8 | 18 | 1.80 | 3.53 | 5.12 | 36.12 | 1.18 |
+| 1920x1080 | 16 | 18 | 3.61 | 6.17 | 8.33 | 35.90 | 2.01 |
+| 3840x2160 | 4 | 0 | 1.38 | 2.61 | 3.29 | 4.70 | 1.41 |
+| 3840x2160 | 8 | 18 | 3.74 | 7.68 | 9.77 | 14.59 | 3.71 |
+| 3840x2160 | 16 | 18 | 8.16 | 16.12 | 20.64 | 44.34 | 7.69 |
+
+The table shows 11 of the 24 runs. The others fall between their neighbours.
+Lateness, a frame's decode time after its deadline on the scene clock, has a
+p50 of 35 to 49 ms: about one frame of lead plus decoding.
+
+- **The p99 stays within half a frame (16.7 ms) up to 1080p with 16 cameras,
+  and 4K with 8.** At 4K with 16 cameras the p99 is 21 ms, and the floor
+  (7.7 ms at p95) shows that the readers' own decoding is then a large part of
+  it.
+- **CPU load moves the median little.** Keeping every core busy adds a few
+  tenths of a millisecond to a few milliseconds at p95.
+- **Single frames one frame late.** At 1080p every run, and at 720p one in
+  six, had a few frames (0.2 to 0.7 %) that one camera delivered one frame
+  period late, then caught up. A second reader of that camera saw the same
+  delay, and a proxy in front of a reader saw the same gap between RTP packets,
+  so the delay comes before the reader. This is the `max` of about 35 ms
+  above, and it is #139.
+
+The same harness in the Linux image, in Docker Desktop's VM on the same Mac
+(aarch64, 4 CPUs, 5.8 GiB, readers in the VM too), at 360p, 720p and 1080p
+with 4 and 8 cameras:
+
+| Size | Cameras | Load | Spread p50 | p95 | max | Floor p95 | Late frames |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 640x360 | 4 | 0 | 0.88 | 1.88 | 2.82 | 1.01 | 0 |
+| 640x360 | 8 | 4 | 2.66 | 5.38 | 8.88 | 2.36 | 0 |
+| 1280x720 | 4 | 0 | 1.83 | 40.96 | 47.77 | 2.03 | 131 |
+| 1280x720 | 8 | 4 | 6.62 | 44.82 | 51.99 | 3.69 | 238 |
+| 1920x1080 | 4 | 0 | 2.79 | 41.59 | 48.68 | 2.45 | 155 |
+| 1920x1080 | 8 | 4 | 10.14 | 45.59 | 69.41 | 7.02 | 255 |
+
+At 720p and above, 15 to 30 % of the frames came one frame late, so the
+p95 is a frame. The readers' floor stays small. Four CPUs decoding five or
+nine streams and running the publishers are close to saturated, so this shows
+how the late frames of #139 grow when the publishers are short of CPU. It is
+not a measurement of a dedicated Linux host, which was not available.
+
+Not measured: a separate reader machine (so that decoding is not part of the
+load), a real network between publisher and reader, B-frame sources, and
+durations longer than 30 s (for the long run, see #119).
+
 These controlled local measurements are not a universal maximum-skew SLA,
 transport-to-frame timestamp certification, or a guarantee for arbitrary
 resolutions, receivers, networks and machine loads. Long-running RTP wrap,
-representative deployment loads, shared server/host failures and deployment
+shared server/host failures, dedicated Linux hosts and deployment
 environment validation remain separate qualification work.
