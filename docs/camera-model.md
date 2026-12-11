@@ -667,10 +667,13 @@ log (`log show`, process `tccd`):
     `NSDesktopFolderUsageDescription` and `NSDownloadsFolderUsageDescription`
     to explain the question.
 - **A listing waits for the answer.** The request does not return until
-  the question is answered, with no time limit; each protected folder is
-  asked about separately, one question at a time. Other requests are served
+  the question is answered, with no time limit (5 to 7 s with a user at the
+  Mac). Each protected folder is asked about separately, and macOS shows one
+  question at a time for the whole Mac, so a listing can also wait behind
+  another app's open question (49 s in one run). Other requests are served
   meanwhile. Once allowed, the root lists as anywhere else.
-- **A refused folder** answers at once, with no question, on that run and the
+- **A refused folder** (Don't Allow, or access turned off in System Settings)
+  answers at once, in under 30 ms, with no question, on that run and the
   next ones: `GET /assets` still lists the root with `available: true` (the
   folder exists), and listing or probing under it fails with
   `404 asset_not_found` and the message `cannot read this directory`. Access
