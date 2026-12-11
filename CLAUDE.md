@@ -25,7 +25,7 @@ change is done when:
 
 1. `scripts/preflight.sh` passes, with `--live` and `--docker` when the change touches streaming or the image.
 2. New behaviour has tests; user-facing behaviour is documented in `docs/` and the README where it is introduced.
-   Structural changes update `docs/architecture/`; decisions and deliberate departures get a record in `docs/adr/`.
+   A change that alters the structure or makes a decision comes with a paired PR in the docs repository (below).
 3. The self-review found nothing left to fix, or each remaining finding is explained in the PR.
 4. A deployment test ran: an engine started from the branch, the scenario of the change driven through the CLI or
    the control API, and its output checked (`ffprobe` of the stream, a frame grabbed with ffmpeg when the picture
@@ -37,13 +37,13 @@ runner or no steps is a runner shortage: re-run it, do not change code for it.
 
 ## Architecture and decisions
 
-- `docs/architecture/` describes how the engine is built, with Mermaid diagrams: components and their boundaries,
-  the main classes, sequences for the key flows (start a camera, apply a plan, replay a capture, recover a source), and
-  the state machines (camera, stream, scene). Read the part you touch before changing it; a change that alters the
-  structure updates its diagrams in the same PR.
-- `docs/adr/` holds the decisions. An accepted record prevails over generic advice from a review, a skill or a
-  common practice (ADR 0001): cite it instead of "fixing" it. A deliberate departure from common practice, or a new
-  rule later changes must follow, gets a record in the PR that makes it.
+- The maintainers keep the architecture diagrams and the decision records in a private repository,
+  `antowan/vcam-docs` (`architecture/engine/`, `adr/`). The `vcam-deliver` skill has its local path. Read the part
+  you touch before changing it. Nothing from it is copied here.
+- An accepted decision record prevails over generic advice from a review, a skill or a common practice: cite it
+  instead of "fixing" it. A change that alters the structure, departs from common practice on purpose or sets a new
+  rule comes with a docs PR on a branch of the same name that updates the diagrams or adds the record. The docs PR
+  links this one; this PR does not link back.
 - Design for a solid, plain foundation: small cohesive modules with one reason to change, composition over
   inheritance, `Protocol`s at the seams that really vary (sources, encoders, transports), dependencies passed in rather
   than reached for, domain logic kept apart from the CLI, HTTP, filesystem and subprocesses, data as typed models,
@@ -54,8 +54,8 @@ runner or no steps is a runner shortage: re-run it, do not change code for it.
 
 ## Docs
 
-`docs/` describes what has shipped. Designs not built yet go in `docs/proposals/`, decisions with their reasons in
-`docs/adr/`. Backlog, plans and task lists live only in GitHub issues (one milestone per release), never in files.
+`docs/` describes what has shipped, for users of the engine. Designs not built yet go in `docs/proposals/`; decisions
+and architecture go in the docs repository above. Backlog, plans and task lists live only in GitHub issues (one milestone per release), never in files.
 
 ## Ask before
 
