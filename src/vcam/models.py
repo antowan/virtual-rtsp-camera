@@ -399,6 +399,13 @@ class ReplaySpec(BaseModel):
         default=None,
         description="Credentials readers of a capture program need, in place of the server's",
     )
+    host: str | None = Field(
+        default=None,
+        description=(
+            "Address the capture server listens on, `server.host` when unset; it also "
+            "listens on loopback for derived streams. Set by version 2 configurations."
+        ),
+    )
 
     @model_validator(mode="after")
     def _check_capture(self) -> ReplaySpec:
@@ -408,8 +415,8 @@ class ReplaySpec(BaseModel):
                     f"replay name {self.name!r} is not a valid RTSP path segment "
                     "(use letters, digits, '_', '-', '.')"
                 )
-            if self.path is not None or self.internal or self.auth is not None:
-                raise ValueError("path, internal and auth are for capture programs only")
+            if self.path is not None or self.internal or self.auth or self.host:
+                raise ValueError("path, internal, auth and host are for capture programs only")
             return self
         if self.path is not None and not PATH_RE.fullmatch(self.path):
             raise ValueError(f"capture path {self.path!r} must be ID segments joined by '/'")
@@ -635,6 +642,14 @@ class CameraStack(BaseModel):
     control: ControlSpec = Field(default_factory=ControlSpec)
     cameras: list[CameraSpec] = Field(default_factory=list)
     replays: list[ReplaySpec] = Field(default_factory=list)
+    capture_max_memory: int | None = Field(
+        default=None,
+        gt=0,
+        description=(
+            "Bytes the capture server may hold for its parsed captures, None for no cap. "
+            "Set by version 2 configurations (`captures.max_memory`)."
+        ),
+    )
 
     @model_validator(mode="after")
     def _check_unique_paths(self) -> CameraStack:

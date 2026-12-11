@@ -382,6 +382,17 @@ def _max_capture_bytes() -> int:
     return DEFAULT_MAX_CAPTURE_BYTES
 
 
+def estimated_memory(capture: Path) -> int:
+    """Bytes a loaded capture holds, about :data:`LOAD_MEMORY_FACTOR` times its size.
+
+    0 for a file that cannot be read: admission refuses it for that instead.
+    """
+    try:
+        return capture.stat().st_size * LOAD_MEMORY_FACTOR
+    except OSError:
+        return 0
+
+
 def _check_capture_size(capture: Path) -> None:
     """Refuse a capture large enough to exhaust memory during loading."""
     try:

@@ -1852,6 +1852,7 @@ class Controller:
             ports=(self.target_stack.server.rtsp_port, plan.target.server.rtsp_port),
             plan_id=plan.id,
             base_revision=plan.base_revision,
+            target=plan.target,
         )
         plan.v2_disruptive = rendered["disruptive"]
         plan.v2 = after

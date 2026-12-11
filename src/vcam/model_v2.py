@@ -12,7 +12,7 @@ from typing import Literal
 from urllib.parse import urlsplit
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ByteSize, ConfigDict, Field, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 
 from .errors import ConfigError
@@ -54,6 +54,8 @@ InputKind = Literal["network", "file", "capture"]
 #: Default port of the capture server, which serves the exact stream of every
 #: capture camera (see docs/capture-cameras.md).
 DEFAULT_CAPTURE_PORT = 8600
+#: ``captures.max_memory`` when unset: 2 GB (decimal), as the docs give it.
+DEFAULT_CAPTURE_MEMORY = 2_000_000_000
 
 
 def _check_id(value: str, what: str) -> str:
@@ -582,6 +584,15 @@ class CapturesSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     port: int = Field(default=DEFAULT_CAPTURE_PORT, gt=0, le=65535)
+    host: str | None = Field(
+        default=None,
+        description="Listen address, `server.host` when unset; loopback is always served too",
+    )
+    max_memory: ByteSize = Field(
+        default=ByteSize(DEFAULT_CAPTURE_MEMORY),
+        gt=0,
+        description="Cap on the parsed captures the capture server holds, such as 2GB or 512MiB",
+    )
 
 
 class StackV2(BaseModel):
@@ -1124,6 +1135,7 @@ def to_v1(stack: StackV2) -> CameraStack:
         control=stack.control,
         cameras=cameras,
         replays=[*replays, *captures],
+        capture_max_memory=int(stack.captures.max_memory) if captures else None,
     )
 
 
@@ -1164,6 +1176,7 @@ def _capture_camera(stack: StackV2, camera: CameraV2) -> tuple[list[ReplaySpec],
             path=camera.stream_path(exact) if exact is not None else None,
             internal=bool(derived),
             auth=camera.auth,
+            host=stack.captures.host,
             sync_group=_scene_group(stack, camera.id),
         )
         programs.append(program)

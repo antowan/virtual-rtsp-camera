@@ -1659,7 +1659,7 @@ def capture_server(
     from .rtsp_replay import ReplayServer
 
     try:
-        server = ReplayServer(host=host or "0.0.0.0", port=port)
+        server = ReplayServer(host=host or "0.0.0.0", port=port, loopback=True)
     except OSError as exc:
         raise _fail(f"could not bind RTSP port {port}: {exc}") from exc
     stop = threading.Event()

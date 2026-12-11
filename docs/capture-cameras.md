@@ -13,8 +13,8 @@
 Implemented, with capability `capture-cameras`:
 
 - Capture sensors (`kind: "capture"`, from a `.pcap` or `.pcapng` source)
-  with `sdp` and `speed`, the stream rules, `captures.port`, and scenes of
-  exact-only capture cameras.
+  with `sdp` and `speed`, the stream rules, `captures.port`, `captures.host`,
+  `captures.max_memory`, and scenes of exact-only capture cameras.
 - One `vcam capture-server` process per capture port, following a programs
   file the supervisor rewrites; a change to one camera touches only its
   program. A change to credentials alone keeps the program's timeline and its
@@ -26,7 +26,9 @@ Implemented, with capability `capture-cameras`:
   (`status`, `readers`, `late_packets`), plans and admission rejections mapped
   to the camera. Unreadable captures are refused with `unreadable_source`, as
   for replays, and the existing capture size limit (`VCAM_MAX_CAPTURE_BYTES`)
-  applies.
+  applies. Plans give the capture server's memory estimate (`captures`), and
+  admission refuses a change over `captures.max_memory`
+  (`capture_memory_exceeded`).
 - `vcam config migrate --replays-to-cameras`, which rewrites `replays:`
   entries as capture cameras (see [Converting replays](#converting-replays)).
 
@@ -39,8 +41,6 @@ Changed from the proposal:
 
 Not yet implemented, each a later addition:
 
-- `captures.host`, `captures.max_memory` and the plan's memory estimate
-  (#110).
 - The sensor field `track`: derived streams decode the capture's first video
   track (#111).
 - The reason codes `capture_too_large` and `capture_no_video`, and `loops` in
@@ -114,6 +114,8 @@ source: a `.pcap` or `.pcapng` file is a capture.
 version: 2
 captures:
   port: 8600                  # the capture port; default shown
+  # host: 192.168.1.20        # listen address; default server.host
+  # max_memory: 2GB           # cap on the parsed captures held in memory
 cameras:
   - id: lobby
     sensors: [{id: cam, source: media/lobby.pcap}]
@@ -167,8 +169,13 @@ Rule 6 of the model, "A camera has one RTSP port", becomes:
 | Field | Default | Notes |
 | --- | --- | --- |
 | `captures.port` | `8600` | Must differ from every camera, server and replay port |
-| `captures.host` | `server.host` | The capture server also listens on loopback, for derived streams (not yet implemented) |
-| `captures.max_memory` | `2GB` | Cap on the parsed captures the capture server holds (not yet implemented) |
+| `captures.host` | `server.host` | The address the capture server listens on. When it is one address other than loopback, the server also listens on `127.0.0.1` at the same port, for derived streams |
+| `captures.max_memory` | `2GB` | Cap on the parsed captures the capture server holds, as bytes or with a unit (`512MB`, `1GiB`) |
+
+A new `captures.host` restarts every capture camera, like a new
+`captures.port`; the plan gives them the reason `the capture server's
+settings change`. A new `captures.max_memory` restarts nothing: admission
+checks the next plans against it.
 
 `captures` is a top-level section, not part of `server`, so changing it
 restarts only the capture cameras and never the engine. The capture server
@@ -218,9 +225,12 @@ to align them is left for later.
   (`capture_too_large`), and a capture with no video track when the camera
   has derived streams (`capture_no_video`).
 - **Memory.** The server keeps every capture parsed in RAM, about six times
-  its file size. *Not yet implemented:* the plan reports the estimate, and
-  admission refuses a change that would take the capture server over
-  `captures.max_memory`.
+  its file size. Plans report the estimate (see [Control API v2](#control-api-v2)),
+  and admission refuses a stack that would take the capture server over
+  `captures.max_memory` with `capture_memory_exceeded`. The rejection names
+  the capture cameras the change adds or edits, or every capture camera when
+  the change edits none (a lowered cap, a capture file that grew). An engine
+  started over the cap does not start.
 - **Failure.** If the capture server crashes, every exact stream drops and
   every program restarts with the server. The supervisor restarts it with the
   same backoff as MediaMTX. A derived stream that fails `max_restarts` times
@@ -253,9 +263,20 @@ Capability `capture-cameras`. Engines without it keep the 0.8.0 behaviour: a
 - **Actions.** `start`, `stop` and `restart` on a capture camera act on its
   program and its derived streams. They still affect only their target camera.
 - **Plans** list the program of each capture camera that is added, changed or
-  removed, its memory estimate (not yet implemented), and a change of `captures.port` as a restart
+  removed, and a change of `captures.port` or `captures.host` as a restart
   of every capture camera. A stream changing between exact and derived is an
-  `update` with a `restart`, and the plan says why.
+  `update` with a `restart`, and the plan says why. While the stack has
+  capture cameras, `captures` gives the memory the capture server would hold,
+  in bytes:
+
+  ```json
+  "captures": {
+    "port": 8600,
+    "memory": 1200000000,
+    "max_memory": 2000000000,
+    "programs": [{"camera": "lobby", "sensor": "cam", "memory": 1200000000}]
+  }
+  ```
 - **Assets.** `/api/v2/assets` already lists captures with `kind: "capture"`
   and probes their tracks. Nothing changes.
 - **Replays.** `GET /replays` stays read-only and keeps listing `replays:`

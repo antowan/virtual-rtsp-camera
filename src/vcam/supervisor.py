@@ -111,6 +111,8 @@ class CaptureHost:
     process: ManagedProcess
     programs_file: Path
     status_file: Path
+    bind: str = "0.0.0.0"
+    """The address it listens on (``captures.host``); it serves loopback as well."""
     programs: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def write(self) -> None:
@@ -503,10 +505,15 @@ class Supervisor:
 
         self.replays = [self._build_replay(replay) for replay in replays]
 
-    def _capture_host(self, port: int) -> CaptureHost:
+    def _capture_host(self, port: int, bind: str) -> CaptureHost:
         host = self.capture_hosts.get(port)
-        if host is not None:
+        if host is not None and host.bind == bind:
             return host
+        if host is not None:
+            # captures.host changed: every program on the port changed with it and
+            # was dropped, so the server restarts empty on the new address.
+            host.process.stop()
+            del self.capture_hosts[port]
         programs_file = self.work_dir / f"capture-{port}.json"
         status_file = self.work_dir / f"capture-{port}.status.json"
         command = [
@@ -517,7 +524,7 @@ class Supervisor:
             "--status",
             str(status_file),
             "--host",
-            self.stack.server.host,
+            bind,
             "--port",
             str(port),
         ]
@@ -528,6 +535,7 @@ class Supervisor:
             process=ManagedProcess(name=f"capture server :{port}", kind="server", command=command),
             programs_file=programs_file,
             status_file=status_file,
+            bind=bind,
         )
         host.process.before_start = host.write
         self.capture_hosts[port] = host
@@ -567,7 +575,7 @@ class Supervisor:
             name=replay.name,
             kind="capture",
             command=[],
-            host=self._capture_host(replay.port),
+            host=self._capture_host(replay.port, replay.host or stack.server.host),
             spec=spec,
         )
         return ReplayRuntime(

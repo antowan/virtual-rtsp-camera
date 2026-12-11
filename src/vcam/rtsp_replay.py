@@ -547,8 +547,13 @@ class ReplayServer:
         rewrite_on_loop: bool = True,
         epoch_ns: int | None = None,
         loop_period: float | None = None,
+        loopback: bool = False,
     ) -> None:
         """``epoch_ns`` (on ``time.monotonic_ns``) makes readers share one timeline.
+
+        ``loopback`` also listens on ``127.0.0.1`` at the same port when ``host``
+        is one address that is not loopback, so local readers (a capture's
+        derived streams) still reach the server.
 
         ``loop_period`` replaces the capture's own loop length on that timeline,
         so a scene replay loops with the rest of its scene instead of drifting
@@ -578,6 +583,16 @@ class ReplayServer:
         self._connections_lock = threading.Lock()
         self._server = _ThreadedRtspServer((host, port), _RtspHandler)
         self._server.replay = self
+        self._listeners = [self._server]
+        if loopback and not _listens_on_loopback(host):
+            try:
+                local = _ThreadedRtspServer(("127.0.0.1", self.port), _RtspHandler)
+            except OSError:
+                self._server.server_close()
+                raise
+            local.replay = self
+            self._listeners.append(local)
+        self._threads: list[threading.Thread] = []
         self._thread: threading.Thread | None = None
         self._serving = False
 
@@ -690,6 +705,22 @@ class ReplayServer:
         display = host or self._display_host()
         return f"rtsp://{display}:{self.port}/{self.path if path is None else path}"
 
+    @property
+    def listening(self) -> list[tuple[str, int]]:
+        """Every address the server accepts readers on."""
+        return [(str(s.server_address[0]), int(s.server_address[1])) for s in self._listeners]
+
+    def _serve_extra(self) -> None:
+        for listener in self._listeners[1:]:
+            thread = threading.Thread(
+                target=listener.serve_forever,
+                kwargs={"poll_interval": 0.2},
+                name="vcam-replay-server-loopback",
+                daemon=True,
+            )
+            thread.start()
+            self._threads.append(thread)
+
     def start(self) -> None:
         """Serve in a background thread."""
         if self._thread is not None:
@@ -701,9 +732,11 @@ class ReplayServer:
             daemon=True,
         )
         self._thread.start()
+        self._serve_extra()
 
     def serve_forever(self) -> None:
         self._serving = True
+        self._serve_extra()
         self._server.serve_forever(poll_interval=0.2)
 
     def shutdown(self) -> None:
@@ -717,6 +750,13 @@ class ReplayServer:
         if self._thread is not None or self._serving:
             # socketserver's shutdown waits for serve_forever: never, if it never ran.
             self._server.shutdown()
+        for listener in self._listeners[1:]:
+            if self._threads:
+                listener.shutdown()
+            listener.server_close()
+        for thread in self._threads:
+            thread.join(timeout=5)
+        self._threads = []
         self._server.server_close()
         with self._connections_lock:
             connections = list(self._connections)
@@ -1006,6 +1046,11 @@ class ReplayServer:
     ) -> tuple[bytes, bool]:
         del message
         return build_response(200, _REASONS[200], self._base_headers(connection, cseq)), True
+
+
+def _listens_on_loopback(host: str) -> bool:
+    """Whether a listener on ``host`` already accepts readers at ``127.0.0.1``."""
+    return host in ("", "0.0.0.0", "::", "::1", "localhost") or _is_loopback(host)
 
 
 def _is_loopback(peer: str) -> bool:

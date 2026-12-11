@@ -534,7 +534,7 @@ def test_the_capture_server_runs_from_the_engines_own_install(
         port = probe.getsockname()[1]
     stack = CameraStack(server=ServerSpec(host="127.0.0.1"))
     runtime = Supervisor(stack, None, work_dir=tmp_path / "runtime", allow_empty=True)
-    host = runtime._capture_host(port)
+    host = runtime._capture_host(port, "127.0.0.1")
     spec = {"name": "lobby/cam", "source": str(capture_file), "routes": [{"path": "lobby/main"}]}
     try:
         host.put("lobby/cam", spec)
@@ -675,3 +675,167 @@ def test_capture_cameras_are_offered_as_a_capability() -> None:
 
     assert "capture-cameras" in CAPABILITIES
     assert ChangePlan().empty
+
+
+# -- captures.host and captures.max_memory (#110) ------------------------------------
+
+
+def test_captures_settings_have_documented_defaults() -> None:
+    doc = stack(capture())
+    assert doc.captures.host is None
+    assert int(doc.captures.max_memory) == 2_000_000_000
+    served = to_v1(doc)
+    assert served.capture_max_memory == 2_000_000_000
+    assert [replay.host for replay in served.replays] == [None]
+    parsed = stack(capture(), captures={"host": "10.0.0.5", "max_memory": "512MiB"})
+    assert int(parsed.captures.max_memory) == 512 * 1024 * 1024
+    assert [replay.host for replay in to_v1(parsed).replays] == ["10.0.0.5"]
+    # A stack without capture cameras carries no cap: a v1 round trip stays equal.
+    assert to_v1(stack()).capture_max_memory is None
+    with pytest.raises(ValidationError):
+        stack(capture(), captures={"max_memory": 0})
+
+
+def test_capture_server_settings_are_for_capture_programs_and_v2_files(tmp_path: Path) -> None:
+    from vcam.config import parse_stack_text
+    from vcam.errors import ConfigError
+
+    with pytest.raises(ValidationError, match="capture programs only"):
+        ReplaySpec(name="r", source=Path("/m/r.pcap"), port=8601, host="10.0.0.5")
+    with pytest.raises(ConfigError, match="version 2"):
+        parse_stack_text("capture_max_memory: 1000\nreplays: []\n", None, allow_empty=True)
+
+
+def test_a_new_captures_host_restarts_every_capture_camera() -> None:
+    before = stack(capture(), capture("door"))
+    after = stack(capture(), capture("door"), captures={"host": "10.0.0.5"})
+    plan = plan_changes(to_v1(before), to_v1(after))
+    assert set(plan.replays_updated) == {(8600, "lobby/cam"), (8600, "door/cam")}
+    report = impact(before, after, plan, ports=(8554, 8554))
+    assert {c["id"]: c.get("reason") for c in report["cameras"]} == {
+        "lobby": "the capture server's settings change",
+        "door": "the capture server's settings change",
+    }
+    assert report["disruptive"]
+
+
+def test_a_new_memory_cap_restarts_nothing() -> None:
+    before = stack(capture())
+    after = stack(capture(), captures={"max_memory": "1GB"})
+    plan = plan_changes(to_v1(before), to_v1(after))
+    assert plan.empty
+    report = impact(before, after, plan, ports=(8554, 8554))
+    assert report["cameras"] == [{"id": "lobby", "effect": "none"}]
+
+
+def test_the_plan_reports_the_capture_servers_memory(tmp_path: Path) -> None:
+    lobby, door = tmp_path / "lobby.pcap", tmp_path / "door.pcap"
+    lobby.write_bytes(b"\0" * 1000)
+    door.write_bytes(b"\0" * 3000)
+    doc = stack(
+        {**capture(), "sensors": [{"id": "cam", "source": str(lobby)}]},
+        {**capture("door"), "sensors": [{"id": "cam", "source": str(door)}]},
+        captures={"max_memory": "1MB"},
+    )
+    target = to_v1(doc)
+    report = impact(doc, doc, plan_changes(target, target), ports=(8554, 8554), target=target)
+    assert report["captures"] == {
+        "port": 8600,
+        "memory": 24_000,
+        "max_memory": 1_000_000,
+        "programs": [
+            {"camera": "lobby", "sensor": "cam", "memory": 6000},
+            {"camera": "door", "sensor": "cam", "memory": 18_000},
+        ],
+    }
+    # No capture camera, no captures section.
+    plain = to_v1(stack())
+    assert "captures" not in impact(
+        stack(), stack(), ChangePlan(), ports=(8554, 8554), target=plain
+    )
+
+
+def test_admission_refuses_captures_over_the_memory_cap(tmp_path: Path) -> None:
+    from vcam.reconcile import _capture_memory_rejections
+
+    lobby, door = tmp_path / "lobby.pcap", tmp_path / "door.pcap"
+    lobby.write_bytes(b"\0" * 1000)
+    door.write_bytes(b"\0" * 3000)
+
+    def served(cap: str, *cameras: dict[str, Any]) -> CameraStack:
+        return to_v1(stack(*cameras, captures={"max_memory": cap}))
+
+    lobby_camera = {**capture(), "sensors": [{"id": "cam", "source": str(lobby)}]}
+    door_camera = {**capture("door"), "sensors": [{"id": "cam", "source": str(door)}]}
+    # 6 kB + 18 kB: under a 24 kB cap, over a 20 kB one.
+    assert _capture_memory_rejections(served("24kB", lobby_camera, door_camera), set()) == []
+    over = served("20kB", lobby_camera, door_camera)
+    # The camera the change adds carries the refusal.
+    rejections = _capture_memory_rejections(over, {(8600, "door/cam")})
+    assert [(r.code, r.replay) for r in rejections] == [
+        ("capture_memory_exceeded", (8600, "door/cam"))
+    ]
+    assert rejections[0].reason == (
+        "the capture server would hold about 24.0KB of parsed captures, "
+        "over captures.max_memory (20.0KB)"
+    )
+    # Nothing changed (a lowered cap, a file that grew): every program carries it.
+    assert {r.replay for r in _capture_memory_rejections(over, set())} == {
+        (8600, "lobby/cam"),
+        (8600, "door/cam"),
+    }
+    assert admission_reasons(tuple(rejections), stack(lobby_camera, door_camera), 8554) == [
+        {
+            "camera": "door",
+            "sensor": "cam",
+            "stream": "main",
+            "code": "capture_memory_exceeded",
+            "message": rejections[0].reason,
+        }
+    ]
+
+
+def test_a_capture_server_on_one_address_also_serves_loopback(capture_file: Path) -> None:
+    lan = _non_loopback_address()
+    if lan is None:
+        pytest.skip("no non-loopback IPv4 address on this host")
+    server = ReplayServer(host=lan, port=0, loopback=True)
+    try:
+        server.add_program(program(capture_file, "lobby/cam", Route.build("lobby/main")))
+        server.start()
+        assert server.listening == [(lan, server.port), ("127.0.0.1", server.port)]
+        # Only loopback is read here: a host firewall may hold back a reader on
+        # the host's own network address (macOS does for an unsigned Python).
+        client = RtspClient("127.0.0.1", server.port, "lobby/main")
+        try:
+            assert client.request("DESCRIBE").status == 200
+        finally:
+            client.close()
+    finally:
+        server.shutdown()
+    # A wildcard or loopback listener already serves loopback: no second socket.
+    for host in ("0.0.0.0", "127.0.0.1"):
+        server = ReplayServer(host=host, port=0, loopback=True)
+        try:
+            assert len(server.listening) == 1
+        finally:
+            server.shutdown()
+
+
+def _non_loopback_address() -> str | None:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        try:
+            probe.connect(("192.0.2.1", 9))  # TEST-NET-1: nothing is sent
+        except OSError:
+            return None
+        address = str(probe.getsockname()[0])
+    return None if address.startswith("127.") or address == "0.0.0.0" else address
+
+
+def test_the_supervisor_restarts_the_capture_server_on_a_new_host(tmp_path: Path) -> None:
+    runtime = Supervisor(CameraStack(), None, work_dir=tmp_path / "runtime", allow_empty=True)
+    first = runtime._capture_host(8600, "0.0.0.0")
+    assert runtime._capture_host(8600, "0.0.0.0") is first
+    moved = runtime._capture_host(8600, "10.0.0.5")
+    assert moved is not first and moved.bind == "10.0.0.5"
+    assert moved.process.command[moved.process.command.index("--host") + 1] == "10.0.0.5"
