@@ -206,8 +206,9 @@ change is planned, and the plan and the stream's state name the result.
   capture sensors, so existing files produce the same bitstream. Device
   streams, which are new, default to `auto`.
 - **On a clock.** A stream rendered on a camera or scene clock
-  (`sync-transcode`) resolves `auto` to the software encoder. Renders must
-  loop frame-locked, and no hardware encoder has been checked for that.
+  (`sync-transcode`) resolves `auto` to the software encoder when it is
+  usable, and otherwise to the usable hardware encoder, so an ffmpeg without
+  `libx264` still renders. See [Encoders](camera-model.md#encoders).
 - **Failure.** A hardware encoder that fails while running fails its stream
   like any publisher error. The engine does not switch encoder on its own.
 - **Named encoders.** Any other value is passed to ffmpeg as today. The plan

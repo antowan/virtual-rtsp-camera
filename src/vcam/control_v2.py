@@ -1007,7 +1007,7 @@ def capture_notes(stack: StackV2, target: CameraStack) -> dict[str, dict[str, An
 
 
 def encoder_notes(stack: StackV2) -> dict[str, list[dict[str, Any]]]:
-    """What ``encoder: auto`` resolves to per stream, and named encoders that failed detection.
+    """What ``encoder: auto`` resolves to per stream, and encoders a stream cannot use.
 
     Named encoders are only checked once detection has run; a plan never runs
     it for them. A stream that copies its source encodes nothing either way.
@@ -1027,7 +1027,10 @@ def encoder_notes(stack: StackV2) -> dict[str, list[dict[str, Any]]]:
                 continue
             ref = {"camera": camera.id, "stream": stream.name}
             if video.encoder == encoders.AUTO:
-                resolved.append({**ref, "encoder": encoders.resolve(video, on_clock=on_clock)})
+                try:
+                    resolved.append({**ref, "encoder": encoders.resolve(video, on_clock=on_clock)})
+                except encoders.NoUsableEncoder as exc:
+                    warnings.append({**ref, "code": "encoder_unavailable", "message": str(exc)})
             elif encoders.unusable(video):
                 warnings.append(
                     {

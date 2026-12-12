@@ -26,8 +26,7 @@ from pathlib import Path
 
 from . import encoders
 from .binaries import cache_dir
-from .encoders import SOFTWARE_ENCODERS
-from .ffmpeg import _double_bitrate, _effective_bitrate, simulation_filters
+from .ffmpeg import _effective_bitrate, simulation_filters
 from .models import (
     CameraSpec,
     SimulationMode,
@@ -86,7 +85,10 @@ def render_recipe(camera: CameraSpec, rate: Fraction) -> list[str]:
 
     Every decoded frame becomes one output frame with timestamps renumbered
     from zero, so the render has the source's frame count and starts with an
-    IDR. The time base is set to exactly one frame and frames are numbered in
+    IDR. ``encoder: auto`` takes the software encoder, or a hardware one when
+    this ffmpeg has no usable software encoder (:class:`SourceRejected`
+    ``render_failed`` when it has none at all), with the rate control a live
+    stream gives it. The time base is set to exactly one frame and frames are numbered in
     integers: ``setpts=N/FRAME_RATE/TB`` is computed in floating point and
     some ffmpeg releases (7.1) truncate it a tick early, which admission
     rejects; ``scripts/smoke-render-container.sh`` checks the packaged
@@ -105,20 +107,21 @@ def render_recipe(camera: CameraSpec, rate: Fraction) -> list[str]:
         if camera.simulation.mode is SimulationMode.DEGRADED
         else max(1, round(DEFAULT_GOP_SECONDS * rate))
     )
-    # A render loops frame-locked: `auto` takes the software encoder here.
-    encoder = encoders.resolve(video, on_clock=True)
+    try:
+        encoder = encoders.resolve(video, on_clock=True)
+    except encoders.NoUsableEncoder as exc:
+        detail = f"Cannot render {camera.name}: {exc}"
+        raise SourceRejected("render_failed", str(exc), detail) from exc
     # Frames already arrive one per tick, so constant-rate output neither drops
     # nor repeats any; it makes the muxer record the exact rate, which some
     # ffmpeg releases (7.1) otherwise derive without the last frame.
     output_rate = f"{rate.numerator}/{rate.denominator}"
     recipe = ["-map", "0:v:0", "-vf", ",".join(filters), "-fps_mode", "cfr", "-r", output_rate]
-    recipe += ["-c:v", encoder]
-    if encoder in SOFTWARE_ENCODERS:
-        recipe += ["-preset", video.preset, "-tune", "zerolatency"]
-    bitrate = _effective_bitrate(camera)
-    if bitrate:
-        recipe += ["-b:v", bitrate, "-maxrate", bitrate, "-bufsize", _double_bitrate(bitrate)]
-    recipe += ["-g", str(gop), "-keyint_min", str(gop), "-sc_threshold", "0", "-bf", "0"]
+    recipe += encoders.encoder_args(
+        encoder, preset=video.preset, bitrate=_effective_bitrate(camera), gop=gop
+    )
+    if "-bf" not in recipe:
+        recipe += ["-bf", "0"]
     return [*recipe, "-flags", "+cgop", "-pix_fmt", "yuv420p", "-an", "-sn", "-dn"]
 
 

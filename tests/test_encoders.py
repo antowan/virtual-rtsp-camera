@@ -25,6 +25,7 @@ from vcam.models import (
     render_problems,
 )
 from vcam.render import render_recipe
+from vcam.synchronized import SourceRejected
 
 URL = "rtsp://127.0.0.1:8554/cam"
 LISTING = """Encoders:
@@ -212,6 +213,53 @@ def test_auto_takes_the_hardware_encoder_off_a_clock_and_software_on_one() -> No
         assert encoders.resolve(hevc, on_clock=True) == "libx265"
 
 
+def test_on_a_clock_auto_takes_hardware_only_without_a_usable_software_encoder() -> None:
+    auto = VideoSettings(encoder="auto")
+    hevc = VideoSettings(encoder="auto", codec=VideoCodec.H265)
+    # An LGPL ffmpeg: no x264 or x265 at all.
+    with detector(FakeFfmpeg(("h264_videotoolbox", "hevc_videotoolbox"))):
+        assert encoders.resolve(auto, on_clock=True) == "h264_videotoolbox"
+        assert encoders.resolve(hevc, on_clock=True) == "hevc_videotoolbox"
+    # Listed but failing its test counts the same.
+    with detector(FakeFfmpeg(failing=("libx264",))):
+        assert encoders.resolve(auto, on_clock=True) == "h264_videotoolbox"
+    with detector(FakeFfmpeg(("h264_nvenc",)), platform="linux"):
+        assert encoders.resolve(auto, on_clock=True) == "h264_nvenc"
+
+
+def test_on_a_clock_auto_without_any_usable_encoder_names_the_codec_and_what_was_tried() -> None:
+    auto = VideoSettings(encoder="auto")
+    with detector(FakeFfmpeg(("hevc_videotoolbox",), failing=("h264_videotoolbox",))):
+        with pytest.raises(encoders.NoUsableEncoder) as caught:
+            encoders.resolve(auto, on_clock=True)
+        # Off a clock, auto still names the software encoder.
+        assert encoders.resolve(auto) == "libx264"
+    assert caught.value.codec is VideoCodec.H264
+    assert caught.value.tried == ("libx264", "h264_videotoolbox")
+    assert str(caught.value) == (
+        "no usable h264 encoder in this ffmpeg (tried libx264, h264_videotoolbox)"
+    )
+    with (
+        detector(FakeFfmpeg(missing=True), platform="linux"),
+        pytest.raises(encoders.NoUsableEncoder, match=r"tried libx264, h264_nvenc\)"),
+    ):
+        encoders.resolve(auto, on_clock=True)
+
+
+def test_known_resolution_on_a_clock_never_detects() -> None:
+    auto = VideoSettings(encoder="auto")
+    fake = FakeFfmpeg(("h264_videotoolbox",))
+    with detector(fake) as made:
+        assert encoders.resolve_known(auto, on_clock=True) is None
+        assert fake.tested == []
+        made.detection()
+        assert encoders.resolve_known(auto, on_clock=True) == "h264_videotoolbox"
+        assert encoders.resolve_known(VideoSettings(), on_clock=True) == "libx264"
+    with detector(FakeFfmpeg(missing=True)) as made:
+        made.detection()
+        assert encoders.resolve_known(auto, on_clock=True) is None
+
+
 def test_unset_and_named_encoders_are_not_detected() -> None:
     fake = FakeFfmpeg()
     with detector(fake) as made:
@@ -268,13 +316,43 @@ def test_each_stream_of_a_sensor_resolves_its_own_encoder(video_file: Path) -> N
     assert codecs == ["h264_videotoolbox", "libx264"]
 
 
-def test_a_render_on_a_clock_encodes_auto_in_software(video_file: Path) -> None:
-    camera = CameraSpec(name="cam", source=video_file, video=VideoSettings(encoder="auto"))
-    fake = FakeFfmpeg()
-    with detector(fake):
+def test_a_render_on_a_clock_encodes_auto_in_software_when_it_can(video_file: Path) -> None:
+    camera = CameraSpec(
+        name="cam", source=video_file, video=VideoSettings(encoder="auto", bitrate="2M")
+    )
+    with detector(FakeFfmpeg()):
         recipe = render_recipe(camera, Fraction(25))
-    assert recipe[recipe.index("-c:v") + 1] == "libx264"
-    assert fake.tested == []
+    # The same options as before hardware fallback, so cached renders stay valid.
+    assert recipe[recipe.index("-c:v") :] == [
+        "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency",
+        "-b:v", "2M", "-maxrate", "2M", "-bufsize", "4M",
+        "-g", "50", "-keyint_min", "50", "-sc_threshold", "0", "-bf", "0",
+        "-flags", "+cgop", "-pix_fmt", "yuv420p", "-an", "-sn", "-dn",
+    ]  # fmt: skip
+
+
+def test_a_render_without_a_software_encoder_uses_the_live_rate_control(video_file: Path) -> None:
+    camera = CameraSpec(
+        name="cam", source=video_file, video=VideoSettings(encoder="auto", bitrate="2M")
+    )
+    with detector(FakeFfmpeg(("h264_videotoolbox",))):
+        recipe = render_recipe(camera, Fraction(25))
+    assert recipe[recipe.index("-c:v") :] == [
+        "-c:v", "h264_videotoolbox", "-realtime", "1", "-bf", "0",
+        "-b:v", "2M", "-maxrate", "3M", "-bufsize", "3M",
+        "-g", "50", "-keyint_min", "50", "-sc_threshold", "0",
+        "-flags", "+cgop", "-pix_fmt", "yuv420p", "-an", "-sn", "-dn",
+    ]  # fmt: skip
+
+
+def test_a_render_without_any_usable_encoder_is_rejected(video_file: Path) -> None:
+    camera = CameraSpec(name="cam", source=video_file, video=VideoSettings(encoder="auto"))
+    with detector(FakeFfmpeg(())), pytest.raises(SourceRejected) as caught:
+        render_recipe(camera, Fraction(25))
+    assert caught.value.code == "render_failed"
+    assert caught.value.reason == (
+        "no usable h264 encoder in this ffmpeg (tried libx264, h264_videotoolbox)"
+    )
 
 
 def test_a_clock_accepts_auto_but_not_another_codec() -> None:
@@ -323,7 +401,7 @@ def test_a_plan_names_what_auto_resolves_to_and_warns_of_failed_encoders() -> No
     assert notes == {
         "encoders": [
             {"camera": "desk", "stream": "main", "encoder": "h264_videotoolbox"},
-            # A scene's clock renders in software.
+            # A scene's clock renders in software when it can.
             {"camera": "lane-a", "stream": "main", "encoder": "libx264"},
         ],
         "warnings": [
@@ -334,6 +412,23 @@ def test_a_plan_names_what_auto_resolves_to_and_warns_of_failed_encoders() -> No
                 "message": "encoder hevc_videotoolbox failed its test on this engine",
             }
         ],
+    }
+
+
+def test_a_plan_warns_when_a_clock_has_no_usable_encoder_for_auto() -> None:
+    stack = _stack(PLAN)
+    with detector(FakeFfmpeg(("h264_videotoolbox",))):
+        assert {"camera": "lane-a", "stream": "main", "encoder": "h264_videotoolbox"} in (
+            encoder_notes(stack)["encoders"]
+        )
+    with detector(FakeFfmpeg(())):
+        notes = encoder_notes(stack)
+    assert notes["encoders"] == [{"camera": "desk", "stream": "main", "encoder": "libx264"}]
+    assert notes["warnings"][-1] == {
+        "camera": "lane-a",
+        "stream": "main",
+        "code": "encoder_unavailable",
+        "message": "no usable h264 encoder in this ffmpeg (tried libx264, h264_videotoolbox)",
     }
 
 
