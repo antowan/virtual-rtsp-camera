@@ -27,6 +27,8 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-12
+
 ### Added
 
 - **Media paths** (capability `media-paths`). A plan's new `media_paths` list
@@ -139,6 +141,10 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `404 stream_not_found`. A video the engine's FFmpeg cannot decode is
   `422 preview_unsupported`, for every thumbnail and preview. The Python
   client gains `camera_thumbnail()` and `camera_preview()`.
+- `scripts/sync_prototype/scale.py` measures how well a synchronized scene
+  stays aligned at a given size, camera count and CPU load. The results for
+  macOS and the Linux image are in
+  [Synchronized playback](docs/synchronized-playback.md#scale-observations).
 
 ### Changed
 
@@ -747,7 +753,8 @@ separate qualification; these results are not a universal synchronization SLA.
 ---
 
 <!-- version diff links ────────────────────────────────────────────────────── -->
-[Unreleased]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.7.0...v0.8.0

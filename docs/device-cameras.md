@@ -1,6 +1,6 @@
 # Device cameras and encoder detection (camera model v2)
 
-> **Status: implemented.** Encoder detection (`encoders`) and device
+> **Status: shipped in vcam 0.11.0.** Encoder detection (`encoders`) and device
 > cameras (`device-cameras`) are both implemented. The `v4l2` backend and
 > `h264_nvenc` still await a run on Linux hardware (#125). It adds to the
 > [camera model v2](camera-model.md) under two new capabilities, `encoders`
