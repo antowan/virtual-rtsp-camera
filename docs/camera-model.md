@@ -592,9 +592,13 @@ roots, `GET /assets` returns an empty list.
 - `GET /assets` lists the roots:
   `{"roots": [{"root": "media", "available": true, "readable": true}]}`.
   `available` is false when the directory is missing. `readable` is false
-  when it is missing, or when the engine is not allowed to read it: its
-  permissions refuse it, or macOS refused the last listing or probe under it
-  (see [Media roots in protected folders on macOS](#media-roots-in-protected-folders-on-macos)).
+  when the engine cannot read the root folder itself: it is missing, its
+  permissions or those of a folder above it refuse it, or macOS refused the
+  last listing or probe under it (see
+  [Media roots in protected folders on macOS](#media-roots-in-protected-folders-on-macos)).
+  A refused folder or file deeper down leaves the root `readable` and shows
+  only as `403 asset_access_denied`. The engine never reads a root to fill
+  `readable`.
 - `PUT /assets/roots` with `{"roots": ["media", "/srv/vcam/clips"]}` replaces
   the list (capability `asset-roots`). It is a configuration change like a
   camera write: it takes `If-Match` and `dry_run`, answers with a plan or an
@@ -650,7 +654,8 @@ symbolic link, is reported as not found, and listings leave such links out.
 A folder or a file the system does not let the engine read, by its
 permissions or by macOS privacy, is refused with `403 asset_access_denied`
 on listing, probing, thumbnails and previews, not reported as missing. The
-message says where macOS gives access back, and names no path.
+message points to the permissions and to where macOS gives access back, and
+names no path.
 
 #### Media roots in protected folders on macOS
 

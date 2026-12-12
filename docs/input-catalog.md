@@ -339,10 +339,11 @@ camera's password is changed in one place.
   WS-Discovery probe for network video transmitters to `239.255.255.250:3702`
   and collects the answers. The probe is sent three times in the first
   second, as SOAP over UDP repeats a multicast message, so that one lost
-  datagram does not hide a camera (twice by address). `name` and `hardware` come from the device's
+  datagram does not hide a camera. `name` and `hardware` come from the device's
   scopes. `input` is the saved input with the same `uuid`, if any.
 - **By address.** With `{"address": "192.0.2.10"}` the engine probes that
-  host alone, then tries its usual device service URL. This is the way when
+  host alone (twice, as SOAP over UDP repeats a unicast message), then tries
+  its usual device service URL. This is the way when
   multicast does not reach the device: a routed network, or an engine in a
   Docker bridge network (see [Docker](#docker)).
 - **On request only.** The engine never scans on its own and keeps no list.

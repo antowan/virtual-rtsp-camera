@@ -252,10 +252,22 @@ def test_a_refusal_macos_gives_only_on_reading_is_remembered_until_a_read_works(
     # Requests build their roots anew; the refusal is kept with the engine.
     roots = assets.media_roots(["media"], tmp_path, refusals)
     assert assets.list_roots(roots)["roots"][0]["readable"] is False
-    # Allowed in System Settings: the next listing works and the root is readable again.
+    # Allowed in System Settings: the next read under the root clears the refusal.
     refusing = False
-    assert assets.list_directory(roots, "media")["entries"]
+    assert assets.list_directory(roots, "media", "day1")["entries"]
     assert assets.list_roots(roots)["roots"][0]["readable"] is True
+
+
+@needs_permissions
+def test_a_root_inside_a_refused_folder_is_listed_as_refused(tmp_path: Path, locked) -> None:
+    _tree(tmp_path)
+    roots = _roots(tmp_path, "media/day1")
+    locked(tmp_path / "media")
+    # The root cannot even be looked up: it may exist, and cannot be read.
+    assert assets.list_roots(roots)["roots"] == [
+        {"root": "media/day1", "available": True, "readable": False}
+    ]
+    assert _error(assets.list_directory, roots, "media/day1") == (403, "asset_access_denied")
 
 
 def test_probe_refuses_directories_other_files_and_unreadable_media(
