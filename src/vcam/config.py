@@ -13,7 +13,7 @@ from ruamel.yaml.comments import CommentedMap, CommentedSeq
 from .config_store import ConfigDocument, ConfigMigrationRequired, ConfigStore, camera_nodes
 from .errors import ConfigError
 from .model_v2 import NotServableError, StackV2, dump_v2, migrate_v1, to_v1
-from .models import CameraSpec, CameraStack
+from .models import CameraSpec, CameraStack, StreamMode, VideoSettings
 from .sources import is_capture_source
 
 DEFAULT_CONFIG_NAMES = ("cameras.yaml", "cameras.yml", "vcam.yaml", "vcam.yml")
@@ -67,6 +67,29 @@ V2_READ_ONLY = (
 )
 
 
+def _reject_auto_video(stack: CameraStack, path: Path | None) -> None:
+    """Refuse cameras whose ``video`` settings mean something else in version 2.
+
+    Version 1 applies a camera's ``video`` settings with ``mode: auto`` only
+    when its source must be transcoded; version 2 always applies them without
+    a clock. No version 2 stream says "maybe", so the user picks.
+    """
+    names = [
+        camera.name
+        for camera in stack.cameras
+        if camera.mode is StreamMode.AUTO
+        and camera.video != VideoSettings()
+        and camera.sync_group is None
+    ]
+    if names:
+        raise ConfigError(
+            f"{path}: cameras {names} set video settings with mode: auto, which version 1 "
+            "applies only when the source must be transcoded and version 2 always applies; "
+            "set mode: transcode to keep them (also when the source is transcoded anyway), "
+            "or remove them to keep copying, then migrate"
+        )
+
+
 def migrate_text(text: str, path: Path | None) -> str:
     """Convert v1 config text to an equivalent v2 document.
 
@@ -90,6 +113,7 @@ def migrate_text(text: str, path: Path | None) -> str:
             _normalise_legacy({key: value for key, value in raw.items() if key != "version"})
         )
         _reject_sensors(original, path)
+        _reject_auto_video(original, path)
         migrated = dump_v2(migrate_v1(original))
         roundtrip = to_v1(StackV2.model_validate(yaml.safe_load(migrated)))
     except ValidationError as exc:

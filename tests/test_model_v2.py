@@ -10,7 +10,7 @@ from pydantic import ValidationError
 
 from vcam.config import ConfigError, load_stack, parse_stack_text
 from vcam.model_v2 import NotServableError, StackV2, migrate_v1, to_v1
-from vcam.models import CameraSpec, CameraStack, ReplaySpec
+from vcam.models import CameraSpec, CameraStack, ReplaySpec, StreamMode
 
 
 def v2(**fields: object) -> StackV2:
@@ -243,6 +243,37 @@ def test_single_source_camera_runs_independent_streams() -> None:
     assert [(c.name, c.sync_group) for c in runtime] == [("lobby/main", None), ("lobby/sub", None)]
     assert runtime[1].video.resolution == "640x360"
     assert stack.clock_of(stack.cameras[0]) == "none"
+
+
+@pytest.mark.parametrize(
+    ("source", "stream", "mode"),
+    [
+        # `video` settings ask for a re-encode, as a clock renders and a capture derives.
+        ("a.mp4", {"video": {"resolution": "640x360"}}, StreamMode.TRANSCODE),
+        ("rtsp://192.0.2.1/stream1", {"video": {"bitrate": "800k"}}, StreamMode.TRANSCODE),
+        # Without them, `auto` still picks copy or transcode from the source.
+        ("a.mp4", {}, StreamMode.AUTO),
+        # Settings that only repeat the defaults ask for nothing, as on a clock.
+        ("a.mp4", {"video": {}}, StreamMode.AUTO),
+        # A mode the stream names is kept.
+        ("a.mp4", {"mode": "copy", "video": {"resolution": "640x360"}}, StreamMode.COPY),
+    ],
+)
+def test_video_settings_make_an_auto_stream_transcode_without_a_clock(
+    source: str, stream: dict[str, object], mode: StreamMode
+) -> None:
+    streams = [{"name": "main", "sensor": "cam", **stream}]
+    stack = v2(cameras=[camera("lobby", source, streams=streams)])
+    assert stack.clock_of(stack.cameras[0]) == "none"
+    assert to_v1(stack).cameras[0].mode is mode
+
+
+def test_a_stream_on_a_clock_keeps_its_mode_since_the_clock_renders_it() -> None:
+    sub = {"name": "small", "sensor": "visible", "video": {"resolution": "640x360"}}
+    gate = {**GATE, "streams": [*GATE["streams"], sub]}
+    runtime = {c.name: c for c in to_v1(v2(cameras=[gate])).cameras}
+    assert runtime["gate/small"].sync_group == "gate"
+    assert runtime["gate/small"].mode is StreamMode.AUTO
 
 
 def test_sync_sensors_false_runs_every_stream_independently() -> None:

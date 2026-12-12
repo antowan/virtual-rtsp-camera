@@ -610,6 +610,30 @@ def test_config_migrate_keeps_a_group_named_like_its_camera(tmp_path: Path) -> N
     assert [c.sync_group for c in load_stack(path).cameras] == ["lobby", "lobby"]
 
 
+def test_config_migrate_asks_what_video_settings_with_mode_auto_mean(tmp_path: Path) -> None:
+    (tmp_path / "a.mp4").write_bytes(b"\x00" * 64)
+    path = tmp_path / "cameras.yaml"
+    small = {"name": "small", "source": "a.mp4", "video": {"resolution": "640x360"}}
+    scene = [
+        {"name": "front", "source": "a.mp4", "sync_group": "s", "video": {"bitrate": "1M"}},
+        {"name": "rear", "source": "a.mp4", "sync_group": "s"},
+    ]
+    original = yaml.safe_dump({"cameras": [small, *scene]})
+    path.write_text(original, encoding="utf-8")
+    # v1 applies them only when the source must be transcoded; v2 always does.
+    refused = invoke("config", "migrate", "--config", str(path))
+    assert refused.exit_code == 1
+    assert "cameras ['small'] set video settings with mode: auto" in refused.output
+    assert path.read_text(encoding="utf-8") == original
+
+    # Naming the mode settles it; a clock renders its member either way.
+    path.write_text(
+        yaml.safe_dump({"cameras": [{**small, "mode": "transcode"}, *scene]}), encoding="utf-8"
+    )
+    result = invoke("config", "migrate", "--config", str(path))
+    assert result.exit_code == 0, result.output
+
+
 def test_config_migrate_backups_never_block_a_retry(tmp_path: Path) -> None:
     import stat
 
