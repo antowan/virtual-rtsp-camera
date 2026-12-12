@@ -1448,12 +1448,11 @@ not list it.
 
 A v1 file loads unchanged and is converted in memory. `vcam config migrate`
 writes the v2 document and keeps the original as a backup. Conversion is
-lossless and keeps every existing RTSP URL, with one exception: a v1 camera
-with `mode: auto` and `video` settings applies them only when its source must
-be transcoded, and copies an H.264 or H.265 file or a live source as is. In
-v2 the same stream always applies them, so after migration it re-encodes, and
-the migration's plan shows it restarting. Drop its `video` settings to keep
-the copy.
+lossless and keeps every existing RTSP URL. It refuses a camera outside a
+`sync_group` that sets `video` settings with `mode: auto`: v1 applies them
+only when the source must be transcoded and copies an H.264 or H.265 file or
+a live source as is, while v2 always applies them. Set `mode: transcode` to
+keep them, or remove them to keep copying, then migrate again.
 
 | v1 | v2 |
 | --- | --- |

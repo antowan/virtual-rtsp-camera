@@ -266,6 +266,14 @@ def test_video_settings_make_an_auto_stream_transcode_without_a_clock(
     assert to_v1(stack).cameras[0].mode is mode
 
 
+def test_a_stream_on_a_clock_keeps_its_mode_since_the_clock_renders_it() -> None:
+    sub = {"name": "small", "sensor": "visible", "video": {"resolution": "640x360"}}
+    gate = {**GATE, "streams": [*GATE["streams"], sub]}
+    runtime = {c.name: c for c in to_v1(v2(cameras=[gate])).cameras}
+    assert runtime["gate/small"].sync_group == "gate"
+    assert runtime["gate/small"].mode is StreamMode.AUTO
+
+
 def test_sync_sensors_false_runs_every_stream_independently() -> None:
     sensors = [{"id": "rgb", "source": "a.mp4"}, {"id": "ir", "source": "b.mp4", "start_offset": 3}]
     streams = [

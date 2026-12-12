@@ -138,9 +138,9 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   file, a stream with `mode: auto` (the default) and `video` settings is
   transcoded with them, as a clock and a capture camera already did. It used
   to copy an H.264 or H.265 file or a live source and silently ignore its
-  `video` settings. A v1 file keeps the old behaviour; `vcam config migrate`
-  turns it into the new one, and its plan shows the streams that restart
-  (#148).
+  `video` settings. A v1 file keeps the old behaviour, and `vcam config
+  migrate` refuses such a camera until it sets `mode: transcode` or drops its
+  `video` settings (#148).
 
 - **Renders fall back to a hardware encoder.** With `encoder: auto`, a
   stream rendered on a clock (`sync-transcode`) takes the software encoder
