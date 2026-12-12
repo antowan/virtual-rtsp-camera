@@ -188,6 +188,10 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A device camera on macOS sends frames with the times they were captured,
+  1/30 s apart at 30 fps. avfoundation gives ffmpeg no frame rate, and the
+  rate ffmpeg guessed made every frame's timestamp almost the same, so
+  players froze or raced and `ffmpeg -t` never ended (#149).
 - A `/api/v2` plan reports a replay the change adds or removes as `add` or
   `remove`, matched by replay ID, instead of `none`; `vcam config plan` prints
   it. A replay that changes its port or path, or is enabled or disabled, is

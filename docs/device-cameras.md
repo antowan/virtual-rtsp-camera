@@ -332,6 +332,11 @@ The camera's streams are served on `server.host` like every stream, which is
 - **Start.** The supervisor resolves the ID, then starts the sensor's
   ffmpeg with the device's index or path, `format` as input options, and the
   shared sensor pipeline after it.
+- **Timestamps.** Each stream keeps the time a frame was captured at
+  (`-fps_mode passthrough`). avfoundation gives ffmpeg no frame rate, and
+  ffmpeg's guess, with the constant rate it uses for RTSP, gave every frame
+  almost the same timestamp (#149). Checked on the MacBook Pro Camera:
+  150 frames 1/30 s apart in 5 s, on a 1920x1080 main and a 640x360 sub.
 - **Missing device.** A device that is not attached is admitted with a
   warning, like a relay whose upstream is down. Its streams are
   `waiting-for-source` and the engine retries with the relay backoff.
