@@ -174,8 +174,8 @@ def _resolve(roots: list[MediaRoot], root_name: str, path: str) -> _Found:
     except PermissionError:
         raise _refused(root) from None
     except (OSError, RuntimeError):
-        base = found = None
-    if base is None or found is None:
+        found = None
+    if found is None:
         raise AssetError(404, "asset_not_found", "no such asset under this media root")
     return _Found(root, base, relative, found)
 

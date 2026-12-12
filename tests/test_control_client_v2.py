@@ -284,7 +284,7 @@ def test_client_lists_assets_and_replaces_the_media_roots(engine: Engine, tmp_pa
     assert _yaml(engine) == before
 
     assert client.put_asset_roots(["clips"])["status"] == "succeeded"
-    assert client.assets() == {"roots": [{"root": "clips", "available": True}]}
+    assert client.assets() == {"roots": [{"root": "clips", "available": True, "readable": True}]}
     listed = client.assets("clips")
     assert [(e["name"], e["source"]) for e in listed["entries"]] == [("lane.mp4", "clips/lane.mp4")]
     with pytest.raises(ControlClientError) as failure:
