@@ -589,8 +589,12 @@ A root is named by its entry exactly as written (`media`, `/srv/vcam/clips`).
 Roots take effect on the next request, without restarting anything. With no
 roots, `GET /assets` returns an empty list.
 
-- `GET /assets` lists the roots: `{"roots": [{"root": "media", "available": true}]}`.
-  `available` is false when the directory is missing.
+- `GET /assets` lists the roots:
+  `{"roots": [{"root": "media", "available": true, "readable": true}]}`.
+  `available` is false when the directory is missing. `readable` is false
+  when it is missing, or when the engine is not allowed to read it: its
+  permissions refuse it, or macOS refused the last listing or probe under it
+  (see [Media roots in protected folders on macOS](#media-roots-in-protected-folders-on-macos)).
 - `PUT /assets/roots` with `{"roots": ["media", "/srv/vcam/clips"]}` replaces
   the list (capability `asset-roots`). It is a configuration change like a
   camera write: it takes `If-Match` and `dry_run`, answers with a plan or an
@@ -643,6 +647,11 @@ roots, `GET /assets` returns an empty list.
 hidden segments. A path that resolves outside its root, including through a
 symbolic link, is reported as not found, and listings leave such links out.
 
+A folder or a file the system does not let the engine read, by its
+permissions or by macOS privacy, is refused with `403 asset_access_denied`
+on listing, probing, thumbnails and previews, not reported as missing. The
+message says where macOS gives access back, and names no path.
+
 #### Media roots in protected folders on macOS
 
 macOS asks before a process reads the Documents, Desktop or Downloads folder
@@ -675,10 +684,14 @@ log (`log show`, process `tccd`):
   meanwhile. Once allowed, the root lists as anywhere else.
 - **A refused folder** (Don't Allow, or access turned off in System Settings)
   answers at once, in under 30 ms, with no question, on that run and the
-  next ones: `GET /assets` still lists the root with `available: true` (the
-  folder exists), and listing or probing under it fails with
-  `404 asset_not_found` and the message `cannot read this directory`. Access
-  is given back in System Settings, Privacy & Security, Files and Folders.
+  next ones. Listing or probing under it fails with
+  `403 asset_access_denied`, whose message says that access is given back in
+  System Settings, Privacy & Security, Files and Folders. From then on
+  `GET /assets` lists the root with `available: true` (the folder exists)
+  and `readable: false`. The engine learns of a refusal only by reading the
+  folder, since reading it earlier would ask the question: a protected root
+  not read yet lists as `readable: true`. Once access is given back, the
+  next listing works and the root is `readable: true` again.
 - **External volumes:** a disk image attached under `/Volumes` was listed in
   every case without a question. A USB drive or a network volume was not
   checked; macOS can ask about those as well (Removable Volumes, Network
@@ -953,7 +966,8 @@ They need the bearer token, like every endpoint.
 - **Errors** use the usual envelope:
   - `404 input_not_found`, `404 feed_not_found`, and for a media file the
     errors of the probe (`404 asset_root_not_found`, `404 asset_not_found`,
-    `422 invalid_asset_path`, `422 unsupported_asset`).
+    `403 asset_access_denied`, `422 invalid_asset_path`,
+    `422 unsupported_asset`).
   - `404 camera_not_found`, `404 stream_not_found`, and
     `409 stream_not_publishing` with `details: {camera, stream,
     camera_status, stream_status}`, for a camera's stream.
@@ -1318,6 +1332,7 @@ status (see [Compatibility](#compatibility)).
 | 404 | `camera_not_found`, `scene_not_found`, `replay_not_found`, `sensor_not_found` | Unknown ID |
 | 404 | `operation_not_found`, `plan_not_found` | Unknown or expired operation or plan |
 | 404 | `asset_root_not_found`, `asset_not_found` | Unknown media root; missing asset, or one outside its root |
+| 403 | `asset_access_denied` | A media folder or file the engine is not allowed to read: its permissions, or macOS privacy ([Media roots in protected folders on macOS](#media-roots-in-protected-folders-on-macos)) |
 | 404 | `input_not_found` | Unknown saved input, or a probe of an unknown input or rendition |
 | 404 | `feed_not_found` | A thumbnail or a preview of a feed that `GET /ingest` does not list |
 | 404 | `stream_not_found` | A thumbnail or a preview of a stream the camera does not have |

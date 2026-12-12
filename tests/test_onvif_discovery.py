@@ -116,9 +116,10 @@ def test_repeats_follow_soap_over_udp_delays() -> None:
     # The delay doubles up to the upper delay: 0.25, then 0.5 and not 0.5 + 0.25.
     assert discovery.send_offsets(3, 0.25) == pytest.approx([0.0, 0.25, 0.75, 1.25])
     # Every send of a scan falls well within the shortest timeout.
-    assert discovery.send_offsets(discovery.MULTICAST_UDP_REPEAT, discovery.UDP_MAX_DELAY)[
-        -1
-    ] < discovery.MIN_TIMEOUT
+    assert (
+        discovery.send_offsets(discovery.MULTICAST_UDP_REPEAT, discovery.UDP_MAX_DELAY)[-1]
+        < discovery.MIN_TIMEOUT
+    )
 
 
 def test_a_scan_by_address_stops_at_the_first_answer() -> None:

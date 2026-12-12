@@ -172,6 +172,12 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `--ntp-server` reports a small offset as applied, not slewed: it is
   applied at once. The log line no longer doubles the `+` sign of a positive
   offset.
+- A media folder or file the engine is not allowed to read, by its
+  permissions or by macOS privacy (Files and Folders), is refused with
+  `403 asset_access_denied` on listing, probing, thumbnails and previews,
+  instead of `404 asset_not_found`. The message says where macOS gives
+  access back. `GET /assets` gives each root `readable`, false for a root
+  that is missing or refused.
 - `POST /inputs/scan` and `vcam inputs scan` send the probe three times in
   the first second (twice to an address), with the same message ID, as SOAP
   over UDP repeats a datagram, so that one lost datagram no longer hides a
