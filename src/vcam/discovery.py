@@ -215,12 +215,7 @@ def scan(
     message_id = str(uuid.uuid4())
     message = probe_message(message_id)
     repeats = UNICAST_UDP_REPEAT if address is not None else MULTICAST_UDP_REPEAT
-    start = time.monotonic()
-    deadline = start + timeout
-    sends = [
-        start + offset
-        for offset in send_offsets(repeats, random.uniform(UDP_MIN_DELAY, UDP_MAX_DELAY))
-    ]
+    deadline = time.monotonic() + timeout
     devices: dict[str, Found] = {}
     with socket.socket(family, socket.SOCK_DGRAM, socket.IPPROTO_UDP) as sock:
         if address is None:
@@ -231,7 +226,10 @@ def scan(
             # EHOSTUNREACH or EPERM: no route, or local network access denied (macOS).
             reason = exc.strerror or type(exc).__name__
             raise ScanBlocked(f"the probe could not be sent: {reason}") from exc
-        sends.pop(0)
+        # Timed from the first send, which can wait for the interface to wake up.
+        sent = time.monotonic()
+        first_delay = random.uniform(UDP_MIN_DELAY, UDP_MAX_DELAY)
+        sends = [sent + offset for offset in send_offsets(repeats, first_delay)[1:]]
         while len(devices) < MAX_DEVICES:
             now = time.monotonic()
             if sends and now >= sends[0]:
