@@ -296,7 +296,7 @@ What each path supports:
 | Stream setting | `ffmpeg` | `clock` | `capture` |
 | --- | --- | --- | --- |
 | Copy of the source (`mode: copy`) | Yes | H.264 files that pass [admission](synchronized-playback.md#supported-source-profile) | The capture byte for byte |
-| Transcode (`mode: transcode`, `video` resolution, bitrate, GOP) | Yes, live. With `mode: auto`, `video` settings apply only when the source is transcoded anyway (a codec other than H.264 or H.265, or effects); an H.264 or H.265 file or a live source is copied and they are ignored (#148) | Any `video` setting renders the stream once into a cache, which is then copied | No: any `video` setting makes the stream derived, on `ffmpeg` |
+| Transcode (`mode: transcode`, `video` resolution, bitrate, GOP) | Yes, live. With `mode: auto`, `video` settings transcode the stream too | Any `video` setting renders the stream once into a cache, which is then copied | No: any `video` setting makes the stream derived, on `ffmpeg` |
 | Frame rate (`video.fps`) | Yes | No: the stream keeps its sensor's rate | No |
 | H.265 (`codec: h265`, an H.265 encoder) | Yes | No: clocks publish H.264 | What the capture carries |
 | `encoder: auto` | First usable hardware encoder, else software | Software encoder, else the first usable hardware one ([Encoders](#encoders)) | No encoding |

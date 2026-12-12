@@ -27,7 +27,13 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-## [0.11.0] - 2026-12-12
+## [0.11.0] - 2026-12-13
+
+Upgrading from 0.10: three changes can affect a running setup. A version 2
+stream with `video` settings and `mode: auto` is now re-encoded, and uses more
+CPU. `vcam config migrate` refuses a v1 camera with such settings until it
+picks `mode: transcode` or drops them. A `/api/v2` change that restarts a
+scene's replay now needs `allow_disruption=true`. Each is under Changed.
 
 ### Added
 
@@ -38,7 +44,6 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   they change. `docs/camera-model.md` has one table of what each path
   supports, and a refusal on a clock points to it. Which differences stay
   and which are planned to close is in `docs/proposals/media-paths.md`.
-
 - **Device cameras** (capability `device-cameras`): a sensor can read a
   camera of the engine's host as `source: device://<id>` (`kind: device`),
   opened with `avfoundation` on macOS and `v4l2` on Linux through the shared
@@ -56,19 +61,16 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `vcam devices`.
   `VCAM_DEVICE_BACKEND=test` serves a test-pattern device for machines
   without a camera. See [Device cameras](docs/device-cameras.md).
-
 - **Capture camera admission and loops.** Admission refuses a capture over
   `VCAM_MAX_CAPTURE_BYTES` with `capture_too_large`, and a capture with no
   video track for a camera with derived streams with `capture_no_video`.
   The state of an exact stream gives `loops`, the loops its timeline has
   completed.
-
 - **Capture sensor field `track`.** It picks the track a capture camera's
   derived streams decode, by index or by the `a=control` it was recorded
   with, in place of the first video track. A missing, non-video or empty
-  track is refused with `capture_no_video`. `vcam replay --list-tracks` now prints
-  each track's recorded control.
-
+  track is refused with `capture_no_video`. `vcam replay --list-tracks` now
+  prints each track's recorded control.
 - **Capture server settings `captures.host` and `captures.max_memory`.**
   `captures.host` sets the address the capture server listens on (default
   `server.host`); it also listens on loopback, so derived streams keep
@@ -152,10 +154,9 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   file, a stream with `mode: auto` (the default) and `video` settings is
   transcoded with them, as a clock and a capture camera already did. It used
   to copy an H.264 or H.265 file or a live source and silently ignore its
-  `video` settings. A v1 file keeps the old behaviour, and `vcam config
-  migrate` refuses such a camera until it sets `mode: transcode` or drops its
-  `video` settings (#148).
-
+  `video` settings. Such a stream now uses the CPU of a transcode. A v1 file
+  keeps the old behaviour, and `vcam config migrate` refuses such a camera
+  until it sets `mode: transcode` or drops its `video` settings (#148).
 - **Renders fall back to a hardware encoder.** With `encoder: auto`, a
   stream rendered on a clock (`sync-transcode`) takes the software encoder
   when it is usable, and otherwise the first usable hardware encoder for its
@@ -165,7 +166,6 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   usable, the render fails as `render_failed` with a reason that names the
   codec and the encoders tried, and a plan warns with the new code
   `encoder_unavailable`.
-
 - **Behaviour change: a `/api/v2` change that restarts a scene's replay is
   disruptive.** A replay restarts with its scene when the scene forms,
   re-forms or dissolves. The plan now lists it as `restart` with the scene's
@@ -177,10 +177,13 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `POST /config/apply` returns `409 disruption_not_acknowledged`. The
   CLI's `vcam camera` and `vcam config apply` commands ask for
   `--allow-disruption`. Before, the plan reported the replay as `none`, or
-  `restart` without a reason, and the change applied without asking. A replay the change adds, edits or removes, or one that joins or
-  leaves a running scene, still does not make the plan disruptive. When the
+  `restart` without a reason, and the change applied without asking. A
+  replay the change adds, edits or removes, or one that joins or leaves a
+  running scene, still does not make the plan disruptive. When the
   whole engine restarts, a replay the change does not edit carries the
   engine's reason, as a camera does.
+- Designs not built yet moved from `docs/` to `docs/proposals/`
+  (recordings, destinations, media paths).
 - Responses of the control API keep `Cache-Control: no-store`, except
   thumbnails and previews, which set their own. Clients on an allowed
   origin may send `If-None-Match` and read `Retry-After`.

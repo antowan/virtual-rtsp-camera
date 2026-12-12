@@ -52,6 +52,7 @@ own their listener so no component can re-packetise the captured RTP.
 | `vcam events` / `vcam logs` | Follow the change feed / recent engine log records |
 | `vcam inputs list\|add\|remove\|scan\|describe` | Save network or ONVIF cameras by name, read as `input://ID` (`version: 2`) |
 | `vcam inputs add ID --path FILE` | Save a video file or a capture by name; cameras play it by its path |
+| `vcam devices` | List the host's cameras that a `device://ID` sensor reads; publishing one needs `devices: {enabled: true}` ([device cameras](docs/device-cameras.md)) |
 | `vcam ingest` | List the simulator feeds publishing to a running engine's ingest |
 | `vcam import-sim MANIFEST [-o file]` | Convert a simulator `sim-streams.json` into `cameras.yaml` |
 
