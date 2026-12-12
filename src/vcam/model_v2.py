@@ -1142,7 +1142,7 @@ def to_v1(stack: StackV2) -> CameraStack:
                     enabled=camera.enabled,
                     loop=sensor.loop,
                     realtime=sensor.realtime,
-                    mode=StreamMode.TRANSCODE if device else stream.mode,
+                    mode=_runtime_mode(stream, device=device),
                     start_offset=sensor.start_offset,
                     transport=stream.transport,
                     audio=stream.audio,
@@ -1179,6 +1179,19 @@ def to_v1(stack: StackV2) -> CameraStack:
         replays=[*replays, *captures],
         capture_max_memory=int(stack.captures.max_memory) if captures else None,
     )
+
+
+def _runtime_mode(stream: StreamSpec, *, device: bool) -> StreamMode:
+    """The mode a stream runs with: ``video`` settings ask for a re-encode.
+
+    A device delivers raw frames, so its streams always encode. Otherwise
+    ``auto`` with ``video`` settings transcodes on every media path: a clock
+    renders the stream and a capture camera derives it, so without a clock it
+    is encoded too, instead of copying the source and dropping the settings.
+    """
+    if device or (stream.mode is StreamMode.AUTO and stream.video is not None):
+        return StreamMode.TRANSCODE
+    return stream.mode
 
 
 def _device_video(video: VideoSettings | None) -> VideoSettings:
