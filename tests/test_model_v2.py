@@ -253,6 +253,8 @@ def test_single_source_camera_runs_independent_streams() -> None:
         ("rtsp://192.0.2.1/stream1", {"video": {"bitrate": "800k"}}, StreamMode.TRANSCODE),
         # Without them, `auto` still picks copy or transcode from the source.
         ("a.mp4", {}, StreamMode.AUTO),
+        # Settings that only repeat the defaults ask for nothing, as on a clock.
+        ("a.mp4", {"video": {}}, StreamMode.AUTO),
         # A mode the stream names is kept.
         ("a.mp4", {"mode": "copy", "video": {"resolution": "640x360"}}, StreamMode.COPY),
     ],

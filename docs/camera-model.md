@@ -409,7 +409,7 @@ replays:
 | `sensor` | required | Sensor ID in the same camera |
 | `path` | `<camera-id>/<name>` | RTSP path; one or more ID segments joined by `/` |
 | `source` | none | Pre-encoded or upstream rendition of the sensor (see above); `input://<id>/<rendition>` for a rendition of a [saved input](#input) |
-| `mode` | `auto` | `auto`, `copy` or `transcode`; effects force `transcode`. With `auto`, `video` settings transcode too, on every path; without them `auto` copies a source ffmpeg can pass through (H.264, H.265, any live source) and transcodes the rest |
+| `mode` | `auto` | `auto`, `copy` or `transcode`; effects force `transcode`. With `auto`, `video` settings transcode too, on every path; without them `auto` copies a source ffmpeg can pass through (an H.264 or H.265 file, a live URL) and transcodes the rest, devices included. `copy` keeps the source and ignores `video` settings off a clock |
 | `video` | none | v1 video settings: codec, encoder, resolution, fps, bitrate, gop, preset; `encoder: auto` picks a hardware encoder (capability `encoders`; see [Encoders](#encoders)) |
 | `audio` | `false` | Publish the audio track; not on a clock |
 | `transport` | `tcp` | Transport from the publisher to the media server |

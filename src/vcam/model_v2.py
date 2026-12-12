@@ -1191,7 +1191,8 @@ def _runtime_mode(stream: StreamSpec, *, device: bool, clocked: bool) -> StreamM
     """
     if device:
         return StreamMode.TRANSCODE
-    if not clocked and stream.mode is StreamMode.AUTO and stream.video is not None:
+    asks = stream.video is not None and stream.video != VideoSettings()
+    if not clocked and stream.mode is StreamMode.AUTO and asks:
         return StreamMode.TRANSCODE
     return stream.mode
 

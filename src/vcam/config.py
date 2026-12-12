@@ -85,7 +85,8 @@ def _reject_auto_video(stack: CameraStack, path: Path | None) -> None:
         raise ConfigError(
             f"{path}: cameras {names} set video settings with mode: auto, which version 1 "
             "applies only when the source must be transcoded and version 2 always applies; "
-            "set mode: transcode to keep them, or remove them to keep copying, then migrate"
+            "set mode: transcode to keep them (also when the source is transcoded anyway), "
+            "or remove them to keep copying, then migrate"
         )
 
 
