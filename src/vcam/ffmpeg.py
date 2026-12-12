@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from . import encoders
-from .encoders import scale_bitrate
 from .models import (
     RTSP_PASSTHROUGH_CODECS,
     CameraSpec,
@@ -310,11 +309,6 @@ def _effective_gop(camera: CameraSpec) -> int | None:
     if camera.simulation.mode is SimulationMode.DEGRADED:
         return DEGRADED_GOP
     return None
-
-
-def _double_bitrate(bitrate: str) -> str:
-    """Buffer size = 2x target bitrate, preserving the k/M suffix."""
-    return scale_bitrate(bitrate, 2)
 
 
 def _format_number(value: float) -> str:

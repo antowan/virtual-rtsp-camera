@@ -239,11 +239,19 @@ def test_on_a_clock_auto_without_any_usable_encoder_names_the_codec_and_what_was
     assert str(caught.value) == (
         "no usable h264 encoder in this ffmpeg (tried libx264, h264_videotoolbox)"
     )
+    nvenc_without_gpu = FakeFfmpeg(("h264_nvenc",), failing=("h264_nvenc",))
     with (
-        detector(FakeFfmpeg(missing=True), platform="linux"),
+        detector(nvenc_without_gpu, platform="linux"),
         pytest.raises(encoders.NoUsableEncoder, match=r"tried libx264, h264_nvenc\)"),
     ):
         encoders.resolve(auto, on_clock=True)
+
+
+def test_on_a_clock_auto_keeps_the_software_encoder_when_nothing_could_be_listed() -> None:
+    # No ffmpeg, or `-encoders` failed or timed out: the render runs as before
+    # detection existed and fails, if it does, with ffmpeg's own error.
+    with detector(FakeFfmpeg(missing=True)):
+        assert encoders.resolve(VideoSettings(encoder="auto"), on_clock=True) == "libx264"
 
 
 def test_known_resolution_on_a_clock_never_detects() -> None:
@@ -255,7 +263,7 @@ def test_known_resolution_on_a_clock_never_detects() -> None:
         made.detection()
         assert encoders.resolve_known(auto, on_clock=True) == "h264_videotoolbox"
         assert encoders.resolve_known(VideoSettings(), on_clock=True) == "libx264"
-    with detector(FakeFfmpeg(missing=True)) as made:
+    with detector(FakeFfmpeg(("hevc_videotoolbox",))) as made:
         made.detection()
         assert encoders.resolve_known(auto, on_clock=True) is None
 

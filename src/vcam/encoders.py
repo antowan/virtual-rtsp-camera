@@ -94,9 +94,14 @@ class EncoderResult:
 
 @dataclass(frozen=True)
 class Detection:
-    """The tested encoders of one ffmpeg, in candidate order."""
+    """The tested encoders of one ffmpeg, in candidate order.
+
+    ``listed`` is False when ``ffmpeg -encoders`` gave nothing (no ffmpeg, or
+    it failed or timed out), so no candidate could be tested.
+    """
 
     results: tuple[EncoderResult, ...]
+    listed: bool = True
 
     def usable(self, name: str) -> bool | None:
         """Whether ``name`` passed its test; None when detection did not test it."""
@@ -115,10 +120,12 @@ class Detection:
     def on_clock(self, codec: VideoCodec) -> str | None:
         """The encoder ``auto`` resolves to for ``codec`` on a clock; None when none is usable.
 
-        The software encoder first, then the first usable hardware one.
+        The software encoder first, then the first usable hardware one. When
+        nothing could be listed, the software encoder, as before detection
+        existed: the render then fails with ffmpeg's own error.
         """
         software = ENCODER_BY_CODEC[codec]
-        if self.usable(software):
+        if self.usable(software) or not self.listed:
             return software
         for result in self.results:
             if result.codec is codec and result.hardware and result.usable:
@@ -262,7 +269,8 @@ def detect(ffmpeg: str, *, platform: str = sys.platform, run: Runner = subproces
             zip(tested, pool.map(lambda c: _passes(ffmpeg, c.name, run), tested), strict=True)
         )
     return Detection(
-        tuple(EncoderResult(c.name, c.codec, c.hardware, passed.get(c, False)) for c in candidates)
+        tuple(EncoderResult(c.name, c.codec, c.hardware, passed.get(c, False)) for c in candidates),
+        listed=bool(listed),
     )
 
 

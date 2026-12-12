@@ -1071,9 +1071,10 @@ one:
   otherwise the first usable hardware encoder, with the same options as a
   live stream; admission checks its render frame by frame either way. An
   ffmpeg without `libx264`, such as an LGPL build with only VideoToolbox,
-  therefore still renders. When no encoder of the codec is usable, the render
-  is rejected as `render_failed`, with a reason that names the codec and the
-  encoders tried, and a plan warns with `encoder_unavailable`. An unset
+  therefore still renders. When ffmpeg lists its encoders but none of the
+  codec is usable, the render is rejected as `render_failed`, with a reason
+  that names the codec and the encoders tried, and a plan warns with
+  `encoder_unavailable`. An unset
   `encoder` keeps meaning the software encoder, so existing files produce the
   same bitstream.
 - **Failure.** A hardware encoder that fails while running fails its stream
