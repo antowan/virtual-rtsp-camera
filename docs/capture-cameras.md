@@ -153,6 +153,10 @@ numbers and timestamps increasing across the loop; it is not a sensor field.
 
 ### Stream rules
 
+The exact stream is the `capture` media path and derived streams are the
+`ffmpeg` one; [Media paths](camera-model.md#media-paths) compares what each
+supports.
+
 - **Exact streams.** A `copy` stream, or an `auto` stream that resolves to copy,
   is the exact stream. A capture sensor has at most one. It cannot set `video`,
   `audio` or `source`: it is the capture.
