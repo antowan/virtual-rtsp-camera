@@ -15,7 +15,19 @@ from pathlib import Path
 from typing import Any
 
 from .capture_server import read_json, spec_hash, write_json
+from .models import AuthSpec, ReplaySpec
 from .processes import ManagedProcess
+
+
+def program_routes(replay: ReplaySpec, auth: AuthSpec | None) -> list[dict[str, Any]]:
+    """The routes of a program's spec: its exact stream, and the path derived streams read."""
+    routes: list[dict[str, Any]] = []
+    if replay.path is not None:
+        credentials = {"username": auth.username, "password": auth.password} if auth else {}
+        routes.append({"path": replay.path, **credentials})
+    if replay.internal:
+        routes.append({"path": replay.internal_path, "loopback_only": True, "track": replay.track})
+    return routes
 
 
 @dataclass

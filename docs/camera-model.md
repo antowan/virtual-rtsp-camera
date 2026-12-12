@@ -398,7 +398,7 @@ replays:
 | `start_offset` | `0` | Seconds; files only, not on a clock |
 | `source_timeout` | `5` | Live read timeout in seconds |
 | `simulation` | `normal` | v1 [simulation modes](simulation-modes.md), applied to every stream of the sensor |
-| `sdp`, `speed` | none, `1` | Capture sensors only; see [Capture cameras](capture-cameras.md) |
+| `sdp`, `speed`, `track` | none, `1`, first video track | Capture sensors only; see [Capture cameras](capture-cameras.md#sensor-fields) |
 | `format` | chosen by the engine | Device sensors only: `{resolution, fps, pixel_format}`; see [Device cameras](device-cameras.md#sensor-fields) |
 
 ### Stream

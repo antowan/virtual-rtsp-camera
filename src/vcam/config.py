@@ -305,6 +305,8 @@ def _reject_sensors(stack: CameraStack, path: Path | None) -> None:
         )
     if stack.capture_max_memory is not None or any(r.host for r in stack.replays):
         raise ConfigError(f"{path}: capture server settings need a version 2 file (captures:)")
+    if any(replay.track is not None for replay in stack.replays):
+        raise ConfigError(f"{path}: track is a capture sensor field; use a version 2 file")
     protected = [camera.name for camera in stack.cameras if camera.auth is not None]
     if protected:
         raise ConfigError(

@@ -17,7 +17,7 @@ import bisect
 import logging
 import os
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -150,11 +150,13 @@ class ReplaySource:
     warnings: list[str] = field(default_factory=list)
     handshake_found: bool = False
 
-    def sdp_text(self, *, connection_address: str = "0.0.0.0") -> str:
+    def sdp_text(self, *, connection_address: str = "0.0.0.0", only: int | None = None) -> str:
+        """The description served for this capture; ``only`` keeps that track alone."""
         return sdp.render(
             self.description,
             connection_address=connection_address,
             duration=self.duration or None,
+            only=only,
         )
 
     @property
@@ -338,6 +340,23 @@ def _analyse_handshake(
             )
 
     return handshake
+
+
+def find_track(tracks: Sequence[ReplayTrack], selector: int | str | None) -> ReplayTrack | None:
+    """The track ``selector`` names: its index, or the ``a=control`` it was recorded with.
+
+    None is the first video track. A recorded control may be an absolute URL,
+    so its last segment matches too (``trackID=1`` names ``rtsp://cam/live/trackID=1``).
+    """
+    if selector is None:
+        return next((track for track in tracks if track.media_type == "video"), None)
+    if isinstance(selector, int):
+        return next((track for track in tracks if track.index == selector), None)
+    for track in tracks:
+        control = track.media.control
+        if control and selector in (control, control.rsplit("/", 1)[-1]):
+            return track
+    return None
 
 
 def _match_control(control_url: str, tracks: list[ReplayTrack]) -> int | None:
@@ -661,6 +680,7 @@ def describe(source: ReplaySource) -> str:
         lines.append(
             f"  [{track.index}] {track.media_type} pt={track.payload_type} "
             f"clock={track.clock_rate} packets={len(track.packets)} "
+            f"control={track.media.control or '-'} "
             f"ssrc={', '.join(f'0x{value:08x}' for value in track.ssrc_spans)}"
         )
     for warning in source.warnings:
@@ -677,5 +697,6 @@ __all__ = [
     "TcpStream",
     "TimelineEntry",
     "describe",
+    "find_track",
     "load",
 ]

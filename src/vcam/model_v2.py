@@ -13,7 +13,16 @@ from typing import Literal
 from urllib.parse import urlsplit
 
 import yaml
-from pydantic import BaseModel, ByteSize, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ByteSize,
+    ConfigDict,
+    Field,
+    StrictInt,
+    StrictStr,
+    field_validator,
+    model_validator,
+)
 from pydantic_core import PydanticCustomError
 
 from .errors import ConfigError
@@ -107,6 +116,8 @@ class SensorSpec(BaseModel):
     """Capture sensors: the SDP of a capture recorded without its DESCRIBE."""
     speed: float = Field(default=1.0, gt=0, le=100)
     """Capture sensors: playback rate."""
+    track: StrictInt | StrictStr | None = None
+    """Capture sensors: the track derived streams decode, by index or recorded control."""
     format: SensorFormat | None = None
     """Device sensors: the format the device is opened with; the engine picks one if unset."""
 
@@ -125,6 +136,15 @@ class SensorSpec(BaseModel):
     def _expand_sdp(cls, value: Path | None) -> Path | None:
         return Path(value).expanduser() if value is not None else None
 
+    @field_validator("track")
+    @classmethod
+    def _check_track(cls, value: int | str | None) -> int | str | None:
+        if isinstance(value, int) and value < 0:
+            raise ValueError("track is an index from 0, or a control such as trackID=1")
+        if isinstance(value, str) and (not value or value != value.strip()):
+            raise ValueError("track control must be nonempty, without surrounding spaces")
+        return value
+
     @model_validator(mode="after")
     def _check_kind_fields(self) -> SensorSpec:
         if self.format is not None and self.kind != "device":
@@ -132,8 +152,10 @@ class SensorSpec(BaseModel):
         if self.kind == "device":
             self._check_timeline("a device is live and")
         if self.kind != "capture":
-            if self.sdp is not None or self.speed != 1:
-                raise ValueError(f"sensor {self.id!r}: sdp and speed are for capture sources only")
+            if self.sdp is not None or self.speed != 1 or self.track is not None:
+                raise ValueError(
+                    f"sensor {self.id!r}: sdp, speed and track are for capture sources only"
+                )
             return self
         self._check_timeline(
             "a capture always loops in real time and",
@@ -328,6 +350,13 @@ class CameraV2(BaseModel):
                 raise ValueError(
                     f"{where}: the exact stream serves the capture's own tracks and "
                     "cannot set audio or transport"
+                )
+        decoded = {stream.sensor for stream in self.streams if not self.is_exact(stream)}
+        for sensor in self.sensors:
+            if sensor.track is not None and sensor.id not in decoded:
+                raise ValueError(
+                    f"camera {self.id!r}: sensor {sensor.id!r} sets track, which picks what "
+                    "re-encoded streams decode, and has none; the exact stream serves every track"
                 )
 
     @property
@@ -1188,6 +1217,7 @@ def _capture_camera(stack: StackV2, camera: CameraV2) -> tuple[list[ReplaySpec],
             speed=sensor.speed,
             path=camera.stream_path(exact) if exact is not None else None,
             internal=bool(derived),
+            track=sensor.track if derived else None,
             auth=camera.auth,
             host=stack.captures.host,
             sync_group=_scene_group(stack, camera.id),

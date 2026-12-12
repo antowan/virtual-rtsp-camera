@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from . import devices, encoders
-from .capture_host import CaptureHost, CaptureProgram
+from .capture_host import CaptureHost, CaptureProgram, program_routes
 from .errors import SupervisorError, VcamError
 from .ffmpeg import build_sensor_command, effective_mode
 from .mediamtx import (
@@ -451,13 +451,6 @@ class Supervisor:
 
         def spec() -> dict[str, Any]:
             timeline = self._scene_timeline(group) if group is not None else None
-            routes: list[dict[str, Any]] = []
-            auth = stack.replay_auth(replay)
-            if replay.path is not None:
-                credentials = {"username": auth.username, "password": auth.password} if auth else {}
-                routes.append({"path": replay.path, **credentials})
-            if replay.internal:
-                routes.append({"path": replay.internal_path, "loopback_only": True})
             return {
                 "name": replay.name,
                 "source": str(replay.source),
@@ -465,7 +458,7 @@ class Supervisor:
                 "speed": replay.speed,
                 "epoch_ns": timeline[0] if timeline is not None else None,
                 "loop_period": timeline[1] if timeline is not None else None,
-                "routes": routes,
+                "routes": program_routes(replay, stack.replay_auth(replay)),
             }
 
         process = CaptureProgram(
