@@ -229,6 +229,7 @@ class V2Views:
             "reason": None,
             "readers": live.get("readers") if live else None,
             "late_packets": live.get("late_packets") if live else None,
+            "loops": live.get("loops") if live else None,
         }
 
     # -- resources ----------------------------------------------------------------
@@ -1069,7 +1070,11 @@ def admission_reasons(
                 **entry,
             }
         elif rejection.replay is not None and rejection.replay in captures:
-            entry = {**captures[rejection.replay], **entry}
+            where = captures[rejection.replay]
+            if rejection.code == "capture_no_video":
+                # About the sensor's derived streams, not its exact one.
+                where = {k: v for k, v in where.items() if k != "stream"}
+            entry = {**where, **entry}
         elif rejection.replay is not None and rejection.replay in replays:
             entry = {"replay": replays[rejection.replay], **entry}
         reasons.append(entry)

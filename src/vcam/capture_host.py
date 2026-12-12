@@ -105,7 +105,7 @@ class CaptureProgram(ManagedProcess):
             self.host.drop(self.name)
 
     def report(self) -> dict[str, Any]:
-        """``state`` (as for streams), ``last_error``, ``readers`` and ``late_packets``."""
+        """``state`` (as for streams), ``last_error``, ``readers``, ``late_packets``, ``loops``."""
         host = self.host
         if self.held:
             return {"state": "stopped"}
@@ -121,4 +121,5 @@ class CaptureProgram(ManagedProcess):
             "state": "running",
             "readers": status.get("readers", 0),
             "late_packets": status.get("late_packets", 0),
+            "loops": status.get("loops", 0),
         }

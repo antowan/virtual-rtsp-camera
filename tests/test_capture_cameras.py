@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from pydantic import ValidationError
+from pydantic import ByteSize, ValidationError
 
 from captures import rtp_series, write_udp_capture
 from test_rtsp_replay import RtspClient
@@ -438,6 +438,7 @@ def test_the_capture_server_follows_its_programs_file(tmp_path: Path, capture_fi
             "spec": spec_hash(spec),
             "readers": 0,
             "late_packets": 0,
+            "loops": 0,
         }
         assert report["programs"]["door/cam"]["status"] == "failed"
         assert oct(programs.stat().st_mode & 0o777) == "0o600"
@@ -545,6 +546,7 @@ def test_the_capture_server_runs_from_the_engines_own_install(
             "spec": spec_hash(spec),
             "readers": 0,
             "late_packets": 0,
+            "loops": 0,
         }
     finally:
         host.process.stop()
@@ -986,3 +988,138 @@ def test_the_urls_endpoint_names_the_capture_servers_address(
         "rtsp://192.0.2.10:8554/lobby/sub",
     ]
     assert chosen["urls"][0]["url"] == "rtsp://cams.local:8600/lobby/main"
+
+
+# -- capture_too_large, capture_no_video and loops (#112) ------------------------------
+
+
+AUDIO_SDP = (
+    "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=Mic\r\nc=IN IP4 0.0.0.0\r\nt=0 0\r\n"
+    "m=audio 0 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=control:trackID=0\r\n"
+)
+
+
+def _admit(doc: StackV2) -> list[Rejection]:
+    from vcam.reconcile import AdmissionFailed, preflight
+
+    served = to_v1(doc)
+    try:
+        preflight(served, plan_changes(CameraStack(), served), "ffprobe")
+    except AdmissionFailed as exc:
+        return list(exc.rejections)
+    return []
+
+
+def test_admission_refuses_a_capture_over_the_size_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "lobby.pcap"
+    write_udp_capture(path, packets=rtp_series(6), interval=0.01)
+    monkeypatch.setenv("VCAM_MAX_CAPTURE_BYTES", "100")
+    size = ByteSize(path.stat().st_size).human_readable()
+    assert _admit(stack(capture("lobby", source=str(path)))) == [
+        Rejection(
+            "capture_too_large",
+            f"the capture is {size}, over the 100B limit (VCAM_MAX_CAPTURE_BYTES)",
+            replay=(8600, "lobby/cam"),
+        )
+    ]
+    monkeypatch.delenv("VCAM_MAX_CAPTURE_BYTES")
+    assert _admit(stack(capture("lobby", source=str(path)))) == []
+
+
+def test_a_replay_over_the_size_limit_keeps_its_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "r.pcap"
+    write_udp_capture(path, packets=rtp_series(6), interval=0.01)
+    monkeypatch.setenv("VCAM_MAX_CAPTURE_BYTES", "100")
+    doc = stack(replays=[{"id": "r", "source": str(path), "port": 8601}])
+    assert [r.code for r in _admit(doc)] == ["unreadable_source"]
+
+
+def test_derived_streams_need_a_video_track(tmp_path: Path) -> None:
+    path, sdp = tmp_path / "mic.pcap", tmp_path / "mic.sdp"
+    write_udp_capture(path, packets=rtp_series(6, payload_type=0), interval=0.01)
+    sdp.write_text(AUDIO_SDP)
+    sensor = {"source": str(path), "sdp": str(sdp)}
+    assert _admit(stack(capture("mic", {"name": "main", "sensor": "cam"}, SUB, **sensor))) == [
+        Rejection(
+            "capture_no_video",
+            "derived streams need a video track, and the capture has none",
+            replay=(8600, "mic/cam"),
+        )
+    ]
+    # An exact stream alone relays every track as recorded.
+    assert _admit(stack(capture("mic", **sensor))) == []
+    # A capture with video feeds derived streams.
+    video = tmp_path / "cam.pcap"
+    write_udp_capture(video, packets=rtp_series(6), interval=0.01)
+    camera = capture("cam", {"name": "main", "sensor": "cam"}, SUB, source=str(video))
+    assert _admit(stack(camera)) == []
+
+
+def test_the_new_codes_map_to_the_capture_camera() -> None:
+    doc = stack(capture("lobby", {"name": "main", "sensor": "cam"}, SUB))
+    rejections = (
+        Rejection("capture_too_large", "too large", replay=(8600, "lobby/cam")),
+        Rejection("capture_no_video", "no video", replay=(8600, "lobby/cam")),
+    )
+    reasons = admission_reasons(rejections, doc, 8554)
+    assert [(r["camera"], r["sensor"], r["code"]) for r in reasons] == [
+        ("lobby", "cam", "capture_too_large"),
+        ("lobby", "cam", "capture_no_video"),
+    ]
+    assert reasons[0]["stream"] == "main", "the exact stream carries the size limit"
+    assert "stream" not in reasons[1], "no video concerns the derived streams"
+
+
+def test_a_shared_timeline_counts_completed_loops(capture_file: Path) -> None:
+    from vcam.replay_timeline import SharedTimeline
+
+    source = replay_source.load(capture_file)
+    timeline = SharedTimeline.build(source, epoch_ns=1_000_000_000, speed=1.0, loop_period=2.0)
+    assert timeline.loops(0) == 0  # Before the epoch.
+    assert timeline.loops(1_000_000_000) == 0
+    assert timeline.loops(2_999_999_999) == 0
+    assert timeline.loops(3_000_000_000) == 1
+    assert timeline.loops(8_500_000_000) == 3
+    fast = SharedTimeline.build(source, epoch_ns=0, speed=2.0, loop_period=2.0)
+    assert fast.loops(5_000_000_000) == 5
+
+
+def test_exact_stream_state_gives_loops(tmp_path: Path, capture_file: Path) -> None:
+    programs, status = tmp_path / "p.json", tmp_path / "s.json"
+    spec = {"name": "lobby/cam", "source": str(capture_file), "routes": [{"path": "lobby/main"}]}
+    spec["epoch_ns"] = time.monotonic_ns() - 10 * 1_000_000_000
+    programs.write_text(json.dumps({"programs": [spec]}))
+    replay = ReplayServer(host="127.0.0.1", port=0)
+    try:
+        served = CaptureServer(replay, programs, status)
+        served.reload()
+        report = served.status()["programs"]["lobby/cam"]
+    finally:
+        replay.shutdown()
+    assert report["loops"] >= 10 / replay_source.load(capture_file).loop_period() - 1
+    assert report["loops"] > 0
+
+    doc = stack(capture("lobby", source=str(capture_file)))
+    live = {"replays": [{"port": 8600, "name": "lobby/cam", "state": "running", "loops": 7}]}
+    views = V2Views(doc, to_v1(doc), {"engine": "running", **live})
+    assert views.camera(doc.cameras[0])["state"]["streams"][0]["loops"] == 7
+
+
+def test_a_refused_capture_does_not_count_toward_the_memory_cap(tmp_path: Path) -> None:
+    from vcam.reconcile import capture_memory_rejections
+
+    big, small = tmp_path / "big.pcap", tmp_path / "small.pcap"
+    big.write_bytes(b"\0" * 3000)
+    small.write_bytes(b"\0" * 100)
+    doc = stack(
+        capture("big", source=str(big)),
+        capture("small", source=str(small)),
+        captures={"max_memory": "10kB"},
+    )
+    served, added = to_v1(doc), {(8600, "big/cam"), (8600, "small/cam")}
+    assert {r.replay for r in capture_memory_rejections(served, added)} == added
+    assert capture_memory_rejections(served, added, {(8600, "big/cam")}) == []

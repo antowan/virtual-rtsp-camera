@@ -47,6 +47,12 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `VCAM_DEVICE_BACKEND=test` serves a test-pattern device for machines
   without a camera. See [Device cameras](docs/device-cameras.md).
 
+- **Capture camera admission and loops.** Admission refuses a capture over
+  `VCAM_MAX_CAPTURE_BYTES` with `capture_too_large`, and a capture with no
+  video track for a camera with derived streams with `capture_no_video`.
+  The state of an exact stream gives `loops`, the loops its timeline has
+  completed.
+
 - **Capture server settings `captures.host` and `captures.max_memory`.**
   `captures.host` sets the address the capture server listens on (default
   `server.host`); it also listens on loopback, so derived streams keep
