@@ -302,10 +302,14 @@ WINDOWS = {
 
 
 class Responder:
-    """Answers each WS-Discovery probe on loopback with the given matches, in order."""
+    """Answers each WS-Discovery probe on loopback with the given matches, in order.
 
-    def __init__(self, *answers: dict[str, str]) -> None:
+    The first ``ignore`` probes get no answer, like a datagram lost on the way.
+    """
+
+    def __init__(self, *answers: dict[str, str], ignore: int = 0) -> None:
         self.answers = answers or ({},)
+        self.ignore = ignore  # Probes to receive without answering, as if they were lost.
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("127.0.0.1", 0))
         self.port = self.sock.getsockname()[1]
@@ -319,6 +323,8 @@ class Responder:
             except OSError:
                 return
             self.probes.append(data)
+            if len(self.probes) <= self.ignore:
+                continue
             found = re.search(rb"<a:MessageID>([^<]+)</a:MessageID>", data)
             relates = found.group(1).decode() if found else ""
             for answer in self.answers:

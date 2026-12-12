@@ -3,12 +3,17 @@
 A root is named by its ``control.media_roots`` entry as written. Paths are
 relative to a root, and nothing that resolves outside it, including through a
 symbolic link, is listed or probed.
+
+A folder the system refuses to let the engine read, by its permissions or by
+macOS privacy (Files and Folders), is reported as refused, not as missing.
 """
 
 from __future__ import annotations
 
 import os
-from dataclasses import asdict, dataclass
+import stat
+import threading
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -25,6 +30,12 @@ KINDS = {
 }
 
 
+ACCESS_DENIED = (
+    "the engine is not allowed to read this file or folder: check its permissions, or on macOS "
+    "allow it in System Settings, Privacy & Security, Files and Folders"
+)
+
+
 class AssetError(VcamError):
     """A request the API answers with ``status`` and ``code``; never names a real path."""
 
@@ -35,23 +46,119 @@ class AssetError(VcamError):
         self.message = message
 
 
+def _denied() -> AssetError:
+    return AssetError(403, "asset_access_denied", ACCESS_DENIED)
+
+
+def _mode_permits(info: os.stat_result, wanted: int) -> bool:
+    """Whether the mode bits of ``info`` give the engine ``wanted`` (``os.R_OK``, ``os.X_OK``)."""
+    if os.geteuid() == 0:
+        return True
+    if info.st_uid == os.geteuid():
+        read, search = stat.S_IRUSR, stat.S_IXUSR
+    elif info.st_gid == os.getegid() or info.st_gid in os.getgroups():
+        read, search = stat.S_IRGRP, stat.S_IXGRP
+    else:
+        read, search = stat.S_IROTH, stat.S_IXOTH
+    needed = (read if wanted & os.R_OK else 0) | (search if wanted & os.X_OK else 0)
+    return info.st_mode & needed == needed
+
+
+def _permits(path: Path, info: os.stat_result, wanted: int) -> bool:
+    """Whether the permissions of ``path`` let the engine read it, without reading it.
+
+    The mode bits of a ``stat`` already made answer most cases; ``access()``
+    only settles a refusal by them, which an ACL can lift.
+    """
+    return _mode_permits(info, wanted) or os.access(path, wanted)
+
+
+class Refusals:
+    """The root folders the system refused to the engine when it last tried to read them.
+
+    macOS answers for a protected folder only when the engine reads it, and
+    asking first would show the user a question, so a refusal is known from a
+    listing or a probe, and forgotten when a later one under the root works.
+    """
+
+    def __init__(self) -> None:
+        self._refused: set[Path] = set()
+        self._lock = threading.Lock()
+
+    def __contains__(self, directory: Path) -> bool:
+        with self._lock:
+            return directory in self._refused
+
+    def record(self, directory: Path, refused: bool) -> None:
+        with self._lock:
+            if refused:
+                self._refused.add(directory)
+            else:
+                self._refused.discard(directory)
+
+
 @dataclass(frozen=True)
 class MediaRoot:
     name: str
     directory: Path
+    refusals: Refusals = field(default_factory=Refusals, compare=False, repr=False)
+
+    def _stat(self) -> os.stat_result | None:
+        """The root's ``stat``; ``None`` when missing. Raises ``PermissionError``."""
+        try:
+            info = self.directory.stat()
+        except PermissionError:
+            raise
+        except (OSError, ValueError):
+            return None
+        return info if stat.S_ISDIR(info.st_mode) else None
 
     @property
     def available(self) -> bool:
-        return self.directory.is_dir()
+        """False when the root is missing; true when the system refuses to look it up."""
+        try:
+            return self._stat() is not None
+        except PermissionError:
+            return True
+
+    @property
+    def readable(self) -> bool:
+        """False when the root is missing, or known to be refused to the engine.
+
+        Never reads the folder: on macOS, that could ask the user a question.
+        """
+        try:
+            info = self._stat()
+        except PermissionError:
+            return False
+        if info is None or self.directory in self.refusals:
+            return False
+        return _permits(self.directory, info, os.R_OK | os.X_OK)
+
+    def check_access(self) -> None:
+        """Read the root folder itself, after a refusal under it, and remember the answer."""
+        try:
+            with os.scandir(self.directory):
+                pass
+        except PermissionError:
+            self.refusals.record(self.directory, True)
+        except OSError:
+            pass
+        else:
+            self.refusals.record(self.directory, False)
 
 
-def media_roots(names: list[str], base_dir: Path) -> list[MediaRoot]:
+def media_roots(
+    names: list[str], base_dir: Path, refusals: Refusals | None = None
+) -> list[MediaRoot]:
+    """The roots as configured; ``refusals`` is kept between requests to report refused roots."""
+    refusals = refusals if refusals is not None else Refusals()
     roots = []
     for name in names:
         directory = Path(name).expanduser()
         if not directory.is_absolute():
             directory = base_dir / directory
-        roots.append(MediaRoot(name, directory))
+        roots.append(MediaRoot(name, directory, refusals))
     return roots
 
 
@@ -76,9 +183,14 @@ def _relative(path: str) -> PurePosixPath:
 
 
 def _inside(root: Path, candidate: Path) -> Path | None:
-    """``candidate`` with links resolved, or ``None`` when missing or outside ``root``."""
+    """``candidate`` with links resolved, or ``None`` when missing or outside ``root``.
+
+    Raises ``PermissionError`` when the system refuses to look it up.
+    """
     try:
         real = candidate.resolve(strict=True)
+    except PermissionError:
+        raise
     except (OSError, RuntimeError):
         return None
     return real if real == root or real.is_relative_to(root) else None
@@ -92,15 +204,22 @@ class _Found:
     path: Path  # the asset with links resolved, inside ``base``
 
 
+def _refused(root: MediaRoot) -> AssetError:
+    root.check_access()
+    return _denied()
+
+
 def _resolve(roots: list[MediaRoot], root_name: str, path: str) -> _Found:
     root = _find_root(roots, root_name)
     relative = _relative(path)
     try:
         base = root.directory.resolve(strict=True)
+        found = _inside(base, root.directory / relative)
+    except PermissionError:
+        raise _refused(root) from None
     except (OSError, RuntimeError):
-        base = None
-    found = _inside(base, root.directory / relative) if base is not None else None
-    if base is None or found is None:
+        found = None
+    if found is None:
         raise AssetError(404, "asset_not_found", "no such asset under this media root")
     return _Found(root, base, relative, found)
 
@@ -110,7 +229,13 @@ def _source(root: MediaRoot, relative: PurePosixPath) -> str:
 
 
 def list_roots(roots: list[MediaRoot]) -> dict[str, Any]:
-    return {"roots": [{"root": r.name, "available": r.available} for r in roots]}
+    for root in roots:
+        if root.directory in root.refusals:
+            # Refused before, so reading again asks nothing: notice access given back.
+            root.check_access()
+    return {
+        "roots": [{"root": r.name, "available": r.available, "readable": r.readable} for r in roots]
+    }
 
 
 def modified_time(mtime: float) -> str:
@@ -153,13 +278,20 @@ def list_directory(roots: list[MediaRoot], root_name: str, path: str = "") -> di
     entries: list[dict[str, Any]] = []
     truncated = False
     try:
-        listed = sorted(os.scandir(directory), key=lambda entry: entry.name)
+        with os.scandir(directory) as scanned:
+            listed = sorted(scanned, key=lambda entry: entry.name)
+    except PermissionError:
+        raise _refused(root) from None
     except OSError as exc:
         raise AssetError(404, "asset_not_found", "cannot read this directory") from exc
+    root.refusals.record(root.directory, False)  # Read under the root: not refused now.
     for entry in listed:
         if entry.name.startswith(".") or "\\" in entry.name or not _is_text(entry.name):
             continue  # Hidden, or a name an asset path cannot address.
-        real = _inside(found.base, Path(entry.path))
+        try:
+            real = _inside(found.base, Path(entry.path))
+        except PermissionError:
+            continue  # Listed, but cannot be looked up: nothing the user can pick.
         if real is None:
             continue
         try:
@@ -186,6 +318,15 @@ def _media_file(roots: list[MediaRoot], root_name: str, path: str) -> tuple[_Fou
     kind = KINDS.get(relative.suffix.lower()) if found.is_file() else None
     if not relative.parts or kind is None:
         raise AssetError(422, "unsupported_asset", "only media files can be probed")
+    try:
+        with found.open("rb"):
+            pass
+    except PermissionError:
+        raise _refused(resolved.root) from None
+    except OSError:
+        pass  # Gone since: the probe or the preview reports it.
+    else:
+        resolved.root.refusals.record(resolved.root.directory, False)
     return resolved, kind
 
 

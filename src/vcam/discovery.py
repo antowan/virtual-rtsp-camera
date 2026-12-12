@@ -1,7 +1,8 @@
 """ONVIF device discovery (capability ``onvif-discovery``, docs/input-catalog.md).
 
-One WS-Discovery probe for network video transmitters, sent on request only,
-and the answers that came back within the timeout. Answers come from the
+A WS-Discovery probe for network video transmitters, sent on request only and
+repeated as SOAP over UDP repeats a datagram, and the answers that came back
+within the timeout. Answers come from the
 network, so they are parsed by :func:`vcam.onvif_client.parse_xml`, which
 refuses DTDs and entities, and kept only when they look like an ONVIF device:
 other WS-Discovery devices, such as Windows PCs, answer a typed probe too.
@@ -9,7 +10,9 @@ other WS-Discovery devices, such as Windows PCs, answer a typed probe too.
 
 from __future__ import annotations
 
+import contextlib
 import ipaddress
+import random
 import re
 import socket
 import time
@@ -26,6 +29,14 @@ MIN_TIMEOUT = 1.0
 MAX_TIMEOUT = 10.0
 MAX_DATAGRAM = 65535
 MAX_DEVICES = 256
+
+# SOAP over UDP 1.1, appendix A: a datagram is sent again after a random delay
+# that doubles each time, so that one lost datagram does not lose the message.
+MULTICAST_UDP_REPEAT = 2
+UNICAST_UDP_REPEAT = 1
+UDP_MIN_DELAY = 0.05
+UDP_MAX_DELAY = 0.25
+UDP_UPPER_DELAY = 0.5
 
 _NS = {
     "a": "http://schemas.xmlsoap.org/ws/2004/08/addressing",
@@ -77,6 +88,20 @@ class Found:
 
 def probe_message(message_id: str) -> bytes:
     return _PROBE.format(message_id=message_id).encode()
+
+
+def send_offsets(repeats: int, first_delay: float) -> list[float]:
+    """When to send a datagram and its ``repeats``, in seconds from the first send.
+
+    ``first_delay`` is drawn between ``UDP_MIN_DELAY`` and ``UDP_MAX_DELAY``;
+    each later delay doubles, up to ``UDP_UPPER_DELAY``.
+    """
+    offsets = [0.0]
+    delay = first_delay
+    for _ in range(repeats):
+        offsets.append(offsets[-1] + delay)
+        delay = min(delay * 2, UDP_UPPER_DELAY)
+    return offsets
 
 
 def device_uuid(endpoint: str) -> str | None:
@@ -169,12 +194,17 @@ def scan(
     port: int = WS_DISCOVERY_PORT,
     group: str = WS_DISCOVERY_GROUP,
 ) -> list[Found]:
-    """Send one probe and return the ONVIF devices that answered within ``timeout``.
+    """Probe and return the ONVIF devices that answered within ``timeout``.
 
     Without ``address`` the probe is multicast on the default interface. With
     it, the probe goes to that host alone; when the host does not answer, its
     usual device service URL is tried, for devices that WS-Discovery does not
     reach, such as across a router or from a Docker bridge network.
+
+    The probe is sent again, with the same message ID, as SOAP over UDP
+    repeats a datagram: three sends in all when multicast, two to an address,
+    within the first second. A device answers each probe it receives, and is
+    listed once.
     """
     timeout = min(max(timeout, MIN_TIMEOUT), MAX_TIMEOUT)
     if address is not None:
@@ -183,29 +213,41 @@ def scan(
     else:
         family, destination = socket.AF_INET, (group, port)
     message_id = str(uuid.uuid4())
+    message = probe_message(message_id)
+    repeats = UNICAST_UDP_REPEAT if address is not None else MULTICAST_UDP_REPEAT
     deadline = time.monotonic() + timeout
     devices: dict[str, Found] = {}
     with socket.socket(family, socket.SOCK_DGRAM, socket.IPPROTO_UDP) as sock:
         if address is None:
             sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
         try:
-            sock.sendto(probe_message(message_id), destination)
+            sock.sendto(message, destination)
         except OSError as exc:
             # EHOSTUNREACH or EPERM: no route, or local network access denied (macOS).
             reason = exc.strerror or type(exc).__name__
             raise ScanBlocked(f"the probe could not be sent: {reason}") from exc
+        # Timed from the first send, which can wait for the interface to wake up.
+        sent = time.monotonic()
+        first_delay = random.uniform(UDP_MIN_DELAY, UDP_MAX_DELAY)
+        sends = [sent + offset for offset in send_offsets(repeats, first_delay)[1:]]
         while len(devices) < MAX_DEVICES:
-            left = deadline - time.monotonic()
-            if left <= 0:
+            now = time.monotonic()
+            if sends and now >= sends[0]:
+                sends.pop(0)
+                with contextlib.suppress(OSError):
+                    sock.sendto(message, destination)  # The first send went out; this is a spare.
+                continue
+            if now >= deadline:
                 break
-            sock.settimeout(left)
+            sock.settimeout(min(deadline, sends[0]) - now if sends else deadline - now)
             try:
                 data, source = sock.recvfrom(MAX_DATAGRAM)
             except TimeoutError:
-                break
+                continue
             except OSError:
-                # An ICMP port unreachable from a unicast target, for one.
-                if address is not None:
+                # An ICMP port unreachable from a unicast target, for one: the
+                # host is not listening, unless a repeat is still to come.
+                if address is not None and not sends:
                     break
                 continue
             for device in parse_matches(data, str(source[0]), message_id):

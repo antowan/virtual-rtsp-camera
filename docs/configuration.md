@@ -409,7 +409,7 @@ An ONVIF camera can be found and saved without typing its stream URLs
 (capability `onvif-discovery`):
 
 ```bash
-uv run vcam inputs scan                               # one WS-Discovery probe, 3 s
+uv run vcam inputs scan                               # a WS-Discovery probe, 3 s
 uv run vcam inputs scan --address 192.0.2.20          # a camera multicast does not reach
 uv run vcam inputs describe http://192.0.2.20/onvif/device_service -u operator
 uv run vcam inputs describe http://192.0.2.20/onvif/device_service -u operator --save yard-cam

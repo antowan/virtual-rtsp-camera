@@ -335,12 +335,15 @@ camera's password is changed in one place.
               "input": null}]}
 ```
 
-- **On the network.** With `{"timeout": 3}` (1 to 10 s) the engine sends one
+- **On the network.** With `{"timeout": 3}` (1 to 10 s) the engine sends a
   WS-Discovery probe for network video transmitters to `239.255.255.250:3702`
-  and collects the answers. `name` and `hardware` come from the device's
+  and collects the answers. The probe is sent three times in the first
+  second, as SOAP over UDP repeats a multicast message, so that one lost
+  datagram does not hide a camera. `name` and `hardware` come from the device's
   scopes. `input` is the saved input with the same `uuid`, if any.
 - **By address.** With `{"address": "192.0.2.10"}` the engine probes that
-  host alone, then tries its usual device service URL. This is the way when
+  host alone (twice, as SOAP over UDP repeats a unicast message), then tries
+  its usual device service URL. This is the way when
   multicast does not reach the device: a routed network, or an engine in a
   Docker bridge network (see [Docker](#docker)).
 - **On request only.** The engine never scans on its own and keeps no list.
@@ -720,8 +723,8 @@ Downloads or an external volume (#114).
   10 of 12 scans (6 of 7 with the default 3 s, 4 of 5 with 8 s): name and
   hardware `C320WS`, its address, and the device service on port 2020
   (`http://<address>:2020/onvif/device_service`), not 80. The misses look
-  like a lost UDP datagram: the scan sends one probe, where SOAP over UDP
-  repeats multicast messages (#135). `vcam inputs
+  like a lost UDP datagram: the scan then sent one probe, where SOAP over UDP
+  repeats multicast messages. It now repeats the probe (#135). `vcam inputs
   describe` on that service without credentials answered
   `onvif_unauthorized`, as the camera asks for a login for every call; Tapo
   cameras take the "Camera Account" set in the Tapo app, not the TP-Link

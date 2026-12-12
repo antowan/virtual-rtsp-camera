@@ -41,9 +41,9 @@ def test_roots_resolve_next_to_the_config_and_report_availability(tmp_path: Path
     roots = _roots(tmp_path, "media", "missing", str(tmp_path / "media" / "day1"))
     assert assets.list_roots(roots) == {
         "roots": [
-            {"root": "media", "available": True},
-            {"root": "missing", "available": False},
-            {"root": str(tmp_path / "media" / "day1"), "available": True},
+            {"root": "media", "available": True, "readable": True},
+            {"root": "missing", "available": False, "readable": False},
+            {"root": str(tmp_path / "media" / "day1"), "available": True, "readable": True},
         ]
     }
     assert assets.list_roots([]) == {"roots": []}
@@ -166,6 +166,145 @@ def test_probe_reports_media_and_scene_eligibility(
     assert assets.probe_asset(_roots(tmp_path), "media", "top.mkv", "ffprobe")["scene"] is None
 
 
+needs_permissions = pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0, reason="file permissions do not bind root"
+)
+
+
+@pytest.fixture
+def locked(tmp_path: Path):
+    """Takes every permission from a path, and gives them back after the test."""
+    taken: list[tuple[Path, int]] = []
+
+    def lock(path: Path) -> None:
+        taken.append((path, path.stat().st_mode))
+        path.chmod(0)
+
+    yield lock
+    for path, mode in reversed(taken):
+        path.chmod(mode)
+
+
+@needs_permissions
+def test_a_root_the_engine_may_not_read_is_refused_not_missing(tmp_path: Path, locked) -> None:
+    media = _tree(tmp_path)
+    roots = _roots(tmp_path)
+    locked(media)  # Gives EACCES, as macOS privacy gives EPERM: both are PermissionError.
+    assert assets.list_roots(roots)["roots"] == [
+        {"root": "media", "available": True, "readable": False}
+    ]
+    for path in ("", "day1"):
+        with pytest.raises(assets.AssetError) as caught:
+            assets.list_directory(roots, "media", path)
+        refused = caught.value
+        assert (refused.status, refused.code) == (403, "asset_access_denied")
+        assert "Privacy & Security" in refused.message and str(tmp_path) not in refused.message
+    assert _error(assets.probe_asset, roots, "media", "day1/gate.mp4", "ffprobe") == (
+        403,
+        "asset_access_denied",
+    )
+    assert _error(assets.media_file, roots, "media", "top.mkv") == (403, "asset_access_denied")
+    # A missing root is still missing.
+    assert _error(assets.list_directory, _roots(tmp_path, "gone"), "gone") == (
+        404,
+        "asset_not_found",
+    )
+
+
+@needs_permissions
+def test_a_refused_folder_or_file_under_a_readable_root(tmp_path: Path, locked) -> None:
+    media = _tree(tmp_path)
+    roots = _roots(tmp_path)
+    locked(media / "day1" / "gate.mp4")
+    assert _error(assets.probe_asset, roots, "media", "day1/gate.mp4", "ffprobe") == (
+        403,
+        "asset_access_denied",
+    )
+    locked(media / "day1")
+    assert _error(assets.list_directory, roots, "media", "day1") == (403, "asset_access_denied")
+    # The root itself can still be read, and still lists the folder.
+    assert assets.list_roots(roots)["roots"][0]["readable"] is True
+    names = [e["name"] for e in assets.list_directory(roots, "media")["entries"]]
+    assert names == ["day1", "top.mkv"]
+
+
+def test_a_refusal_macos_gives_only_on_reading_is_remembered_until_a_read_works(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno
+
+    media = _tree(tmp_path)
+    refusals = assets.Refusals()
+    real_scandir = os.scandir
+    refusing = True
+
+    def scandir(path):  # type: ignore[no-untyped-def]
+        # macOS privacy: the folder's permissions allow it, reading it does not.
+        if refusing and Path(path) == media:
+            raise PermissionError(errno.EPERM, "Operation not permitted", str(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(assets.os, "scandir", scandir)
+    roots = assets.media_roots(["media"], tmp_path, refusals)
+    # Not read yet: the engine does not know, and reading would ask the user.
+    assert assets.list_roots(roots)["roots"][0]["readable"] is True
+    assert _error(assets.list_directory, roots, "media") == (403, "asset_access_denied")
+    # Requests build their roots anew; the refusal is kept with the engine.
+    roots = assets.media_roots(["media"], tmp_path, refusals)
+    assert assets.list_roots(roots)["roots"][0]["readable"] is False
+    # Allowed in System Settings: listing the roots reads a refused root again,
+    # which asks nothing once refused, and sees access given back.
+    refusing = False
+    assert assets.list_roots(roots)["roots"][0]["readable"] is True
+    # A read under the root clears a refusal too.
+    refusing = True
+    assert _error(assets.list_directory, roots, "media") == (403, "asset_access_denied")
+    refusing = False
+    assert assets.list_directory(roots, "media", "day1")["entries"]
+    assert "readable" in assets.list_roots(roots)["roots"][0]
+    assert media not in refusals
+
+
+def test_a_file_macos_refuses_to_open_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno
+
+    _tree(tmp_path)
+    real_open = Path.open
+
+    def refused_open(self: Path, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if self.name == "gate.mp4":
+            raise PermissionError(errno.EPERM, "Operation not permitted", str(self))
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", refused_open)
+    assert _error(assets.media_file, _roots(tmp_path), "media", "day1/gate.mp4") == (
+        403,
+        "asset_access_denied",
+    )
+
+
+def test_an_acl_can_grant_what_the_mode_bits_refuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _tree(tmp_path)
+    monkeypatch.setattr(assets, "_mode_permits", lambda info, wanted: False)
+    assert assets.list_roots(_roots(tmp_path))["roots"][0]["readable"] is True
+
+
+@needs_permissions
+def test_a_root_inside_a_refused_folder_is_listed_as_refused(tmp_path: Path, locked) -> None:
+    _tree(tmp_path)
+    roots = _roots(tmp_path, "media/day1")
+    locked(tmp_path / "media")
+    # The root cannot even be looked up: it may exist, and cannot be read.
+    assert assets.list_roots(roots)["roots"] == [
+        {"root": "media/day1", "available": True, "readable": False}
+    ]
+    assert _error(assets.list_directory, roots, "media/day1") == (403, "asset_access_denied")
+
+
 def test_probe_refuses_directories_other_files_and_unreadable_media(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, probed: list[Path]
 ) -> None:
@@ -255,7 +394,10 @@ def test_api_lists_and_probes_assets(
     with _client(owner) as client:
         assert "assets" in client.get("status").json()["capabilities"]
         assert client.get("assets").json() == {
-            "roots": [{"root": "media", "available": True}, {"root": "gone", "available": False}]
+            "roots": [
+                {"root": "media", "available": True, "readable": True},
+                {"root": "gone", "available": False, "readable": False},
+            ]
         }
         listed = client.get("assets", params={"root": "media", "path": "day1"}).json()
         assert [e["name"] for e in listed["entries"]] == ["b.MOV", "gate.mp4", "lane.pcapng"]
@@ -282,6 +424,15 @@ def test_api_lists_and_probes_assets(
             422,
             "invalid_request",
         )
+        if os.geteuid() != 0:
+            mode = (tmp_path / "media").stat().st_mode
+            (tmp_path / "media").chmod(0)
+            try:
+                refused = client.get("assets", params={"root": "media", "path": "day1"})
+                assert error(refused) == (403, "asset_access_denied")
+                assert client.get("assets").json()["roots"][0]["readable"] is False
+            finally:
+                (tmp_path / "media").chmod(mode)
         taken = 0
         while owner.media_slots.acquire(blocking=False):
             taken += 1
@@ -307,7 +458,9 @@ def test_api_applies_a_media_roots_change_without_a_restart(
         plan = client.post("config/plan", json={"text": roots}).json()
         assert plan["restart_required"] == [], plan
         _applied(owner, client, client.post("config/apply", json={"plan_id": plan["plan_id"]}))
-        assert client.get("assets").json() == {"roots": [{"root": "media", "available": True}]}
+        assert client.get("assets").json() == {
+            "roots": [{"root": "media", "available": True, "readable": True}]
+        }
         # Other control settings still only take effect on the next `vcam run`.
         moved = roots.replace("port: 0", "port: 1")
         assert client.post("config/plan", json={"text": moved}).json()["restart_required"]
@@ -356,7 +509,10 @@ def test_api_replaces_the_media_roots_and_restarts_nothing(
 
         _applied(owner, client, client.put("assets/roots", json={"roots": ["media/", clips]}))
         assert client.get("assets").json() == {
-            "roots": [{"root": "media", "available": True}, {"root": clips, "available": True}]
+            "roots": [
+                {"root": "media", "available": True, "readable": True},
+                {"root": clips, "available": True, "readable": True},
+            ]
         }
         text = config.read_text()
         assert "# the console connects here" in text
@@ -388,7 +544,9 @@ def test_api_adds_the_control_section_only_when_there_are_roots(
         written = config.read_text()
         assert written.index("control:") < written.index("cameras:")
         assert "# cameras are added from the console" in written
-        assert client.get("assets").json() == {"roots": [{"root": "media", "available": False}]}
+        assert client.get("assets").json() == {
+            "roots": [{"root": "media", "available": False, "readable": False}]
+        }
 
 
 @pytest.mark.parametrize(

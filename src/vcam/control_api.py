@@ -1089,10 +1089,12 @@ def _v2_router(controller: Controller) -> APIRouter:
             "formats": [item.to_dict() for item in formats],
         }
 
+    refusals = assets.Refusals()
+
     def media_roots() -> list[assets.MediaRoot]:
         # Read per request: applying new roots needs no restart.
         base = controller.config_path.parent if controller.config_path else FilePath.cwd()
-        return assets.media_roots(controller.target_stack.control.media_roots, base)
+        return assets.media_roots(controller.target_stack.control.media_roots, base, refusals)
 
     @v2.get("/assets")
     def list_assets(
