@@ -261,7 +261,11 @@ def _audio_options(camera: CameraSpec) -> list[str]:
 
 
 def _output_options(camera: CameraSpec, target_url: str) -> list[str]:
-    return ["-f", "rtsp", "-rtsp_transport", camera.transport.value, target_url]
+    # avfoundation gives no frame rate, so ffmpeg guesses one far too high,
+    # and the constant rate it uses for RTSP stamps every frame almost alike
+    # (#149). A device's frames keep the times they were captured at.
+    timing = ["-fps_mode", "passthrough"] if camera.is_device else []
+    return [*timing, "-f", "rtsp", "-rtsp_transport", camera.transport.value, target_url]
 
 
 def _stream_filters(camera: CameraSpec) -> list[str]:

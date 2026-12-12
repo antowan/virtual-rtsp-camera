@@ -452,6 +452,18 @@ def test_one_ffmpeg_opens_the_device_once_for_every_stream() -> None:
     assert cmd.count("-i") == 1 and cmd[cmd.index("-i") + 1] == "0"
     assert "split=2" in cmd[cmd.index("-filter_complex") + 1]
     assert cmd.count("-b:v") == 2
+    # Each output keeps the device's capture times (#149).
+    assert cmd.count("-fps_mode") == 2 and cmd[cmd.index("-fps_mode") + 1] == "passthrough"
+    single = build_sensor_command(outputs[:1], input_args=["-f", "fake", "-i", "0"])
+    assert single[single.index("-fps_mode") : single.index("-f", single.index("-fps_mode"))] == [
+        "-fps_mode",
+        "passthrough",
+    ]
+
+
+def test_a_file_stream_keeps_ffmpeg_s_default_timing() -> None:
+    camera = CameraSpec(name="gate", source="videos/gate.mp4", mode=StreamMode.TRANSCODE)
+    assert "-fps_mode" not in build_sensor_command([(camera, "rtsp://127.0.0.1:8554/gate")])
 
 
 def _publisher(
