@@ -45,7 +45,7 @@ def print_plan_v2(plan: dict[str, Any], out: Console) -> None:
     media path that serves it, when the engine reports them.
     """
     paths: dict[str, list[tuple[Any, Any]]] = {}
-    for entry in plan.get("streams") or []:
+    for entry in plan.get("media_paths") or []:
         if isinstance(entry, dict) and entry.get("camera") is not None:
             paths.setdefault(str(entry["camera"]), []).append(
                 (entry.get("stream"), entry.get("media_path"))

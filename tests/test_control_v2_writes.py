@@ -710,12 +710,12 @@ def test_a_plan_names_the_media_path_of_every_stream(tmp_path, monkeypatch, medi
         )
         assert disabled.status_code == 200, disabled.json()
     # A disabled camera serves nothing, so it has no path.
-    assert "porch" not in {entry["camera"] for entry in disabled.json()["streams"]}
-    assert plan["streams"] == [
+    assert "porch" not in {entry["camera"] for entry in disabled.json()["media_paths"]}
+    assert plan["media_paths"] == [
         {"camera": "front", "stream": "main", "media_path": "clock"},
         {"camera": "side", "stream": "main", "media_path": "clock"},
     ]
-    assert dry_run.json()["streams"][-1] == {
+    assert dry_run.json()["media_paths"][-1] == {
         "camera": "door",
         "stream": "main",
         "media_path": "ffmpeg",

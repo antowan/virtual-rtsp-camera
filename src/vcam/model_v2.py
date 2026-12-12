@@ -724,13 +724,11 @@ class StackV2(BaseModel):
 
         clocked: dict[str, str] = {}
         for camera in self.cameras:
-            if not (camera.has_own_clock or camera.id in member_of):
+            if not self.follows_clock_rules(camera):
                 continue
             for stream in camera.streams:
                 problems = _clock_problems(camera, stream)
                 if problems:
-                    # A member of a dormant scene is checked too: it joins the
-                    # clock as soon as the scene has two enabled members.
                     where = (
                         f"is in scene {member_of[camera.id]!r}, whose clock"
                         if camera.id in member_of
@@ -944,6 +942,16 @@ class StackV2(BaseModel):
         if scene is not None and self.is_active(scene):
             return "scene"
         return "camera" if camera.has_own_clock else "none"
+
+    def follows_clock_rules(self, camera: CameraV2) -> bool:
+        """Whether admission holds ``camera`` to the rules of a clock.
+
+        A camera with its own clock, and every member of a scene, dormant or
+        not: a dormant member joins the clock as soon as the scene has two
+        enabled members. It may still be served by ffmpeg meanwhile, which
+        :meth:`media_path` reports.
+        """
+        return camera.has_own_clock or self.scene_of(camera.id) is not None
 
     def media_path(self, camera: CameraV2, stream: StreamSpec) -> MediaPath:
         """The media path that serves ``stream``, which decides what it supports.

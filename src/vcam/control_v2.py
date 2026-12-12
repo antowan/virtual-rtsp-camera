@@ -979,7 +979,7 @@ def impact(
         ],
         "replays": replays,
         "restart_required": list(plan.restart_required),
-        "streams": [
+        "media_paths": [
             {
                 "camera": camera.id,
                 "stream": stream.name,

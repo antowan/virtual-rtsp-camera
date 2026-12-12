@@ -317,7 +317,7 @@ leave it with `sync_sensors: false`, which moves its streams to `ffmpeg`. A
 member of a dormant scene is served by `ffmpeg` but already follows the
 `clock` column, since it joins the clock as soon as the scene has two enabled
 members; its refusal names the scene. A
-plan names the path of every stream it would serve (`streams`, see [Impact
+plan names the path of every stream it would serve (`media_paths`, see [Impact
 and confirmation](#impact-and-confirmation)), so a client can show it before
 anything changes. Which differences are by design and which are planned to
 close is in [the media paths proposal](proposals/media-paths.md).
@@ -1228,7 +1228,7 @@ from `GET /scenes/{id}` when asking for confirmation.
   "servers": [{"port": 8554, "effect": "none"}, {"port": 8555, "effect": "none"}],
   "replays": [{"id": "porch", "effect": "restart", "reason": "scene entrance re-forms"}],
   "restart_required": [],
-  "streams": [
+  "media_paths": [
     {"camera": "gate", "stream": "main", "media_path": "clock"},
     {"camera": "door", "stream": "main", "media_path": "clock"},
     {"camera": "lobby", "stream": "main", "media_path": "ffmpeg"},
@@ -1252,7 +1252,7 @@ running scene restarts alone and has no `reason`. Engines up to 0.10.0 give no
 replay a `reason`: one that restarts with its scene is `none` or `restart`, and
 does not make the plan disruptive.
 
-With capability `media-paths`, `streams` lists every stream of the enabled
+With capability `media-paths`, `media_paths` lists every stream of the enabled
 cameras of the configuration the plan would serve, in file order, with the
 [media path](#media-paths) that serves it: `ffmpeg`, `clock` or `capture`. A client
 treats an unknown value as a path it cannot describe. `vcam config plan` and
@@ -1487,7 +1487,7 @@ feature whose capability is missing; they do not probe for `404`.
 | `camera-previews` | A thumbnail and a short clip of what a camera's stream publishes, read as its clients receive it ([Thumbnails and previews](#thumbnails-and-previews)) |
 | `onvif-discovery` | Finding ONVIF cameras and reading their stream URLs (`/inputs/scan`, `/inputs/describe`) ([ONVIF discovery](#onvif-discovery)) |
 | `encoders` | Encoder detection (`GET /encoders`), `encoder: auto`, and the encoders in the doctor, plans and stream state ([Encoders](#encoders)) |
-| `media-paths` | The media path of each stream in plans (`streams`) ([Media paths](#media-paths)) |
+| `media-paths` | The media path of each stream in plans (`media_paths`) ([Media paths](#media-paths)) |
 | `config-plan`, `diagnostics`, `sse` | As v1 |
 | `replay-scenes` | Capture replays as scene members, on one shared timeline |
 | `camera-credentials` | Per-camera `auth`, changed without restarting streams |

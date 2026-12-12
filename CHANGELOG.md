@@ -29,7 +29,7 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- **Media paths** (capability `media-paths`). A plan's new `streams` list
+- **Media paths** (capability `media-paths`). A plan's new `media_paths` list
   names the media path that serves each stream: `ffmpeg` (no clock), `clock`
   (synchronized publishers) or `capture` (the exact stream of a capture
   camera), and `vcam config plan` and `--dry-run` print it under each camera

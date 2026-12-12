@@ -71,6 +71,9 @@ no private hosts or personal e-mail addresses, no mention of private client appl
 `docs/` describes what has shipped, for users of the engine. Designs not built yet go in `docs/proposals/`; decisions
 and architecture go in the docs repository above. Backlog, plans and task lists live only in GitHub issues (one milestone per release), never in files.
 
+A change that adds a stream setting fills in its row of the "Media paths" table in `docs/camera-model.md` for every
+path, and a path that cannot do it refuses the setting with a message that names it.
+
 ## Ask before
 
 Merging, tagging or publishing a release, pushing images to Docker Hub, closing an issue by hand, changing CI or
