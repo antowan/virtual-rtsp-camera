@@ -39,7 +39,6 @@ tracked in its own issue.
 | --- | --- | --- |
 | H.265 on a clock, copied and rendered | Admission and the synchronized publishers parse H.264 only; HEVC has the same closed-GOP and frame-grid properties a clock needs | #145 |
 | A capture camera with derived streams in a scene | Its derived streams follow the exact stream through a relay that is not frame-locked; rendering them once from the capture, as a clock renders a transcoded file, would put them on the scene's clock | #146 |
-| `video` settings with `mode: auto` are ignored without a clock when the source is copied, and applied on the other paths | The `ffmpeg` path decides copy or transcode from the source codec alone; it could treat `video` settings as a request to transcode, as the clock and capture paths do | #148 |
 | Audio on a clock | Audio is not frame-aligned to video, so a clock needs a rule for how audio loops; that is an open camera model question | #121 |
 
 v1 `replays:` are served like `capture`, by a replay server on their own

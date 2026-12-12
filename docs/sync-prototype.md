@@ -279,7 +279,8 @@ sharing only the scene epoch and scheduling contract.
 (0.5–0.8). The backend now has admission, configuration, the API, health
 reporting and rendered members; see
 [Synchronized playback](synchronized-playback.md). RTP wrap, long runs and host
-failures (#119) and representative loads (#120) remain open.*
+failures remain open (#119); representative loads are measured in
+[Scale observations](synchronized-playback.md#scale-observations).*
 
 A production backend would need asset admission (scene windows, rational rates,
 verified access points and offset policy), robust bounded control/telemetry,

@@ -102,11 +102,11 @@ uv run vcam doctor      # check your environment
 
 Or install the CLI globally, from a checkout or from the wheel attached to a
 [GitHub release](https://github.com/antowan/virtual-rtsp-camera/releases)
-(replace `0.10.0` with the release you want):
+(replace `0.11.0` with the release you want):
 
 ```bash
 uv tool install .
-uv tool install "vcam @ https://github.com/antowan/virtual-rtsp-camera/releases/download/v0.10.0/vcam-0.10.0-py3-none-any.whl"
+uv tool install "vcam @ https://github.com/antowan/virtual-rtsp-camera/releases/download/v0.11.0/vcam-0.11.0-py3-none-any.whl"
 vcam --help
 ```
 
@@ -140,6 +140,9 @@ re-packetises the stream on the way out.
 | `auto` *(default)* | files: **copy** H.264/HEVC, otherwise **transcode**; live: **copy** clean feeds, **transcode** cameras with faults |
 | `copy` | pure passthrough — just read the video and stream it, no re-encode, near-zero CPU |
 | `transcode` | re-encode with the resolution / fps / bitrate / codec / GOP you ask for |
+
+In a `version: 2` file, a stream with `video` settings is re-encoded with them
+under `auto` too, so it uses the CPU of a transcode.
 
 ```bash
 # force a 720p15 2 Mbit/s H.264 feed regardless of the source
@@ -212,6 +215,10 @@ a capture is saved by name too, with
 `vcam inputs add gate-clip --path media/gate.mp4`, and still played by its
 path. See [Saved inputs](docs/configuration.md#saved-inputs).
 
+A camera of the engine's host can be a sensor too: `vcam devices` lists them,
+and with `devices: {enabled: true}` a sensor with `source: device://<id>`
+publishes one as a main and a sub stream. See [Device cameras](docs/device-cameras.md).
+
 ### Control cameras while they stream
 
 ```bash
@@ -258,10 +265,13 @@ for authentication, timeout and synthetic-publisher verification.
 | [Synchronized playback](docs/synchronized-playback.md) | opt-in `vcam run` shared scene groups, compatible assets, isolated recovery and Docker usage |
 | [Shared-clock experiment](docs/sync-prototype.md) | original synthetic feasibility harness and diagnostic measurements |
 | [Control API](docs/control-api.md) | opt-in `vcam run --control`: add, edit, start/stop cameras on a running engine without touching other streams |
+| [Device cameras](docs/device-cameras.md) | the host's webcam or USB camera as a v2 sensor, and encoder detection with `encoder: auto` |
+| [Input catalog](docs/input-catalog.md) | media roots, simulator feeds, saved network cameras, ONVIF discovery, thumbnails and previews |
 | [Camera model v2](docs/camera-model.md) | `version: 2` files: cameras with sensors and streams, scenes, the stable `/api/v2` and its compatibility rules, migration from v1 |
 | [Running as a service](docs/service.md) | systemd (Linux) and launchd (macOS) installation |
 | [Docker](docs/docker.md) | image details, compose, multi-arch builds, aarch64/Jetson |
 | [Cheat sheet](CHEATSHEET.md) | one-page command map |
+| [Proposals](docs/proposals/) | designs not built yet: recordings, destinations, media paths |
 
 ## Development
 
@@ -272,7 +282,8 @@ uv run --extra control --extra prototype pytest
 
 Without the `control` extra, the control API tests are skipped.
 
-CI gates the same three checks, so run them before pushing:
+`scripts/preflight.sh` runs what CI runs (lint, types, tests); add `--live` for
+streaming changes and `--docker` for the image. The checks one by one:
 
 ```bash
 uv run ruff check .          # lint (pyflakes, import order, pyupgrade, bugbear)
