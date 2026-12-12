@@ -348,7 +348,7 @@ def test_api_asks_before_a_camera_edit_restarts_a_scene_replay(
     from rich.console import Console
 
     from test_control_v2_writes import _applied, _client, _owner
-    from vcam.control_cli import _print_plan_v2
+    from vcam.control_cli_plan import print_plan_v2
 
     for name in ("front.mp4", "front2.mp4"):
         (tmp_path / name).touch()
@@ -382,9 +382,10 @@ def test_api_asks_before_a_camera_edit_restarts_a_scene_replay(
         assert plan["disruptive"] and plan["reasons"] == ["scene lane re-forms"]
 
         out = io.StringIO()
-        _print_plan_v2(plan, Console(file=out, width=80))
+        print_plan_v2(plan, Console(file=out, width=80))
         assert out.getvalue().splitlines() == [
             "  restart  camera front",
+            "           stream main: clock",
             "  reform   scene lane",
             "  restart  replay rear (scene lane re-forms)",
             "disruptive: scene lane re-forms",

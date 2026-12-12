@@ -29,6 +29,14 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Media paths** (capability `media-paths`). A plan's new `media_paths` list
+  names the media path that serves each stream: `ffmpeg` (no clock), `clock`
+  (synchronized publishers) or `capture` (the exact stream of a capture
+  camera), and `vcam config plan` and `--dry-run` print it under each camera
+  they change. `docs/camera-model.md` has one table of what each path
+  supports, and a refusal on a clock points to it. Which differences stay
+  and which are planned to close is in `docs/proposals/media-paths.md`.
+
 - **Device cameras** (capability `device-cameras`): a sensor can read a
   camera of the engine's host as `source: device://<id>` (`kind: device`),
   opened with `avfoundation` on macOS and `v4l2` on Linux through the shared

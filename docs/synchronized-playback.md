@@ -124,6 +124,8 @@ frame rate that ffmpeg can decode. A member cannot change the frame rate
 Copy members need H.264 constant-frame-rate files with closed GOPs. Audio
 publishing and scene offsets are not supported for groups in this version.
 Independent cameras still support their existing modes.
+[Media paths](camera-model.md#media-paths) compares, in one table, what each
+stream setting does on a clock and off one.
 
 ## Startup, recovery and health
 
