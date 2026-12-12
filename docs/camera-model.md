@@ -1067,8 +1067,14 @@ one:
   again.
 - **`auto`** is the first usable hardware encoder for the stream's `codec`,
   or the software one when there is none. A stream rendered on a clock
-  (`sync-transcode`) always gets the software encoder: renders loop
-  frame-locked, and no hardware encoder has been checked for that. An unset
+  (`sync-transcode`) gets the software encoder when it is usable, and
+  otherwise the first usable hardware encoder, with the same options as a
+  live stream; admission checks its render frame by frame either way. An
+  ffmpeg without `libx264`, such as an LGPL build with only VideoToolbox,
+  therefore still renders. When ffmpeg lists its encoders but none of the
+  codec is usable, the render is rejected as `render_failed`, with a reason
+  that names the codec and the encoders tried, and a plan warns with
+  `encoder_unavailable`. An unset
   `encoder` keeps meaning the software encoder, so existing files produce the
   same bitstream.
 - **Failure.** A hardware encoder that fails while running fails its stream
@@ -1096,7 +1102,9 @@ one:
 not list is `usable: false`. The doctor's report carries the same object
 under `encoders`, or `null` without ffmpeg. A plan names what `auto`
 resolves to for each stream that asks for it (`encoders`), and warns with
-`encoder_unusable` when a named encoder failed detection (`warnings`); see
+`encoder_unusable` when a named encoder failed detection, or
+`encoder_unavailable` when `auto` on a clock has no usable encoder
+(`warnings`); see
 [Impact and confirmation](#impact-and-confirmation). A running stream reports
 the encoder it uses in its state.
 
@@ -1170,7 +1178,9 @@ does not make the plan disruptive.
 With capability `encoders`, `encoders` names what `encoder: auto` resolves
 to for each stream that sets it, and `warnings` lists
 `{camera, stream, code, message}` entries; `encoder_unusable` says that a
-named encoder failed its test. A warning does not refuse the change. See
+named encoder failed its test, and `encoder_unavailable` that a stream on a
+clock asks for `auto` and no encoder of its codec is usable, so its render
+will fail. A warning does not refuse the change. See
 [Encoders](#encoders).
 
 A dry run and a refused disruptive change both keep their plan: apply it with

@@ -8,9 +8,10 @@ with ``encoder: auto``) and again on ``POST /diagnostics/doctor``; its result
 is kept while the engine runs.
 
 ``encoder: auto`` picks the usable hardware encoder for the stream's codec, or
-the software one when there is none. A stream rendered on a clock always gets
-the software encoder: renders must loop frame-locked, and no hardware encoder
-has been checked for that.
+the software one when there is none. A stream rendered on a clock takes the
+software encoder first, for the picture it was tuned with, and the usable
+hardware one only when the software one is not usable (an LGPL ffmpeg has no
+x264 or x265): the render is checked frame by frame on admission either way.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 
+from .errors import BinaryError
 from .models import ENCODER_BY_CODEC, VideoCodec, VideoSettings
 
 AUTO = "auto"
@@ -39,6 +41,15 @@ TEST_GOP = 60
 #: A cap and buffer of 1.5x keep the average on target and the peaks close to
 #: libx264's (measured on macOS 26 with ffmpeg 9.1, 800k to 4M).
 VIDEOTOOLBOX_RATE_HEADROOM = 1.5
+
+
+class NoUsableEncoder(BinaryError):
+    """No encoder of ``codec`` passed its test, so ``auto`` cannot be resolved."""
+
+    def __init__(self, codec: VideoCodec, tried: tuple[str, ...]) -> None:
+        self.codec, self.tried = codec, tried
+        names = ", ".join(tried)
+        super().__init__(f"no usable {codec.value} encoder in this ffmpeg (tried {names})")
 
 
 @dataclass(frozen=True)
@@ -83,9 +94,14 @@ class EncoderResult:
 
 @dataclass(frozen=True)
 class Detection:
-    """The tested encoders of one ffmpeg, in candidate order."""
+    """The tested encoders of one ffmpeg, in candidate order.
+
+    ``listed`` is False when ``ffmpeg -encoders`` gave nothing (no ffmpeg, or
+    it failed or timed out), so no candidate could be tested.
+    """
 
     results: tuple[EncoderResult, ...]
+    listed: bool = True
 
     def usable(self, name: str) -> bool | None:
         """Whether ``name`` passed its test; None when detection did not test it."""
@@ -100,6 +116,26 @@ class Detection:
             if result.codec is codec and result.hardware and result.usable:
                 return result.name
         return ENCODER_BY_CODEC[codec]
+
+    def on_clock(self, codec: VideoCodec) -> str | None:
+        """The encoder ``auto`` resolves to for ``codec`` on a clock; None when none is usable.
+
+        The software encoder first, then the first usable hardware one. When
+        nothing could be listed, the software encoder, as before detection
+        existed: the render then fails with ffmpeg's own error.
+        """
+        software = ENCODER_BY_CODEC[codec]
+        if self.usable(software) or not self.listed:
+            return software
+        for result in self.results:
+            if result.codec is codec and result.hardware and result.usable:
+                return result.name
+        return None
+
+    def tried(self, codec: VideoCodec) -> tuple[str, ...]:
+        """The candidates for ``codec``, in the order :meth:`on_clock` takes them."""
+        hardware = (r.name for r in self.results if r.codec is codec and r.hardware)
+        return (ENCODER_BY_CODEC[codec], *hardware)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -233,7 +269,8 @@ def detect(ffmpeg: str, *, platform: str = sys.platform, run: Runner = subproces
             zip(tested, pool.map(lambda c: _passes(ffmpeg, c.name, run), tested), strict=True)
         )
     return Detection(
-        tuple(EncoderResult(c.name, c.codec, c.hardware, passed.get(c, False)) for c in candidates)
+        tuple(EncoderResult(c.name, c.codec, c.hardware, passed.get(c, False)) for c in candidates),
+        listed=bool(listed),
     )
 
 
@@ -290,24 +327,36 @@ def current() -> Detector:
 
 
 def resolve(video: VideoSettings, *, on_clock: bool = False) -> str:
-    """The ffmpeg encoder a stream with ``video`` runs; ``auto`` is resolved here."""
+    """The ffmpeg encoder a stream with ``video`` runs; ``auto`` is resolved here.
+
+    Raises :class:`NoUsableEncoder` when ``auto`` is on a clock and no encoder
+    of its codec is usable: off a clock, ``auto`` falls back to the software
+    encoder, which fails when the stream starts like any publisher error.
+    """
     if video.encoder != AUTO:
         return video.ffmpeg_encoder
-    if on_clock:
-        return ENCODER_BY_CODEC[video.codec]
-    return current().detection().auto(video.codec)
+    detection = current().detection()
+    if not on_clock:
+        return detection.auto(video.codec)
+    encoder = detection.on_clock(video.codec)
+    if encoder is None:
+        raise NoUsableEncoder(video.codec, detection.tried(video.codec))
+    return encoder
 
 
 def resolve_known(video: VideoSettings, *, on_clock: bool = False) -> str | None:
     """As :func:`resolve`, from the kept detection only: never runs or waits for one.
 
     For readers on the monitor thread, which a doctor's detection must not stall.
-    None when ``auto`` cannot be resolved because nothing was detected yet.
+    None when ``auto`` cannot be resolved: nothing was detected yet, or no
+    encoder is usable on a clock.
     """
-    if video.encoder != AUTO or on_clock:
-        return resolve(video, on_clock=on_clock)
+    if video.encoder != AUTO:
+        return video.ffmpeg_encoder
     known = current().known()
-    return known.auto(video.codec) if known is not None else None
+    if known is None:
+        return None
+    return known.on_clock(video.codec) if on_clock else known.auto(video.codec)
 
 
 def unusable(video: VideoSettings) -> bool:

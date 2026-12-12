@@ -134,6 +134,16 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Renders fall back to a hardware encoder.** With `encoder: auto`, a
+  stream rendered on a clock (`sync-transcode`) takes the software encoder
+  when it is usable, and otherwise the first usable hardware encoder for its
+  codec, with the rate control of a live stream (bitrate headroom, no
+  B-frames, fixed GOP). An ffmpeg without `libx264`, such as an LGPL build
+  with only VideoToolbox, now renders instead of failing. When no encoder is
+  usable, the render fails as `render_failed` with a reason that names the
+  codec and the encoders tried, and a plan warns with the new code
+  `encoder_unavailable`.
+
 - **Behaviour change: a `/api/v2` change that restarts a scene's replay is
   disruptive.** A replay restarts with its scene when the scene forms,
   re-forms or dissolves. The plan now lists it as `restart` with the scene's

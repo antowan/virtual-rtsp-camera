@@ -6,13 +6,15 @@ import shutil
 import subprocess
 from fractions import Fraction
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from vcam import encoders
 from vcam import render as render_module
 from vcam.control_v2 import CAPABILITIES
 from vcam.model_v2 import StackV2, to_v1
-from vcam.models import CameraSpec, CameraStack
+from vcam.models import CameraSpec, CameraStack, VideoCodec
 from vcam.reconcile import AdmissionFailed, plan_changes, preflight
 from vcam.render import clock_input, needs_render, render, render_recipe
 from vcam.synchronized import SourceRejected, admit_source, compatible_sources
@@ -136,6 +138,33 @@ def test_fractional_rate_and_hevc_sources_render(tmp_path: Path) -> None:
         pytest.skip("ffmpeg has no libx265")
     clip = admit_source(render(_stream(source, mode="transcode")))
     assert (clip.rate, clip.frames) == (Fraction(30000, 1001), 45)
+
+
+@needs_media
+def test_a_render_with_a_hardware_encoder_keeps_the_frame_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An ffmpeg without libx264 renders with its hardware encoder, and admission accepts it."""
+
+    def without_x264(argv: list[str], **kwargs: Any) -> Any:
+        result = subprocess.run(argv, **kwargs)
+        if "-encoders" in argv:
+            lines = [line for line in result.stdout.splitlines() if " libx264 " not in line]
+            result.stdout = "\n".join(lines)
+        return result
+
+    detector = encoders.Detector("ffmpeg", run=without_x264)
+    hardware = detector.detection().on_clock(VideoCodec.H264)
+    if hardware is None:
+        pytest.skip("no usable hardware H.264 encoder on this host")
+    monkeypatch.setattr(encoders, "_detector", detector)
+    source = _clip(tmp_path / "clip.mp4", frames=75)
+    camera = _stream(source, mode="transcode", video={"encoder": "auto", "bitrate": "500k"})
+    assert hardware in render_recipe(camera, Fraction(25))
+    original, clip = admit_source(source), admit_source(render(camera))
+    assert (clip.rate, clip.frames) == (original.rate, original.frames)
+    assert clip.points[0] == 0
+    compatible_sources([original, clip])
 
 
 @needs_media

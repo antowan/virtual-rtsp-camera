@@ -210,7 +210,7 @@ def render_problems(video: VideoSettings, simulation: SimulationSpec) -> list[st
     problems = []
     if video.fps is not None:
         problems.append("video fps (a stream on a clock keeps its sensor's frame rate)")
-    # `auto` takes the software encoder of the codec on a clock.
+    # `auto` takes an encoder of the stream's codec on a clock.
     named = video.encoder not in (None, "auto")
     if not named and video.codec is not VideoCodec.H264:
         problems.append(f"codec {video.codec.value} (clocks publish H.264)")
