@@ -651,7 +651,7 @@ def test_impact_names_the_replays_a_scene_restarts() -> None:
 def test_a_plan_that_swaps_replays_lists_both(tmp_path, monkeypatch, media) -> None:
     from rich.console import Console
 
-    from vcam.control_cli import _print_plan_v2
+    from vcam.control_cli_plan import print_plan_v2
 
     for name in ("old.pcap", "new.pcap"):
         write_udp_capture(tmp_path / name, packets=rtp_series(5))
@@ -672,8 +672,51 @@ def test_a_plan_that_swaps_replays_lists_both(tmp_path, monkeypatch, media) -> N
 
     # `vcam config plan` prints every effect but `none`.
     out = io.StringIO()
-    _print_plan_v2(plan, Console(file=out, width=80))
+    print_plan_v2(plan, Console(file=out, width=80))
     assert out.getvalue().splitlines() == ["  remove   replay old", "  add      replay new"]
+
+
+def test_a_plan_names_the_media_path_of_every_stream(tmp_path, monkeypatch, media) -> None:
+    from rich.console import Console
+
+    from vcam.control_cli_plan import print_plan_v2
+
+    owner = _owner(tmp_path, monkeypatch, ENABLED)
+    scene = ENABLED + "scenes: [{id: lane, cameras: [front, side]}]\n"
+    with _client(owner) as client:
+        assert "media-paths" in client.get("status").json()["capabilities"]
+        response = client.post("config/plan", json={"text": scene})
+        assert response.status_code == 200, response.json()
+        plan = response.json()
+        dry_run = client.post(
+            "cameras",
+            params={"dry_run": "true"},
+            json={
+                "id": "door",
+                "sensors": [{"id": "cam", "source": "door.mp4"}],
+                "streams": [{"name": "main", "sensor": "cam"}],
+            },
+        )
+        assert dry_run.status_code == 200, dry_run.json()
+    assert plan["streams"] == [
+        {"camera": "front", "stream": "main", "media_path": "clock"},
+        {"camera": "side", "stream": "main", "media_path": "clock"},
+    ]
+    assert dry_run.json()["streams"][-1] == {
+        "camera": "door",
+        "stream": "main",
+        "media_path": "ffmpeg",
+    }
+
+    # `vcam config plan` prints the path under each camera it changes.
+    out = io.StringIO()
+    print_plan_v2(plan, Console(file=out, width=80))
+    assert out.getvalue().splitlines()[:4] == [
+        "  restart  camera front (scene lane forms)",
+        "           stream main: clock",
+        "  restart  camera side (scene lane forms)",
+        "           stream main: clock",
+    ]
 
 
 def test_put_bodies_are_bounded_and_must_be_json(tmp_path, monkeypatch, media) -> None:

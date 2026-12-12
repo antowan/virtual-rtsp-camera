@@ -277,6 +277,48 @@ that keep it, until it is started again; changing its membership does not
 start it. An action on a dormant scene acts on its one enabled camera as a
 camera action would.
 
+## Media paths
+
+Capability `media-paths`. Every stream is served by one of three media paths,
+and the path decides which stream settings it can use. The engine picks it
+from the configuration; nothing sets it directly:
+
+| Path | Serves | Published by |
+| --- | --- | --- |
+| `ffmpeg` | Every stream of a camera without a clock: files, live sources, device cameras, and the derived streams of capture cameras | One ffmpeg per sensor into MediaMTX, on the camera's port |
+| `clock` | Every stream of a camera with a clock: its own (more than one file source) or an active scene's | The clock's synchronized publishers into MediaMTX, on the camera's port |
+| `capture` | The exact stream of a capture camera | The capture server, on the capture port (`captures.port`, 8600) |
+
+v1 `replays:` are served like `capture`, by a replay server on their own port.
+
+What each path supports:
+
+| Stream setting | `ffmpeg` | `clock` | `capture` |
+| --- | --- | --- | --- |
+| Copy of the source (`mode: copy`) | Yes | H.264 files that pass [admission](synchronized-playback.md#supported-source-profile) | The capture byte for byte |
+| Transcode (`mode: transcode`, `video` resolution, bitrate, GOP) | Yes, live | Rendered once into a cache, then copied | No: any `video` setting makes the stream derived, on `ffmpeg` |
+| Frame rate (`video.fps`) | Yes | No: the stream keeps its sensor's rate | No |
+| H.265 (`codec: h265`, an H.265 encoder) | Yes | No: clocks publish H.264 | What the capture carries |
+| `encoder: auto` | First usable hardware encoder, else software | Software encoder, else the first usable hardware one ([Encoders](#encoders)) | No encoding |
+| Pixel effects (`noise`, `degraded`, `blackout`, `filters`) | Yes, live | Rendered once into a cache | No: effects make every stream of the sensor derived |
+| Timing effects (`frozen`, `stutter`, `flaky`) | Yes | No | No |
+| Audio (`audio: true`) | Yes | No | Every track of the capture, as recorded |
+| Publish over UDP (`transport: udp`) | Yes | No: TCP only | Not applicable: no publish leg |
+| `loop: false`, `realtime: false`, `start_offset` | Yes, for files | No | No: a capture always loops in real time |
+| Live and device sources | Yes | No: only recorded footage has a timeline | No |
+| One read per sensor (`shared-pipeline`) | Yes | Each stream is a member of the clock | One program per sensor |
+| Camera `auth` | Yes | Yes | Yes, per path |
+
+A setting the stream's path cannot use is refused when the configuration is
+validated, with `422 validation_failed` on `/api/v2` and the same message from
+`vcam run`. On a clock the message names every refused setting and ends with
+`(see Media paths in docs/camera-model.md)`; a camera with its own clock can
+leave it with `sync_sensors: false`, which moves its streams to `ffmpeg`. A
+plan names the path of every stream it would serve (`streams`, see [Impact
+and confirmation](#impact-and-confirmation)), so a client can show it before
+anything changes. Which differences are by design and which are planned to
+close is in [the media paths proposal](proposals/media-paths.md).
+
 ## Relay
 
 A relay sensor consumes an upstream camera, optionally transforms it, and
@@ -1183,6 +1225,12 @@ from `GET /scenes/{id}` when asking for confirmation.
   "servers": [{"port": 8554, "effect": "none"}, {"port": 8555, "effect": "none"}],
   "replays": [{"id": "porch", "effect": "restart", "reason": "scene entrance re-forms"}],
   "restart_required": [],
+  "streams": [
+    {"camera": "gate", "stream": "main", "media_path": "clock"},
+    {"camera": "door", "stream": "main", "media_path": "clock"},
+    {"camera": "lobby", "stream": "main", "media_path": "ffmpeg"},
+    {"camera": "lobby", "stream": "sub", "media_path": "ffmpeg"}
+  ],
   "encoders": [{"camera": "lobby", "stream": "sub", "encoder": "h264_videotoolbox"}],
   "warnings": []
 }
@@ -1200,6 +1248,12 @@ re-forms` or `scene entrance dissolves`. A replay that joins or leaves a
 running scene restarts alone and has no `reason`. Engines up to 0.10.0 give no
 replay a `reason`: one that restarts with its scene is `none` or `restart`, and
 does not make the plan disruptive.
+
+With capability `media-paths`, `streams` lists every stream of the
+configuration the plan would serve, in file order, with the [media
+path](#media-paths) that serves it: `ffmpeg`, `clock` or `capture`. A client
+treats an unknown value as a path it cannot describe. `vcam config plan` and
+`--dry-run` print the paths of the cameras a plan adds, updates or restarts.
 
 With capability `encoders`, `encoders` names what `encoder: auto` resolves
 to for each stream that sets it, and `warnings` lists
@@ -1430,6 +1484,7 @@ feature whose capability is missing; they do not probe for `404`.
 | `camera-previews` | A thumbnail and a short clip of what a camera's stream publishes, read as its clients receive it ([Thumbnails and previews](#thumbnails-and-previews)) |
 | `onvif-discovery` | Finding ONVIF cameras and reading their stream URLs (`/inputs/scan`, `/inputs/describe`) ([ONVIF discovery](#onvif-discovery)) |
 | `encoders` | Encoder detection (`GET /encoders`), `encoder: auto`, and the encoders in the doctor, plans and stream state ([Encoders](#encoders)) |
+| `media-paths` | The media path of each stream in plans (`streams`) ([Media paths](#media-paths)) |
 | `config-plan`, `diagnostics`, `sse` | As v1 |
 | `replay-scenes` | Capture replays as scene members, on one shared timeline |
 | `camera-credentials` | Per-camera `auth`, changed without restarting streams |
@@ -1439,8 +1494,9 @@ feature whose capability is missing; they do not probe for `404`.
 Capabilities are offered from 0.8.0, the first release with `/api/v2`, except
 the reserved ones and these: `camera-credentials` and `capture-cameras` come
 in 0.9.0, `asset-roots`, `ingest-feeds`, `network-inputs` and
-`onvif-discovery` in 0.10.0, and `encoders`, `file-inputs`,
-`input-previews` and `camera-previews` in the release after it. A feature
+`onvif-discovery` in 0.10.0, `encoders`, `file-inputs`, `input-previews`
+and `camera-previews` in 0.11.0, and `media-paths` in the release after it.
+A feature
 added later comes with a new capability; a client hides it on engines that do
 not list it.
 

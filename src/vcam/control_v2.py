@@ -60,6 +60,7 @@ CAPABILITIES = [
     "file-inputs",
     "ingest-feeds",
     "input-previews",
+    "media-paths",
     "network-inputs",
     "onvif-discovery",
     "replay-scenes",
@@ -978,6 +979,15 @@ def impact(
         ],
         "replays": replays,
         "restart_required": list(plan.restart_required),
+        "streams": [
+            {
+                "camera": camera.id,
+                "stream": stream.name,
+                "media_path": after.media_path(camera, stream),
+            }
+            for camera in after.cameras
+            for stream in camera.streams
+        ],
         **notes,
         **(capture_notes(after, target) if target is not None else {}),
     }

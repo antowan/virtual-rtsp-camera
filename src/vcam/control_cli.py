@@ -34,6 +34,7 @@ from rich.markup import escape
 from rich.table import Table
 
 from .config import find_default_config
+from .control_cli_plan import print_plan_to
 from .control_client import ControlClient, ControlClientError
 from .control_client_v2 import Action, ControlClientV2, served_versions
 from .errors import SupervisorError
@@ -550,46 +551,7 @@ def print_added(name: str, op: dict[str, Any]) -> None:
 
 
 def print_plan(plan: dict[str, Any], out: Console | None = None) -> None:
-    out = out or console
-    changes = plan.get("plan") or plan
-    if isinstance(changes.get("cameras"), list):
-        _print_plan_v2(changes, out)
-        return
-    for label, key in (("add", "added"), ("remove", "removed"), ("update", "updated")):
-        for item in changes.get(key) or []:
-            out.print(f"  {label:<7} {_cell(item.get('name'))} (port {_cell(item.get('port'))})")
-    for item in changes.get("restart_required") or []:
-        out.print(f"  restart {_cell(item)}")
-    if not any(changes.get(k) for k in ("added", "removed", "updated", "restart_required")):
-        out.print("  no changes")
-    if changes.get("disruptive"):
-        reasons = ", ".join(changes.get("disruptive_reasons") or []) or "full restart"
-        out.print(f"[yellow]disruptive:[/] {_cell(reasons)}")
-
-
-def _print_plan_v2(plan: dict[str, Any], out: Console) -> None:
-    """A v2 plan: the effect on every camera, scene, server and replay that changes."""
-    changed = 0
-    for kind, key, label in (
-        ("camera", "cameras", "id"),
-        ("scene", "scenes", "id"),
-        ("server", "servers", "port"),
-        ("replay", "replays", "id"),
-    ):
-        for item in plan.get(key) or []:
-            if not isinstance(item, dict) or item.get("effect") in (None, "none"):
-                continue
-            changed += 1
-            reason = f" ({_cell(item['reason'])})" if item.get("reason") else ""
-            out.print(f"  {_cell(item['effect']):<8} {kind} {_cell(item.get(label))}{reason}")
-    for item in plan.get("restart_required") or []:
-        changed += 1
-        out.print(f"  restart  engine ({_cell(item)})")
-    if not changed:
-        out.print("  no changes")
-    if plan.get("disruptive"):
-        reasons = "; ".join(str(r) for r in plan.get("reasons") or []) or "other streams restart"
-        out.print(f"[yellow]disruptive:[/] {_cell(reasons)}")
+    print_plan_to(plan, out or console)
 
 
 def _mapping(value: Any) -> dict[str, Any]:

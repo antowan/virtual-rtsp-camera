@@ -256,6 +256,64 @@ def test_sync_sensors_false_runs_every_stream_independently() -> None:
     assert stack.clock_of(stack.cameras[0]) == "none"
 
 
+def media_paths(stack: StackV2) -> dict[str, str]:
+    return {
+        camera.stream_path(stream): stack.media_path(camera, stream)
+        for camera in stack.cameras
+        for stream in camera.streams
+    }
+
+
+def test_a_stream_names_the_media_path_that_serves_it() -> None:
+    sub = {"name": "sub", "sensor": "cam", "video": {"resolution": "640x360"}}
+    capture = {
+        "id": "dock",
+        "sensors": [{"id": "cam", "source": "/media/dock.pcap"}],
+        "streams": [{"name": "main", "sensor": "cam"}, sub],
+    }
+    stack = v2(
+        cameras=[
+            GATE,
+            camera("lobby", streams=[{"name": "main", "sensor": "cam"}, sub]),
+            camera("door"),
+            camera("yard"),
+            camera("relay", "rtsp://192.0.2.1/stream1"),
+            capture,
+        ],
+        scenes=[{"id": "lane", "cameras": ["door", "yard"]}],
+    )
+    assert media_paths(stack) == {
+        # A camera clock and a scene clock publish through the clock's publishers.
+        "gate/main": "clock",
+        "gate/sub": "clock",
+        "gate/main-ir": "clock",
+        "door/main": "clock",
+        "yard/main": "clock",
+        # Without a clock, ffmpeg publishes, transcoded or not, file or live.
+        "lobby/main": "ffmpeg",
+        "lobby/sub": "ffmpeg",
+        "relay/main": "ffmpeg",
+        # The exact stream is the capture server's; a derived one is ffmpeg's.
+        "dock/main": "capture",
+        "dock/sub": "ffmpeg",
+    }
+
+
+def test_a_dormant_scene_leaves_its_members_off_a_clock() -> None:
+    stack = v2(
+        cameras=[camera("door"), camera("yard", enabled=False)],
+        scenes=[{"id": "lane", "cameras": ["door", "yard"]}],
+    )
+    assert media_paths(stack) == {"door/main": "ffmpeg", "yard/main": "ffmpeg"}
+
+
+def test_a_setting_a_clock_refuses_points_at_the_media_paths() -> None:
+    sensors = [{"id": "rgb", "source": "a.mp4"}, {"id": "ir", "source": "b.mp4"}]
+    streams = [{"name": "rgb", "sensor": "rgb", "audio": True}, {"name": "ir", "sensor": "ir"}]
+    with pytest.raises(ValidationError, match=r"cannot use audio.*see Media paths in docs/camera"):
+        v2(cameras=[camera("pair", sensors=sensors, streams=streams)])
+
+
 def test_live_camera_relays_upstream_renditions() -> None:
     streams = [
         {"name": "main", "sensor": "cam"},

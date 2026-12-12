@@ -60,6 +60,10 @@ from .sources import (
 
 SensorKind = Literal["file", "live", "capture", "device"]
 InputKind = Literal["network", "file", "capture"]
+# Which part of the engine serves a stream (spec: "Media paths"): ffmpeg into
+# MediaMTX, the synchronized publishers of a clock, or the capture server.
+MediaPath = Literal["ffmpeg", "clock", "capture"]
+MEDIA_PATHS_DOC = "Media paths in docs/camera-model.md"
 
 #: Default port of the capture server, which serves the exact stream of every
 #: capture camera (see docs/capture-cameras.md).
@@ -733,6 +737,7 @@ class StackV2(BaseModel):
                             if camera.id in member_of
                             else "; set sync_sensors: false to run its sensors without a clock"
                         )
+                        + f" (see {MEDIA_PATHS_DOC})"
                     )
                 # The engine keys synchronized publishers by path across ports.
                 path = camera.stream_path(stream)
@@ -932,6 +937,17 @@ class StackV2(BaseModel):
         if scene is not None and self.is_active(scene):
             return "scene"
         return "camera" if camera.has_own_clock else "none"
+
+    def media_path(self, camera: CameraV2, stream: StreamSpec) -> MediaPath:
+        """The media path that serves ``stream``, which decides what it supports.
+
+        A capture camera's exact stream is the capture server's; any other
+        stream is published into MediaMTX, by the clock's synchronized
+        publishers when its camera has a clock and by ffmpeg otherwise.
+        """
+        if camera.is_exact(stream):
+            return "capture"
+        return "ffmpeg" if self.clock_of(camera) == "none" else "clock"
 
 
 def _clock_problems(camera: CameraV2, stream: StreamSpec) -> list[str]:
