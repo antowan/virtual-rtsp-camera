@@ -252,10 +252,45 @@ def test_a_refusal_macos_gives_only_on_reading_is_remembered_until_a_read_works(
     # Requests build their roots anew; the refusal is kept with the engine.
     roots = assets.media_roots(["media"], tmp_path, refusals)
     assert assets.list_roots(roots)["roots"][0]["readable"] is False
-    # Allowed in System Settings: the next read under the root clears the refusal.
+    # Allowed in System Settings: listing the roots reads a refused root again,
+    # which asks nothing once refused, and sees access given back.
+    refusing = False
+    assert assets.list_roots(roots)["roots"][0]["readable"] is True
+    # A read under the root clears a refusal too.
+    refusing = True
+    assert _error(assets.list_directory, roots, "media") == (403, "asset_access_denied")
     refusing = False
     assert assets.list_directory(roots, "media", "day1")["entries"]
-    assert assets.list_roots(roots)["roots"][0]["readable"] is True
+    assert "readable" in assets.list_roots(roots)["roots"][0]
+    assert media not in refusals
+
+
+def test_a_file_macos_refuses_to_open_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno
+
+    _tree(tmp_path)
+    real_open = Path.open
+
+    def refused_open(self: Path, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if self.name == "gate.mp4":
+            raise PermissionError(errno.EPERM, "Operation not permitted", str(self))
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", refused_open)
+    assert _error(assets.media_file, _roots(tmp_path), "media", "day1/gate.mp4") == (
+        403,
+        "asset_access_denied",
+    )
+
+
+def test_an_acl_can_grant_what_the_mode_bits_refuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _tree(tmp_path)
+    monkeypatch.setattr(assets, "_mode_permits", lambda info, wanted: False)
+    assert assets.list_roots(_roots(tmp_path))["roots"][0]["readable"] is True
 
 
 @needs_permissions

@@ -50,12 +50,8 @@ def _denied() -> AssetError:
     return AssetError(403, "asset_access_denied", ACCESS_DENIED)
 
 
-def _permits(info: os.stat_result, wanted: int) -> bool:
-    """Whether the mode bits of ``info`` give the engine ``wanted`` (``os.R_OK``, ``os.X_OK``).
-
-    Read from a ``stat`` already made, not with ``access()``, so that nothing
-    but a real read can bring up a macOS privacy question.
-    """
+def _mode_permits(info: os.stat_result, wanted: int) -> bool:
+    """Whether the mode bits of ``info`` give the engine ``wanted`` (``os.R_OK``, ``os.X_OK``)."""
     if os.geteuid() == 0:
         return True
     if info.st_uid == os.geteuid():
@@ -66,6 +62,15 @@ def _permits(info: os.stat_result, wanted: int) -> bool:
         read, search = stat.S_IROTH, stat.S_IXOTH
     needed = (read if wanted & os.R_OK else 0) | (search if wanted & os.X_OK else 0)
     return info.st_mode & needed == needed
+
+
+def _permits(path: Path, info: os.stat_result, wanted: int) -> bool:
+    """Whether the permissions of ``path`` let the engine read it, without reading it.
+
+    The mode bits of a ``stat`` already made answer most cases; ``access()``
+    only settles a refusal by them, which an ACL can lift.
+    """
+    return _mode_permits(info, wanted) or os.access(path, wanted)
 
 
 class Refusals:
@@ -128,7 +133,7 @@ class MediaRoot:
             return False
         if info is None or self.directory in self.refusals:
             return False
-        return _permits(info, os.R_OK | os.X_OK)
+        return _permits(self.directory, info, os.R_OK | os.X_OK)
 
     def check_access(self) -> None:
         """Read the root folder itself, after a refusal under it, and remember the answer."""
@@ -216,8 +221,6 @@ def _resolve(roots: list[MediaRoot], root_name: str, path: str) -> _Found:
         found = None
     if found is None:
         raise AssetError(404, "asset_not_found", "no such asset under this media root")
-    # Looked up under the root: whatever refused it before does no longer.
-    root.refusals.record(root.directory, False)
     return _Found(root, base, relative, found)
 
 
@@ -226,6 +229,10 @@ def _source(root: MediaRoot, relative: PurePosixPath) -> str:
 
 
 def list_roots(roots: list[MediaRoot]) -> dict[str, Any]:
+    for root in roots:
+        if root.directory in root.refusals:
+            # Refused before, so reading again asks nothing: notice access given back.
+            root.check_access()
     return {
         "roots": [{"root": r.name, "available": r.available, "readable": r.readable} for r in roots]
     }
@@ -277,6 +284,7 @@ def list_directory(roots: list[MediaRoot], root_name: str, path: str = "") -> di
         raise _refused(root) from None
     except OSError as exc:
         raise AssetError(404, "asset_not_found", "cannot read this directory") from exc
+    root.refusals.record(root.directory, False)  # Read under the root: not refused now.
     for entry in listed:
         if entry.name.startswith(".") or "\\" in entry.name or not _is_text(entry.name):
             continue  # Hidden, or a name an asset path cannot address.
@@ -311,11 +319,14 @@ def _media_file(roots: list[MediaRoot], root_name: str, path: str) -> tuple[_Fou
     if not relative.parts or kind is None:
         raise AssetError(422, "unsupported_asset", "only media files can be probed")
     try:
-        readable = _permits(found.stat(), os.R_OK)
+        with found.open("rb"):
+            pass
+    except PermissionError:
+        raise _refused(resolved.root) from None
     except OSError:
-        readable = True  # Gone since: the probe or the preview reports it.
-    if not readable:
-        raise _denied()
+        pass  # Gone since: the probe or the preview reports it.
+    else:
+        resolved.root.refusals.record(resolved.root.directory, False)
     return resolved, kind
 
 

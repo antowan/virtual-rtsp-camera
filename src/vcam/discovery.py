@@ -245,8 +245,9 @@ def scan(
             except TimeoutError:
                 continue
             except OSError:
-                # An ICMP port unreachable from a unicast target, for one.
-                if address is not None:
+                # An ICMP port unreachable from a unicast target, for one: the
+                # host is not listening, unless a repeat is still to come.
+                if address is not None and not sends:
                     break
                 continue
             for device in parse_matches(data, str(source[0]), message_id):

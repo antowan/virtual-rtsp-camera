@@ -593,8 +593,8 @@ roots, `GET /assets` returns an empty list.
   `{"roots": [{"root": "media", "available": true, "readable": true}]}`.
   `available` is false when the directory is missing. `readable` is false
   when the engine cannot read the root folder itself: it is missing, its
-  permissions or those of a folder above it refuse it, or macOS refused the
-  last listing or probe under it (see
+  permissions or those of a folder above it refuse it, or macOS refuses it
+  since a listing or probe under it was refused (see
   [Media roots in protected folders on macOS](#media-roots-in-protected-folders-on-macos)).
   A refused folder or file deeper down leaves the root `readable` and shows
   only as `403 asset_access_denied`. The engine never reads a root to fill
@@ -695,8 +695,9 @@ log (`log show`, process `tccd`):
   `GET /assets` lists the root with `available: true` (the folder exists)
   and `readable: false`. The engine learns of a refusal only by reading the
   folder, since reading it earlier would ask the question: a protected root
-  not read yet lists as `readable: true`. Once access is given back, the
-  next listing works and the root is `readable: true` again.
+  not read yet lists as `readable: true`. `GET /assets` reads a root refused
+  before again, which asks nothing, so the root is `readable: true` as soon
+  as access is given back.
 - **External volumes:** a disk image attached under `/Volumes` was listed in
   every case without a question. A USB drive or a network volume was not
   checked; macOS can ask about those as well (Removable Volumes, Network
