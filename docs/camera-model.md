@@ -314,6 +314,9 @@ validated, with `422 validation_failed` on `/api/v2` and the same message from
 `vcam run`. On a clock the message names every refused setting and ends with
 `(see Media paths in docs/camera-model.md)`; a camera with its own clock can
 leave it with `sync_sensors: false`, which moves its streams to `ffmpeg`. A
+member of a dormant scene is served by `ffmpeg` but already follows the
+`clock` column, since it joins the clock as soon as the scene has two enabled
+members; its refusal names the scene. A
 plan names the path of every stream it would serve (`streams`, see [Impact
 and confirmation](#impact-and-confirmation)), so a client can show it before
 anything changes. Which differences are by design and which are planned to
@@ -1249,9 +1252,9 @@ running scene restarts alone and has no `reason`. Engines up to 0.10.0 give no
 replay a `reason`: one that restarts with its scene is `none` or `restart`, and
 does not make the plan disruptive.
 
-With capability `media-paths`, `streams` lists every stream of the
-configuration the plan would serve, in file order, with the [media
-path](#media-paths) that serves it: `ffmpeg`, `clock` or `capture`. A client
+With capability `media-paths`, `streams` lists every stream of the enabled
+cameras of the configuration the plan would serve, in file order, with the
+[media path](#media-paths) that serves it: `ffmpeg`, `clock` or `capture`. A client
 treats an unknown value as a path it cannot describe. `vcam config plan` and
 `--dry-run` print the paths of the cameras a plan adds, updates or restarts.
 
@@ -1495,7 +1498,8 @@ Capabilities are offered from 0.8.0, the first release with `/api/v2`, except
 the reserved ones and these: `camera-credentials` and `capture-cameras` come
 in 0.9.0, `asset-roots`, `ingest-feeds`, `network-inputs` and
 `onvif-discovery` in 0.10.0, `encoders`, `file-inputs`, `input-previews`
-and `camera-previews` in 0.11.0, and `media-paths` in the release after it.
+and `camera-previews` in 0.11.0, and `media-paths` in the release after
+0.11.0.
 A feature
 added later comes with a new capability; a client hides it on engines that do
 not list it.

@@ -30,13 +30,16 @@ path promises, so they stay, and the refusal is the feature.
 | Live and device sources never run on a clock | They have no timeline to align: only recorded footage loops. |
 | `clock` renders transcoded streams and effects once, software encoder first | The render is made once and checked frame by frame, so encode speed matters little and the bitstream stays the same on every machine. A hardware encoder takes over when no software one is usable, which covers builds without `libx264`. |
 
-## Differences planned to close
+## Differences that can close
 
-| Difference | Issue |
-| --- | --- |
-| H.265 on a clock, copied and rendered | #145 |
-| A capture camera with derived streams in a scene | #146 |
-| Audio on a clock | #121 (to decide with the other open camera model questions) |
+These come from how a path is built today, not from what it promises. Each is
+tracked in its own issue.
+
+| Difference | Why it can close | Issue |
+| --- | --- | --- |
+| H.265 on a clock, copied and rendered | Admission and the synchronized publishers parse H.264 only; HEVC has the same closed-GOP and frame-grid properties a clock needs | #145 |
+| A capture camera with derived streams in a scene | Its derived streams follow the exact stream through a relay that is not frame-locked; rendering them once from the capture, as a clock renders a transcoded file, would put them on the scene's clock | #146 |
+| Audio on a clock | Audio is not frame-aligned to video, so a clock needs a rule for how audio loops; that is an open camera model question | #121 |
 
 v1 `replays:` are served like `capture`, by a replay server on their own
 port. They go away with version 1 (#102); capture cameras replace them.

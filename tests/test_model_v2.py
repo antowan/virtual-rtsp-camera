@@ -312,6 +312,15 @@ def test_a_setting_a_clock_refuses_points_at_the_media_paths() -> None:
     streams = [{"name": "rgb", "sensor": "rgb", "audio": True}, {"name": "ir", "sensor": "ir"}]
     with pytest.raises(ValidationError, match=r"cannot use audio.*see Media paths in docs/camera"):
         v2(cameras=[camera("pair", sensors=sensors, streams=streams)])
+    # A member of a dormant scene keeps the clock's rules, and the refusal says why.
+    with pytest.raises(ValidationError, match=r"is in scene 'lane', whose clock cannot use audio"):
+        v2(
+            cameras=[
+                camera("door", streams=[{"name": "main", "sensor": "cam", "audio": True}]),
+                camera("yard", enabled=False),
+            ],
+            scenes=[{"id": "lane", "cameras": ["door", "yard"]}],
+        )
 
 
 def test_live_camera_relays_upstream_renditions() -> None:

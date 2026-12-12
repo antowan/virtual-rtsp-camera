@@ -698,6 +698,19 @@ def test_a_plan_names_the_media_path_of_every_stream(tmp_path, monkeypatch, medi
             },
         )
         assert dry_run.status_code == 200, dry_run.json()
+        disabled = client.post(
+            "cameras",
+            params={"dry_run": "true"},
+            json={
+                "id": "porch",
+                "enabled": False,
+                "sensors": [{"id": "cam", "source": "door.mp4"}],
+                "streams": [{"name": "main", "sensor": "cam"}],
+            },
+        )
+        assert disabled.status_code == 200, disabled.json()
+    # A disabled camera serves nothing, so it has no path.
+    assert "porch" not in {entry["camera"] for entry in disabled.json()["streams"]}
     assert plan["streams"] == [
         {"camera": "front", "stream": "main", "media_path": "clock"},
         {"camera": "side", "stream": "main", "media_path": "clock"},

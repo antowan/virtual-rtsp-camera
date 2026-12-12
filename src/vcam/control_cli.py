@@ -34,7 +34,7 @@ from rich.markup import escape
 from rich.table import Table
 
 from .config import find_default_config
-from .control_cli_plan import print_plan_to
+from .control_cli_plan import print_plan
 from .control_client import ControlClient, ControlClientError
 from .control_client_v2 import Action, ControlClientV2, served_versions
 from .errors import SupervisorError
@@ -429,7 +429,7 @@ def _client_failure(exc: ControlClientError) -> typer.Exit:
     if exc.code == "disruption_required":
         plan = exc.details.get("plan")
         if isinstance(plan, dict):
-            print_plan(plan, out=error_console)
+            print_plan(plan, error_console)
         # The engine's message speaks to API callers (allow_disruption=true);
         # say it in the CLI's own terms.
         return _fail(
@@ -548,10 +548,6 @@ def print_added(name: str, op: dict[str, Any]) -> None:
         console.print(
             f"added {label} to the running instance (runtime only: no config file was changed)"
         )
-
-
-def print_plan(plan: dict[str, Any], out: Console | None = None) -> None:
-    print_plan_to(plan, out or console)
 
 
 def _mapping(value: Any) -> dict[str, Any]:
@@ -848,7 +844,7 @@ def _report_change(
     if as_json:
         _emit(result)
     elif dry_run:
-        print_plan(result)
+        print_plan(result, console)
         console.print(
             f"[dim]dry run: nothing changed (plan {escape(str(result.get('plan_id')))})[/]"
         )
@@ -1502,7 +1498,7 @@ def config_plan(
     if as_json:
         _emit(plan)
         return
-    print_plan(plan)
+    print_plan(plan, console)
     console.print(f"plan {plan['plan_id']} (base revision {plan['base_revision']})")
 
 
@@ -1570,7 +1566,7 @@ def config_apply(
     remote = connect(config, endpoint, token_file, ca_file)
     plan = _make_plan(remote, file)
     if not as_json:
-        print_plan(plan)
+        print_plan(plan, console)
     if (plan.get("plan") or plan).get("disruptive") and not allow_disruption:
         raise _fail(f"{_disruption_summary(plan)}; rerun with --allow-disruption", 2)
     op = _apply_plan(remote, plan, allow_disruption, wait)
@@ -1597,10 +1593,10 @@ def config_reload(
         else:
             plan = remote.client.request("POST", "config/reload", {"preview": True})
     if not apply:
-        _emit(plan) if as_json else print_plan(plan)
+        _emit(plan) if as_json else print_plan(plan, console)
         return
     if not as_json:
-        print_plan(plan)
+        print_plan(plan, console)
     if (plan.get("plan") or plan).get("disruptive") and not allow_disruption:
         raise _fail(f"{_disruption_summary(plan)}; rerun with --allow-disruption", 2)
     op = _apply_plan(remote, plan, allow_disruption, wait)

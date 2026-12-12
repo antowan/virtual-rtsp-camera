@@ -986,6 +986,7 @@ def impact(
                 "media_path": after.media_path(camera, stream),
             }
             for camera in after.cameras
+            if camera.enabled
             for stream in camera.streams
         ],
         **notes,

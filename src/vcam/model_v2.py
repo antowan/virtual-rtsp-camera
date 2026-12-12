@@ -729,8 +729,15 @@ class StackV2(BaseModel):
             for stream in camera.streams:
                 problems = _clock_problems(camera, stream)
                 if problems:
+                    # A member of a dormant scene is checked too: it joins the
+                    # clock as soon as the scene has two enabled members.
+                    where = (
+                        f"is in scene {member_of[camera.id]!r}, whose clock"
+                        if camera.id in member_of
+                        else "is on a clock, which"
+                    )
                     raise ValueError(
-                        f"camera {camera.id!r}: stream {stream.name!r} is on a clock, which "
+                        f"camera {camera.id!r}: stream {stream.name!r} {where} "
                         f"cannot use {'; '.join(problems)}"
                         + (
                             ""

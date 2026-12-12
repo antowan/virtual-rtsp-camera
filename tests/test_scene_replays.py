@@ -385,6 +385,7 @@ def test_api_asks_before_a_camera_edit_restarts_a_scene_replay(
         print_plan_v2(plan, Console(file=out, width=80))
         assert out.getvalue().splitlines() == [
             "  restart  camera front",
+            "           stream main: clock",
             "  reform   scene lane",
             "  restart  replay rear (scene lane re-forms)",
             "disruptive: scene lane re-forms",

@@ -16,11 +16,12 @@ from rich.markup import escape
 
 
 def _cell(value: Any) -> str:
-    # Plans name sources, paths and reasons, which can contain Rich markup.
+    # Plans name sources, paths and reasons, which can contain Rich markup. As
+    # control_cli._cell, which imports this module and so cannot be imported here.
     return escape("" if value is None else str(value))
 
 
-def print_plan_to(plan: dict[str, Any], out: Console) -> None:
+def print_plan(plan: dict[str, Any], out: Console) -> None:
     changes = plan.get("plan") or plan
     if isinstance(changes.get("cameras"), list):
         print_plan_v2(changes, out)
@@ -45,8 +46,8 @@ def print_plan_v2(plan: dict[str, Any], out: Console) -> None:
     """
     paths: dict[str, list[tuple[Any, Any]]] = {}
     for entry in plan.get("streams") or []:
-        if isinstance(entry, dict):
-            paths.setdefault(str(entry.get("camera")), []).append(
+        if isinstance(entry, dict) and entry.get("camera") is not None:
+            paths.setdefault(str(entry["camera"]), []).append(
                 (entry.get("stream"), entry.get("media_path"))
             )
     changed = 0

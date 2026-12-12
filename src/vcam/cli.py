@@ -21,7 +21,7 @@ from pydantic import ValidationError
 from rich.console import Console
 from rich.table import Table
 
-from . import __version__, binaries, control_cli, control_cli_media, encoders
+from . import __version__, binaries, control_cli, control_cli_media, control_cli_plan, encoders
 from . import service as _service
 from .cli_helpers import OverridesResolver, RunContext
 from .config import (
@@ -1983,7 +1983,7 @@ def _migrate_replays(path: Path, *, dry_run: bool, capture_port: int | None, yes
             # Plan against the bytes read above: a later edit makes the engine refuse.
             plan = v2.plan(conversion.text, revision=document.revision)
         out.print("Engine plan:")
-        control_cli.print_plan(plan, out=out)
+        control_cli_plan.print_plan(plan, out)
     if dry_run:
         print(conversion.text, end="")
         return
