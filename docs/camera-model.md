@@ -972,7 +972,7 @@ network and reads their stream URLs, so a client saves a camera as an
 [input](#saved-inputs) without typing them.
 
 - `POST /inputs/scan` with `{"timeout": 3}` (1 to 10 s, default 3) sends
-  one WS-Discovery probe for network video transmitters to
+  a WS-Discovery probe for network video transmitters to
   `239.255.255.250:3702` and answers with the devices that replied:
 
   ```json
@@ -989,7 +989,13 @@ network and reads their stream URLs, so a client saves a camera as an
     `input` is the saved input whose `onvif.uuid` is the same, or `null`.
   - Answers from devices that are not ONVIF cameras, such as a Windows PC's
     own WS-Discovery service, are left out.
-  - With `{"address": "192.0.2.10"}` the probe goes to that host alone. When
+  - The probe is sent three times, as SOAP over UDP 1.1 repeats a multicast
+    message: at once, then after a random 50 to 250 ms, then after twice
+    that delay, so all within the first second. Each send carries the same
+    message ID. A camera that answers more than one of them is listed once,
+    by its endpoint reference, so one lost datagram does not hide it.
+  - With `{"address": "192.0.2.10"}` the probe goes to that host alone, and
+    is sent twice (SOAP over UDP repeats a unicast message once). When
     it does not answer, the engine tries `http://<address>/onvif/device_service`
     and lists the device without `uuid`, `name` or `hardware` if a SOAP
     service answers there. This is the way for a camera that multicast does

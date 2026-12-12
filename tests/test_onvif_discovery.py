@@ -84,8 +84,41 @@ def test_a_scan_collects_every_camera_once_until_the_timeout() -> None:
     finally:
         responder.close()
     assert [(d.uuid, d.name) for d in found] == [(UUID, "AXIS P1375"), ("other-cam", "Gate")]
-    assert len(responder.probes) == 1
+    # Sent three times, as SOAP over UDP repeats a multicast message, each time the same.
+    assert len(responder.probes) == 3
+    assert len(set(responder.probes)) == 1
     assert b"dn:NetworkVideoTransmitter" in responder.probes[0]
+
+
+def test_a_camera_is_found_when_the_first_probes_are_lost() -> None:
+    responder = Responder({}, ignore=2)
+    try:
+        found = discovery.scan(1, group="127.0.0.1", port=responder.port)
+    finally:
+        responder.close()
+    assert [d.uuid for d in found] == [UUID]
+    assert len(responder.probes) == 3
+
+
+def test_a_probe_to_an_address_is_sent_twice() -> None:
+    responder = Responder({}, ignore=1)
+    try:
+        [found] = discovery.scan(1, "127.0.0.1", port=responder.port)
+    finally:
+        responder.close()
+    assert found.uuid == UUID
+    assert len(responder.probes) == 2
+
+
+def test_repeats_follow_soap_over_udp_delays() -> None:
+    assert discovery.send_offsets(0, 0.1) == [0.0]
+    assert discovery.send_offsets(2, 0.1) == pytest.approx([0.0, 0.1, 0.3])
+    # The delay doubles up to the upper delay: 0.25, then 0.5 and not 0.5 + 0.25.
+    assert discovery.send_offsets(3, 0.25) == pytest.approx([0.0, 0.25, 0.75, 1.25])
+    # Every send of a scan falls well within the shortest timeout.
+    assert discovery.send_offsets(discovery.MULTICAST_UDP_REPEAT, discovery.UDP_MAX_DELAY)[
+        -1
+    ] < discovery.MIN_TIMEOUT
 
 
 def test_a_scan_by_address_stops_at_the_first_answer() -> None:

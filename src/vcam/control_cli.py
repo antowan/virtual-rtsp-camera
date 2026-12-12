@@ -1968,7 +1968,7 @@ def inputs_scan(
     ca_file: CaFileOption = None,
     as_json: JsonOption = False,
 ) -> None:
-    """Find ONVIF cameras on the engine's network with one WS-Discovery probe."""
+    """Find ONVIF cameras on the engine's network with a WS-Discovery probe."""
     v2 = connect(config, endpoint, token_file, ca_file).require_v2("`vcam inputs`")
     with _handled():
         v2.require("onvif-discovery")

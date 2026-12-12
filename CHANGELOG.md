@@ -172,6 +172,10 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `--ntp-server` reports a small offset as applied, not slewed: it is
   applied at once. The log line no longer doubles the `+` sign of a positive
   offset.
+- `POST /inputs/scan` and `vcam inputs scan` send the probe three times in
+  the first second (twice to an address), with the same message ID, as SOAP
+  over UDP repeats a datagram, so that one lost datagram no longer hides a
+  camera. A camera that answers several probes is listed once.
 
 ## [0.10.0] - 2026-12-09
 
